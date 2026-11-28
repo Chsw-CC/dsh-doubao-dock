@@ -1,1 +1,1 @@
-{"meta":{"title":"Doubao Dock","description":"Unofficial Doubao Work account connector for DeepSeek Harness, with browser sign-in, account management, live work-model discovery, quota and diagnostics. Requires your own authorized account.","detail":"docs/DETAIL.md"}}
+{"meta":{"title":"Doubao Dock","description":"Connects your own Doubao Work account to DeepSeek Harness with browser sign-in, multi-account management, live model and quota discovery, and tool handoff executed by Harness.","detail":"docs/DETAIL.md"}}

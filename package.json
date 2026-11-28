@@ -2,7 +2,7 @@
   "name": "dsh-doubao-dock",
   "version": "0.1.0",
   "displayName": "Doubao Dock · 豆包驿站",
-  "description": "将豆包工作客户端的登录账号与在线工作模型接入 DeepSeek Harness，提供浏览器登录、多账号、真实额度和原生工具交接。",
+  "description": "将本人豆包「工作」账号接入 DeepSeek Harness，支持独立浏览器登录、多账号管理、在线模型与真实额度查看，以及由 Harness 执行的工具交接。",
   "type": "module",
   "main": "./dist/index.js",
   "exports": {
