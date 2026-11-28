@@ -2,7 +2,15 @@
   "name": "dsh-doubao-dock",
   "version": "0.1.0",
   "displayName": "Doubao Dock · 豆包驿站",
-  "description": "将本人豆包「工作」账号接入 DeepSeek Harness，支持独立浏览器登录、多账号管理、在线模型与真实额度查看，以及由 Harness 执行的工具交接。",
+  "description": "将豆包「工作」模式接入 DeepSeek Harness，支持浏览器登录、多账号管理、在线模型与额度查看，以及由 Harness 执行的工具交接。",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Jensen0925/dsh-doubao-dock.git"
+  },
+  "homepage": "https://github.com/Jensen0925/dsh-doubao-dock#readme",
+  "bugs": {
+    "url": "https://github.com/Jensen0925/dsh-doubao-dock/issues"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "exports": {
@@ -20,6 +28,8 @@
     "icons",
     "docs",
     "README.md",
+    "README.en.md",
+    "screenshots.json",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "SECURITY.md"
