@@ -1,0 +1,38 @@
+import z from '@deepseek-ai/schemastery'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { createDoubaoAdapter, type AdapterDeps } from './adapter.js'
+import { DockService, ROUTE_PREFIX } from './service.js'
+import { handleHttp, ROUTES } from './http.js'
+export const name='dsh-doubao-dock'
+export const inject=['llm']
+export const Config=z.object({enabled:z.boolean().default(true).description('启用豆包模型服务')})
+interface HostContext {
+  fiber?: {entry?: {options?: {id?:string}}}
+  llm: {
+    registerAdapter(providers:string[],adapter:unknown):()=>void
+    registerConfigurableProviders(providers:unknown[]):()=>void
+    registerModelDiscovery(namespace:string,discover:()=>Promise<unknown[]>):()=>void
+  }
+  effect(callback:()=>unknown,label?:string):unknown
+  get(name:string):unknown
+  emit(event:string,provider:string):unknown
+  inject(services:string[],callback:(ctx:WebContext)=>void):unknown
+}
+interface WebContext {
+  effect(callback:()=>unknown,label?:string):unknown
+  webServer:{register(route:{kind:'exact';path:string;handler:(req:IncomingMessage,res:ServerResponse)=>void}):()=>void}
+}
+export function apply(ctx:HostContext,config:{enabled?:boolean}={}) {
+  if(config.enabled===false)return
+  const service=new DockService({onModelsUpdated:()=>{ctx.emit('llm/models-updated','doubao')}})
+  const adapter=createDoubaoAdapter({getAccount:service.getAccount,getModels:service.getModels,attachments:()=>ctx.get('attachments') as ReturnType<NonNullable<AdapterDeps['attachments']>>,onError:()=>{try{service.store.activity('models.request','error')}catch{/* Never replace a generation error with a logging error. */}}})
+  const settingsNs=ctx.fiber?.entry?.options?.id || name
+  ctx.effect(()=>ctx.llm.registerAdapter(['doubao'],adapter),'doubao: native adapter')
+  ctx.effect(()=>ctx.llm.registerConfigurableProviders([{provider:'doubao',displayName:'豆包工作 · Doubao Work',settingsNs,settingsPath:[],declared:false}]),'doubao: provider directory')
+  ctx.effect(()=>ctx.llm.registerModelDiscovery(settingsNs,async()=>service.getModels().map(m=>({id:m.id,name:m.name,contextWindow:m.contextWindow,maxTokens:m.maxTokens,inputModalities:m.images?['text','image']:['text']}))),'doubao: model discovery')
+  ctx.effect(()=>()=>service.dispose(),'doubao: login lifecycle')
+  ctx.inject(['webServer'],webCtx=>{
+    for(const path of ROUTES)webCtx.effect(()=>webCtx.webServer.register({kind:'exact',path:ROUTE_PREFIX+path,handler:(req,res)=>{void handleHttp(service,req,res)}}),`doubao: ${path}`)
+  })
+  return service
+}

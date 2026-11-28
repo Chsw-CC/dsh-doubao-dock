@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.tgz
+.env
+.env.*
+!.env.example
+.preview-data/
+.preview-*.png
+test-results/
+playwright-report/
+.DS_Store
