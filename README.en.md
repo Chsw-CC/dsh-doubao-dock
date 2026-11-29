@@ -48,7 +48,7 @@ pnpm check
 pnpm pack
 ```
 
-Install the generated `dsh-doubao-dock-0.1.0.tgz` in the plugin manager, or use a local project directory if your host supports it. Avoid enabling another plugin that registers the same `doubao` provider at the same time.
+Install the generated `dsh-doubao-dock-0.1.1.tgz` in the plugin manager, or use a local project directory if your host supports it. Avoid enabling another plugin that registers the same `doubao` provider at the same time.
 
 ## Getting started
 
@@ -117,7 +117,7 @@ Following `bowenliang123/dsh-context`, releases publish through npm Trusted Publ
 
 A new Trusted Publisher must complete a successful publish within 2 days. Delete and recreate it if it expires. OIDC publishing will fail until this npm-side configuration is in place. See the [npm Trusted Publishing documentation](https://docs.npmjs.com/trusted-publishers/) for configuration requirements.
 
-To release, update and commit the version in `package.json`, push the commit, then push a matching `v` tag. For example, after updating the version to `0.1.1`:
+To release, update the version in `package.json` and synchronize `VERSION` in `src/service.ts`, the User-Agent version in `src/protocol/host.ts`, the fallback display version in `client.js`, and the installation archive filename in both READMEs. Commit and push these changes, then push a matching `v` tag. For example, after updating the version to `0.1.1`:
 
 ```bash
 git tag v0.1.1

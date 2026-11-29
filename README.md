@@ -48,7 +48,7 @@ pnpm check
 pnpm pack
 ```
 
-然后在插件管理器中安装生成的 `dsh-doubao-dock-0.1.0.tgz`，或按宿主支持的本地目录方式安装项目。不要同时启用另一个注册同名 `doubao` provider 的插件。
+然后在插件管理器中安装生成的 `dsh-doubao-dock-0.1.1.tgz`，或按宿主支持的本地目录方式安装项目。不要同时启用另一个注册同名 `doubao` provider 的插件。
 
 ## 开始使用
 
@@ -114,7 +114,7 @@ Release 参考 `bowenliang123/dsh-context`，通过 npm Trusted Publishing（OID
 
 新建 Trusted Publisher 后需在 2 天内成功发布一次；若已过期，需要删除后重新添加。没有这项 npm 侧配置时，OIDC 发布会失败。配置要求见 [npm Trusted Publishing 文档](https://docs.npmjs.com/trusted-publishers/)。
 
-发布前更新并提交 `package.json` 中的版本号，推送提交后再推送同名的 `v` 标签。例如将版本更新为 `0.1.1` 后：
+发布前更新 `package.json` 中的版本号，并同步 `src/service.ts` 的 `VERSION`、`src/protocol/host.ts` 的 User-Agent 版本、`client.js` 的备用显示版本及 README 中的安装包文件名。提交并推送后，再推送同名的 `v` 标签。例如将版本更新为 `0.1.1` 后：
 
 ```bash
 git tag v0.1.1
