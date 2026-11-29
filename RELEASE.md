@@ -46,7 +46,7 @@ https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/main/market-index.j
 
 ## 给维护者
 
-本次准备发布 `dsh-doubao-dock@0.2.0`，发布提交使用 `chore: release v0.2.0`，Git 标签使用 `v0.2.0`。npm、GitHub Release 和插件索引各有独立状态；只有 npm registry 已返回该版本，才算 npm 发布成功。
+`dsh-doubao-dock@0.2.0` 已于 2026-11-29 发布，发布提交为 `chore: release v0.2.0`，Git 标签为 `v0.2.0`。npm、GitHub Release 和插件索引各有独立状态；只有 npm registry 已返回该版本，才算 npm 发布成功。
 
 `0.1.0` 已于 2026-11-28 发布。此前 `v0.1.1` 的发布尝试失败，`0.1.1` 从未发布到 npm；保留已有提交、标签和失败记录，本次使用新的 `v0.2.0`，不移动或覆盖旧标签。
 

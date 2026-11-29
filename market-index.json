@@ -22,13 +22,13 @@
     {
       "name": "dsh-doubao-dock",
       "title": "Doubao Dock · 豆包驿站",
-      "description": "将豆包「工作」模式接入 DeepSeek Harness，支持浏览器登录、多账号管理、在线模型与额度查看，以及由 Harness 执行的工具交接。",
+      "description": "将豆包「工作」模式接入 DeepSeek Harness，支持浏览器登录、多账号管理、模型目录与额度查询，并将工具调用交由 Harness 执行。",
       "author": "Jensen0925",
       "homepage": "https://github.com/Jensen0925/dsh-doubao-dock",
       "repository": {
         "url": "https://github.com/Jensen0925/dsh-doubao-dock"
       },
-      "icon": "https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/2902b832b1d69fe804a7f0695f254533697efd04/icons/dsh-doubao-dock-128.png",
+      "icon": "https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/723c90e9bb31a093f4477172ca2bd2439b437313/icons/dsh-doubao-dock-128.png",
       "metadata": {
         "category": "models",
         "keywords": [
@@ -41,8 +41,8 @@
       },
       "versions": [
         {
-          "version": "0.1.0",
-          "publishTimestamp": 1795878189,
+          "version": "0.2.0",
+          "publishTimestamp": 1795927297,
           "source": {
             "type": "npm",
             "registry": "https://registry.npmjs.org/"
