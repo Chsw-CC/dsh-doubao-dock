@@ -194,6 +194,7 @@ pnpm dev --demo
 | --- | --- |
 | [开发指南](docs/DEVELOPMENT.md) | 环境、预览、自动化检查与目录约定。 |
 | [实现说明](docs/IMPLEMENTATION.md) | 协议适配、工具交接与验证边界。 |
+| [上游支持项](docs/UPSTREAM-SUPPORT.zh.md) | 依赖豆包工作服务能力的后续接入方向与验收条件。 |
 | [提交与版本约定](COMMITS.md) | 提交信息、生成产物与版本规则。 |
 | [发布与插件索引](RELEASE.md) | npm 发布、发行检查与索引维护。 |
 | [更新日志](CHANGELOG.md) | 各版本的重要变化。 |

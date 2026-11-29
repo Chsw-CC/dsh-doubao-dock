@@ -91,7 +91,8 @@ export function parseModels(payload: unknown): ModelConfig[] {
       }) : [])]
       rows.push({
         id, modelItemKey: id, name, enabled: false, mode: 'work', source: 'remote',
-        contextWindow: 128000, maxTokens: 8192, images: false, reasoning: true, tools: true, thinking: 'enabled',
+        // Only claim reasoning when the live menu provides its supported effort ladder.
+        contextWindow: 128000, maxTokens: 8192, images: false, reasoning: levels.length > 0, tools: true, thinking: levels.length > 0 ? 'enabled' : 'disabled',
         ...(tags.length ? { badge: tags.join(' · ') } : {}),
         ...(levels.length ? { reasoningLevels: levels.filter((level, index) => levels.findIndex(l => l.level === level.level) === index) } : {}),
       })
@@ -193,7 +194,7 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
     }] }],
     option: {
       send_message_scene: '', create_time_ms: Date.now(), collect_id: '', is_audio: false,
-      answer_with_suggest: false, agent_mode: 1, tts_switch: false, need_deep_think: model.thinking === 'disabled' ? 0 : 10001,
+      answer_with_suggest: false, agent_mode: 1, tts_switch: false, need_deep_think: model.reasoning && model.thinking !== 'disabled' ? 10001 : 0,
       click_clear_context: false, from_suggest: false, is_regen: false, is_replace: false,
       is_from_click_option: false, is_from_click_softlink: false, disable_sse_cache: false,
       select_text_action: '', is_select_text: false, resend_for_regen: false, scene_type: 0,
@@ -218,7 +219,7 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
     client_meta: { local_conversation_id: `local_${randomUUID()}`, conversation_id: '', bot_id: DEFAULT_BOT_ID, last_section_id: '', last_message_index: null, local_permissions: [] },
     user_context: [],
     ext: {
-      agent_mode: '1', use_deep_think: String(model.thinking === 'disabled' ? 0 : 10001), sub_conv_firstmet_type: '1',
+      agent_mode: '1', use_deep_think: String(model.reasoning && model.thinking !== 'disabled' ? 10001 : 0), sub_conv_firstmet_type: '1',
       general_task_param: JSON.stringify(taskParam), collection_id: '', is_finish: '1',
       conversation_init_option: JSON.stringify({ need_ack_conversation: true }), commerce_credit_config_enable: '0',
     },
