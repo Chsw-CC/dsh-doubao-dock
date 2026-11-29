@@ -1,4 +1,6 @@
-import type { ModelConfig, DoubaoSessionSecret } from './types.js'
+import type { AccountBackup, ModelConfig, DoubaoSessionSecret } from './types.js'
+export const ACCOUNT_IMPORT_MAX_BYTES = 2 * 1024 * 1024
+export const ACCOUNT_BACKUP_FORMAT = 'dsh-doubao-dock.accounts'
 export class InputError extends Error { readonly status = 400; readonly code = 'INVALID_INPUT' }
 export function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new InputError('请求必须是 JSON 对象')
@@ -18,6 +20,18 @@ export function validateSession(value: unknown): DoubaoSessionSecret {
   if(raw.secChUa!==undefined)result.secChUa=text(raw.secChUa,'sec-ch-ua',1024)
   if(raw.query!==undefined){const query=object(raw.query);if(Object.keys(query).length>80)throw new InputError('请求身份参数过多');result.query={};for(const [key,value] of Object.entries(query)){if(!/^[\w-]{1,80}$/.test(key))throw new InputError('请求参数名称无效');result.query[key]=text(value,'请求身份参数',2048)}}
   return result
+}
+export function validateAccountBackup(value: unknown): AccountBackup {
+  const raw=object(value)
+  if(raw.format!==ACCOUNT_BACKUP_FORMAT||raw.version!==1)throw new InputError('账号备份格式或版本不受支持')
+  const exportedAt=text(raw.exportedAt,'备份时间',64)
+  if(!Number.isFinite(Date.parse(exportedAt))||new Date(exportedAt).toISOString()!==exportedAt)throw new InputError('账号备份时间必须为有效 ISO 时间')
+  if(!Array.isArray(raw.accounts)||!raw.accounts.length||raw.accounts.length>50)throw new InputError('账号备份必须包含 1–50 个账号')
+  let bytes:number
+  try{bytes=Buffer.byteLength(JSON.stringify({backup:raw}),'utf8')}catch{throw new InputError('账号备份必须为有效 JSON')}
+  if(bytes>ACCOUNT_IMPORT_MAX_BYTES)throw new InputError('账号备份超过 2 MiB 上限，请分批导出和导入')
+  const accounts=raw.accounts.map(value=>{const row=object(value);return{label:text(row.label,'账号名称',80),session:validateSession(row.session)}})
+  return{format:ACCOUNT_BACKUP_FORMAT,version:1,exportedAt,accounts}
 }
 function integer(value: unknown, name: string, min: number, max: number): number {
   if(typeof value!=='number'||!Number.isSafeInteger(value)||value<min||value>max)throw new InputError(`${name}必须为 ${min}–${max} 之间的整数`)
@@ -39,6 +53,7 @@ export function validateModels(value: unknown): ModelConfig[] {
     const result:ModelConfig={id,name:text(item.name,'模型名称',100),modelItemKey,mode:'work',source:item.source as ModelConfig['source'],enabled:item.enabled as boolean,contextWindow,maxTokens,images:false,reasoning:item.reasoning as boolean,tools:item.tools as boolean,thinking:item.thinking as ModelConfig['thinking']}
     if(typeof item.badge==='string'&&item.badge.trim())result.badge=text(item.badge,'模型角标',100)
     if(Array.isArray(item.reasoningLevels)){if(item.reasoningLevels.length>20)throw new InputError('推理档位过多');result.reasoningLevels=item.reasoningLevels.map(raw=>{const level=object(raw);return{id:text(level.id,'推理档位ID',20),name:text(level.name,'推理档位名称',40),level:integer(level.level,'推理档位',0,100)}})}
+    if(item.defaultReasoningEffort!==undefined){const effort=text(item.defaultReasoningEffort,'默认推理强度',20);if(!result.reasoningLevels?.some(level=>level.id===effort))throw new InputError('默认推理强度必须使用该模型目录提供的档位');result.defaultReasoningEffort=effort}
     return result
   })
 }

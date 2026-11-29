@@ -66,7 +66,7 @@ function modelInfo(provider: string, model: ModelConfig): Record<string, unknown
     provider, id: model.id, name: model.name, inputModalities: ['text'],
     context: { contextWindow: model.contextWindow }, defaultMaxTokens: model.maxTokens,
     ...(model.badge ? { description: model.badge } : {}),
-    ...(model.reasoning ? { reasoning: { efforts: levels.map(level => ({ id: level.id, name: level.name })), defaultEffort: levels.at(-1)?.id } } : {}),
+    ...(model.reasoning ? { reasoning: { efforts: levels.map(level => ({ id: level.id, name: level.name })), defaultEffort: levels.find(level => level.id === model.defaultReasoningEffort)?.id ?? levels.at(-1)?.id } } : {}),
   }
 }
 
@@ -83,7 +83,10 @@ export class DoubaoAdapter extends LlmAdapterBase {
     return { width: image.width, height: image.height, maxBytes: image.bytes }
   }
   async listModels(provider: string): Promise<Record<string, unknown>[]> {
-    return provider === PROVIDER_ID ? this.deps.getModels().filter(model => model.enabled && model.mode === 'work').map(model => modelInfo(provider, model)) : []
+    return provider === PROVIDER_ID ? this.deps.getModels().filter(model => model.enabled && model.mode === 'work').map(model => ({
+      ...modelInfo(provider, model),
+      ...(model.badge ? { badge: { text: model.badge, tone: /新上线|限时优惠|小额免费/.test(model.badge) ? 'info' : 'neutral' } } : {}),
+    })) : []
   }
   async resolveModel(provider: string, id: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
     signal?.throwIfAborted()
@@ -139,7 +142,7 @@ export class DoubaoAdapter extends LlmAdapterBase {
       let fenceSeen = false
       let ended = false
       let localCalls: EmulatedToolCall[] = []
-      for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort: options.reasoningEffort, declaredTools: tools, signal: options.signal })) {
+      for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort: options.reasoningEffort ?? model.defaultReasoningEffort, declaredTools: tools, signal: options.signal })) {
         options.signal?.throwIfAborted()
         if (event.reasoning) {
           if (!reasoningBlock) { reasoningBlock = { index: nextIndex++, text: '' }; yield { type: 'block-start', index: reasoningBlock.index, blockType: 'reasoning' } }

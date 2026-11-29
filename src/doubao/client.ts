@@ -8,12 +8,19 @@ import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { DoubaoSessionSecret, ModelConfig, QuotaSummary, SessionIdentity } from '../types.js'
-import { blockState, buildWorkBody, collectText, DEFAULT_BOT_ID, DOUBAO_ORIGIN, number, parseFrames, parseModels, parseQuota, PATHS, record, string, type DoubaoFrame } from './protocol.js'
+import { blockState, buildWorkBody, collectText, DAILY_CHECKIN_GROUP, DEFAULT_BOT_ID, DOUBAO_ORIGIN, number, parseCheckinResult, parseDailyCheckin, parseFrames, parseModels, parseQuota, PATHS, record, string, type CheckinResult, type DailyCheckinTask, type DoubaoFrame } from './protocol.js'
 import { taskWorkspaceOperationsToDshCalls, type EmulatedToolCall, type InboundTool } from './tools.js'
 
 export class DoubaoError extends Error {
   constructor(message: string, public readonly code: string, public readonly status?: number, public readonly upstreamCode?: number) {
     super(message); this.name = 'DoubaoError'
+  }
+}
+export type CheckinPhase = 'activity' | 'claim' | 'verification'
+/** Fixed request context only; never include request URLs or upstream response text. */
+export class CheckinRequestError extends DoubaoError {
+  constructor(error: DoubaoError, public readonly phase: CheckinPhase, public readonly httpStatus?: number) {
+    super(error.message, error.code, error.status, error.upstreamCode); this.name = 'CheckinRequestError'
   }
 }
 export interface WorkChatOptions {
@@ -92,7 +99,7 @@ export class DoubaoClient {
       return new DoubaoError('豆包要求人机验证（710022004）。请停止重试，在官方页面完成验证后重新登录。', 'RISK_CHALLENGE', 429, code)
     }
     if (code === 710012001) return new DoubaoError('豆包登录态已失效，请重新登录。', 'AUTH', 401, code)
-    if (code === 710010702) return new DoubaoError('豆包工作运行时未能完成本轮操作，请检查任务工具连接。', 'TASK_RUNTIME_UNAVAILABLE', 502, code)
+    if (code === 710010702) return new DoubaoError('豆包工作服务未能完成本轮操作，请稍后重试；若持续失败，可能需要更新插件。', 'TASK_RUNTIME_UNAVAILABLE', 502, code)
     if (/涉嫌违反|内容审核|使用规范/.test(message ?? '')) return new DoubaoError('豆包内容审核拦截了本轮请求。', 'CONTENT_REFUSED', 422, code)
     return new DoubaoError(`豆包拒绝了本轮请求（${code}）。${message ? ` ${this.safe(message)}` : ''}`, 'UPSTREAM_ERROR', 502, code)
   }
@@ -145,15 +152,24 @@ export class DoubaoClient {
     return response
   }
 
-  private async json(path: string, body: unknown, signal: AbortSignal, pending = false): Promise<Record<string, unknown>> {
-    const response = await this.request(path, body, signal)
-    let payload: unknown
-    try { payload = await response.json() } catch { throw new DoubaoError('豆包返回了无效 JSON。', 'INVALID_RESPONSE', 502) }
-    const value = record(payload)
-    if (!value) throw new DoubaoError('豆包返回了无效响应。', 'INVALID_RESPONSE', 502)
-    const code = number(value.code ?? value.error_code)
-    if (code && !(pending && code === 710010702)) throw this.upstream(code, string(value.msg ?? value.message ?? value.error_msg))
-    return value
+  private async json(path: string, body: unknown, signal: AbortSignal, pending = false, checkinPhase?: CheckinPhase): Promise<Record<string, unknown>> {
+    let response: Response | undefined
+    try {
+      response = await this.request(path, body, signal)
+      let payload: unknown
+      try { payload = await response.json() } catch { throw new DoubaoError('豆包返回了无效 JSON。', 'INVALID_RESPONSE', 502) }
+      const value = record(payload)
+      if (!value) throw new DoubaoError('豆包返回了无效响应。', 'INVALID_RESPONSE', 502)
+      const code = number(value.code ?? value.error_code)
+      // Campaign/check-in endpoints also use 200 as a successful business code.
+      if (code && !(checkinPhase && code === 200) && !(pending && code === 710010702)) throw this.upstream(code, string(value.msg ?? value.message ?? value.error_msg))
+      return value
+    } catch (error) {
+      if (!checkinPhase) throw error
+      const failure = error instanceof DoubaoError ? error : new DoubaoError('签到请求无法连接豆包。', 'TRANSPORT', 502)
+      const httpStatus = response?.status ?? (['AUTH', 'QUOTA', 'SERVER', 'INVALID_REQUEST'].includes(failure.code) ? failure.status : undefined)
+      throw new CheckinRequestError(failure, checkinPhase, httpStatus)
+    }
   }
 
   private async readonly<T>(callback: (signal: AbortSignal) => Promise<T>): Promise<T> {
@@ -178,7 +194,7 @@ export class DoubaoClient {
   async listModels(): Promise<ModelConfig[]> {
     return this.readonly(async signal => {
       const models = parseModels(await this.json(PATHS.models, { language_code: 'zh', bot_id: DEFAULT_BOT_ID }, signal))
-      if (!models.length) throw new DoubaoError('豆包暂未返回工作模型目录，请在客户端检查工作模式权限或保留本地目录后重试。', 'DISCOVERY_FAILED', 502)
+      if (!models.length) throw new DoubaoError('豆包暂未返回工作模型目录，请稍后刷新，或在豆包官方页面确认账号是否可使用工作模式。', 'DISCOVERY_FAILED', 502)
       return models
     })
   }
@@ -188,6 +204,40 @@ export class DoubaoClient {
       const payload = await this.json(PATHS.quota, { product_line: 'membership' }, signal)
       try { return parseQuota(payload) } catch { throw new DoubaoError('豆包额度响应缺少有效数据。', 'INVALID_RESPONSE', 502) }
     })
+  }
+
+  /** Claims only an explicit daily task offered to this account, without creating a chat. */
+  async checkin(signal?: AbortSignal): Promise<CheckinResult> {
+    const life = this.lifecycle(signal, Math.min(this.timeoutMs, 20_000))
+    try {
+      life.signal.throwIfAborted()
+      if (!this.session.query?.aid || !this.session.query.device_id) throw new DoubaoError('签到缺少同次登录的请求身份，请重新登录并采集工作模式请求。', 'IDENTITY_INCOMPLETE', 400)
+      const detail = async (phase: CheckinPhase = 'activity'): Promise<DailyCheckinTask | undefined> => {
+        const payload = await this.json(PATHS.campaign, { campaign_group_code: DAILY_CHECKIN_GROUP }, life.signal, false, phase)
+        life.signal.throwIfAborted()
+        try { if (![0, 200].includes(number(payload.code ?? payload.error_code) ?? -1)) throw new Error(); return parseDailyCheckin(payload) }
+        catch { throw new CheckinRequestError(new DoubaoError('豆包签到活动或今日状态尚未确认，请在官方页面检查后重试。', 'INVALID_RESPONSE', 502), phase) }
+      }
+      const task = await detail()
+      if (!task) {
+        // Without the captured runtime identity the service can return a reduced task list.
+        if (!this.session.query.runtime_version) throw new DoubaoError('签到活动请求身份不完整，无法确认该账号是否有签到入口。请重新登录并采集工作模式请求。', 'IDENTITY_INCOMPLETE', 400)
+        return { status: 'unavailable', message: '豆包当前未向该账号提供每日签到活动。' }
+      }
+      if (task.checkedInToday) {
+        if (task.rewardFailed) throw new DoubaoError('豆包已记录今日签到，但签到奖励发放失败，请在官方页面查看。', 'CHECKIN_REWARD_FAILED', 502)
+        return { status: 'already', ...(task.reward !== undefined ? { reward: task.reward } : {}) }
+      }
+      const payload = await this.json(PATHS.checkin, { scene: task.scene }, life.signal, false, 'claim')
+      life.signal.throwIfAborted()
+      let result: CheckinResult
+      try { if (![0, 200].includes(number(payload.code ?? payload.error_code) ?? -1)) throw new Error(); result = parseCheckinResult(payload) }
+      catch { throw new DoubaoError('豆包未确认签到及奖励发放完成，请在官方页面检查后重试。', 'CHECKIN_UNCONFIRMED', 502) }
+      const confirmed = await detail('verification')
+      if (!confirmed?.checkedInToday || confirmed.rewardFailed) throw new DoubaoError('豆包尚未确认今日签到及奖励状态，请在官方页面检查后重试。', 'CHECKIN_UNCONFIRMED', 502)
+      return result
+    } catch (error) { throw this.failure(error, life) }
+    finally { life.stop() }
   }
 
   /** This intentionally makes one real, billable work-mode generation. */
@@ -274,9 +324,9 @@ export class DoubaoClient {
   }
 
   async *streamWorkChat(prompt: string, options: WorkChatOptions): AsyncGenerator<WorkStreamEvent> {
-    if (!this.session.query?.device_id || !this.session.query.aid) throw new DoubaoError('工作模式缺少同次登录的设备请求身份，请重新浏览器登录后再试。', 'IDENTITY_INCOMPLETE', 422)
+    if (!this.session.query?.device_id || !this.session.query.aid) throw new DoubaoError('工作模式缺少同次登录的请求参数。请重新登录，在打开的豆包窗口切到「工作」并手动发送一条消息。', 'IDENTITY_INCOMPLETE', 422)
     if (options.model.mode !== 'work' || !options.model.modelItemKey) throw new DoubaoError('请选择豆包工作模式模型。', 'INVALID_CONFIG', 422)
-    if (Buffer.byteLength(prompt, 'utf8') > 220_000) throw new DoubaoError('本轮上下文与工具声明超过豆包工作请求字节预算，请先压缩上下文。', 'CONTEXT_WINDOW_EXCEEDED', 422)
+    if (Buffer.byteLength(prompt, 'utf8') > 220_000) throw new DoubaoError('本轮上下文和工具说明超过请求大小限制，请压缩上下文或减少工具后重试。', 'CONTEXT_WINDOW_EXCEEDED', 422)
     const life = this.lifecycle(options.signal)
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
     let runtimeRoot: string | undefined

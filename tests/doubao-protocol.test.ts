@@ -1,8 +1,33 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { blockState, buildWorkBody, collectText, parseFrames, parseModels, parseQuota, record } from '../src/doubao/protocol.js'
+import { blockState, buildWorkBody, collectText, DAILY_CHECKIN_GROUP, parseCheckinResult, parseDailyCheckin, parseFrames, parseModels, parseQuota, record } from '../src/doubao/protocol.js'
 import type { ModelConfig } from '../src/types.js'
 const model: ModelConfig = { id: 'auto', modelItemKey: '9', name: '自动', mode: 'work', source: 'manual', enabled: true, contextWindow: 128000, maxTokens: 8192, images: false, reasoning: true, tools: true, thinking: 'enabled', reasoningLevels: [{ id: '3', name: '低', level: 3 }, { id: '8', name: '中', level: 8 }, { id: '5', name: '高', level: 5 }] }
+
+test('daily check-in discovery requires the actual campaign, task and explicit today state', () => {
+  const daily = { checked_in_today: false, continuous_days: 2, reward: { reward_amount: '200' }, reward_status: 1 }
+  const payload = { data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [
+    { campaign_code: 'chat_daily', task_kind: 'chat_activity' },
+    { campaign_code: 'daily_signin', campaign_group_code: DAILY_CHECKIN_GROUP, daily_checkin: daily },
+  ] } }
+  assert.deepEqual(parseDailyCheckin(payload), { scene: DAILY_CHECKIN_GROUP, checkedInToday: false, reward: 200, rewardFailed: false })
+  assert.equal(parseDailyCheckin({ data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [] } }), undefined)
+  for (const invalid of [undefined, { data: {} }, { data: { tasks: [] } }, { data: { campaign_code: 'other', tasks: [] } }, { data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [null] } },
+    { data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [{ campaign_code: 'daily_signin' }] } },
+    { data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [{ campaign_code: 'daily_signin', daily_checkin: { checked_in_today: 'false' } }] } },
+    { data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [{ campaign_code: 'daily_signin', campaign_group_code: 'other', daily_checkin: daily }] } },
+  ]) assert.throws(() => parseDailyCheckin(invalid))
+  assert.deepEqual(parseDailyCheckin({ data: { campaign_group_code: DAILY_CHECKIN_GROUP, tasks: [{ task_kind: 'daily_signin', daily_checkin: { checked_in_today: true, reward_status: '4' } }] } }), { scene: DAILY_CHECKIN_GROUP, checkedInToday: true, rewardFailed: true })
+})
+
+test('check-in claims require checked_in and distinguish idempotence from a new reward', () => {
+  assert.deepEqual(parseCheckinResult({ data: { checked_in: true, reward_amount: '200', reward_status: 3 } }), { status: 'success', reward: 200 })
+  assert.deepEqual(parseCheckinResult({ data: { checked_in: true, idempotent: true } }), { status: 'already' })
+  assert.deepEqual(parseCheckinResult({ data: { checked_in: true, reward_amount: 'unknown' } }), { status: 'success' })
+  for (const data of [undefined, {}, { checked_in: false }, { checked_in: 'true' }, { idempotent: true }, { checked_in: true, reward_status: '4', reward_amount: 200 }]) {
+    assert.throws(() => parseCheckinResult({ data }))
+  }
+})
 
 test('captured work shape mirrors model/effort, keeps private workspace, and invents no location permissions', () => {
   const body = buildWorkBody('hello', { model, reasoningEffort: '8', runtimeRoot: '/private/task', deviceId: 'own-device', aid: 'own-app', clientEnvId: 'own-env' })
@@ -21,6 +46,24 @@ test('captured work shape mirrors model/effort, keeps private workspace, and inv
   assert.deepEqual(record(body.client_meta)?.local_permissions, [])
 })
 
+test('direct work requests use the saved reasoning default and preserve explicit effort selection', () => {
+  const configured = { ...model, defaultReasoningEffort: '8' }
+  const options = { model: configured, runtimeRoot: '/private/task', deviceId: 'own-device', aid: 'own-app', clientEnvId: 'own-env' }
+  for (const [body, expected] of [[buildWorkBody('hello', options), 8], [buildWorkBody('hello', { ...options, reasoningEffort: '3' }), 3]] as const) {
+    const option = record(body.option)!
+    assert.equal(record(option.model_config)?.reasoning_effort, expected)
+    assert.equal(record(option.conversation_init_ext)?.reasoning_effort, String(expected))
+    assert.equal(record(option.aggregate_params)?.reasoning_effort, String(expected))
+  }
+})
+
+test('the last menu effort is the default while explicit named efforts keep their protocol meaning', () => {
+  const configured = { ...model, reasoningLevels: [{ id: '3', name: '低', level: 3 }, { id: '5', name: '高', level: 5 }, { id: '8', name: '中', level: 8 }] }
+  const options = { model: configured, runtimeRoot: '/private/task', deviceId: 'own-device', aid: 'own-app', clientEnvId: 'own-env' }
+  assert.equal(record(record(buildWorkBody('hello', options).option)?.model_config)?.reasoning_effort, 8)
+  assert.equal(record(record(buildWorkBody('hello', { ...options, reasoningEffort: 'high' }).option)?.model_config)?.reasoning_effort, 5)
+})
+
 test('model discovery exposes only work entries, literal keys and menu-order effort ladders', () => {
   const models = parseModels({ data: { entry_list: [{ active_switch_conf: { menu_conf_v2: { model_list: { item_list: [
     { model_item_key: '3', name: '聊天', default_mode: '1' },
@@ -34,6 +77,18 @@ test('model discovery exposes only work entries, literal keys and menu-order eff
   assert.equal(models[0].badge, '0.01x')
 })
 
+test('model menu preserves current campaign labels and multipliers without inventing missing tags', () => {
+  const labels = ['小额免费', '限时优惠 0.01x', '0.65x', '新上线 0.80x']
+  const models = parseModels({ data: { entry_list: [{ active_switch_conf: { menu_conf: { item_list: [
+    ...labels.map((label, index) => ({ model_item_key: `tag-${index}`, name: `模型 ${index}`, default_mode: '3', tag_list: [{ text: ` ${label} ` }, { text: label }, null, {}, { text: '' }, { text: 123 }] })),
+    { model_item_key: 'multiple', name: '多个标签', default_mode: '3', tag_list: [{ text: '新上线' }, { text: '0.47x' }] },
+    { model_item_key: 'no-tags', name: '没有活动标签', default_mode: '3' },
+  ] } } }] } })
+  assert.deepEqual(models.slice(0, labels.length).map(model => model.badge), labels)
+  assert.equal(models.at(-2)?.badge, '新上线 · 0.47x')
+  assert.equal(models.at(-1)?.badge, undefined)
+})
+
 test('quota preserves true amounts and unknown reset times instead of fabricating a balance', () => {
   const quota = parseQuota({ data: { current_subscription: { display: { short_name: '标准套餐' } }, window_limit_section: { window_limit_groups: [{ feature_group_name: '套餐积分', window_limits: [{ window_type: 4, total_amount: '9,000', used_amount: '449', end_time: 0 }] }] }, incentive_quota_section: { window_limit_groups: [{ window_limits: [{ window_type: 3, used_percent: 25, end_time: 1800000000000 }] }] } } })
   assert.equal(quota.planName, '标准套餐')
@@ -44,6 +99,21 @@ test('quota preserves true amounts and unknown reset times instead of fabricatin
   const unknown = parseQuota({ data: { window_limit_section: { window_limit_groups: [{ window_limits: [{ window_type: 4 }] }] } } })
   assert.equal(unknown.available, undefined)
   assert.equal(unknown.windows[0].remaining, undefined)
+})
+
+test('soon-expiring points use only actual incentive balances ending within seven days', () => {
+  const now = Date.now()
+  const quota = parseQuota({ data: {
+    window_limit_section: { window_limit_groups: [{ feature_group_name: '套餐积分', window_limits: [{ window_type: 4, total_amount: 100, used_amount: 0, end_time: Math.floor((now + 24 * 60 * 60 * 1000) / 1000) }] }] },
+    incentive_quota_section: { window_limit_groups: [{ window_limits: [
+      { window_type: 3, total_amount: '50', used_amount: '19.78', end_time: now + 2 * 24 * 60 * 60 * 1000 },
+      { window_type: 3, total_amount: 80, used_amount: 20, end_time: Math.floor((now + 9 * 24 * 60 * 60 * 1000) / 1000) },
+      { window_type: 1, total_amount: 80, used_amount: 20, end_time: now + 24 * 60 * 60 * 1000 },
+      { window_type: 3, used_percent: 25, end_time: now + 24 * 60 * 60 * 1000 },
+    ] }] },
+  } })
+  assert.equal(quota.expiringSoon, 30.22)
+  assert.equal(quota.available, 190.22)
 })
 
 test('SSE frame parser retains event names, CRLF, partial tails and reasoning parent linkage', () => {

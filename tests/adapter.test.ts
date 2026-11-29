@@ -28,6 +28,42 @@ test('native work model metadata uses name and menu-specific effort order', asyn
   assert.deepEqual(adapter.imageRequestTarget('doubao', model.id, { width: 4, height: 5, bytes: 6 }), { width: 4, height: 5, maxBytes: 6 })
 })
 
+test('native selector badges retain upstream text and highlight promotions without changing model routes', async () => {
+  for (const [badge, tone] of [['0.01x', 'neutral'], ['新上线', 'info'], ['限时优惠 0.01x', 'info'], ['小额免费', 'info'], ['新上线 · 限时优惠 0.2x', 'info']] as const) {
+    const configured = { ...model, badge }
+    const adapter = createDoubaoAdapter({ getAccount: () => account, getModels: () => [configured] })
+    const [listed] = await adapter.listModels('doubao')
+    assert.equal(listed.id, model.id)
+    assert.equal(listed.name, model.name)
+    assert.equal(listed.description, badge)
+    assert.deepEqual(listed.badge, { text: badge, tone })
+    const resolved = await adapter.resolveModel('doubao', model.id)
+    assert.equal(resolved.id, model.id)
+    assert.equal(resolved.name, model.name)
+    assert.equal(resolved.description, badge)
+    assert.equal(Object.hasOwn(resolved, 'badge'), false, 'selector badges must not enter exact-route resolution or request metadata')
+  }
+  const adapter = createDoubaoAdapter({ getAccount: () => account, getModels: () => [model, { ...model, id: 'disabled', enabled: false, badge: '新上线' }] })
+  const listed = await adapter.listModels('doubao')
+  assert.equal(listed.length, 1)
+  assert.equal(Object.hasOwn(listed[0], 'badge'), false)
+  assert.deepEqual(await adapter.listModels('other'), [])
+})
+
+test('saved default reasoning effort is advertised and used unless the call selects another effort', async () => {
+  const configured = { ...model, defaultReasoningEffort: '8' }
+  const efforts: unknown[] = []
+  const adapter = createDoubaoAdapter({ getAccount: () => account, getModels: () => [configured], createClient: () => client('OK', body => {
+    const option = body.option as { model_config: { reasoning_effort: number } }
+    efforts.push(option.model_config.reasoning_effort)
+  }) })
+  const info = await adapter.resolveModel('doubao', model.id)
+  assert.equal((info.reasoning as { defaultEffort: string }).defaultEffort, '8')
+  await collect(adapter.stream({ model: model.id }))
+  await collect(adapter.stream({ model: model.id, reasoningEffort: '3' }))
+  assert.deepEqual(efforts, [8, 3])
+})
+
 test('current account is resolved per request and rotated identities rebuild the client', async () => {
   let current = account
   const used: string[] = []

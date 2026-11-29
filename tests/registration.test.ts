@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import test from 'node:test'
 import { apply, Config, inject, name } from '../src/index.js'
 import { ROUTES } from '../src/http.js'
@@ -9,7 +11,7 @@ import { ROUTE_PREFIX } from '../src/service.js'
 import type { ModelConfig } from '../src/types.js'
 
 type Context = Parameters<typeof apply>[0]
-type RegisteredRoute = { kind: 'exact'; path: string; handler: unknown }
+type RegisteredRoute = { kind: 'exact'; path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }
 
 function fixture(entryId?: string) {
   const home = mkdtempSync(join(tmpdir(), 'doubao-registration-'))
@@ -58,6 +60,29 @@ function fixture(entryId?: string) {
         else process.env.DOUBAO_DOCK_HOME = previous
       }
     },
+    request(path: string, body: unknown): Promise<Record<string, unknown>> {
+      const route = routes.find(route => route.path === ROUTE_PREFIX + path)
+      assert.ok(route, `route ${path} must be registered`)
+      const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
+        method: 'POST', url: ROUTE_PREFIX + path,
+        headers: { 'content-type': 'application/json', host: 'localhost' },
+      }) as IncomingMessage
+      return new Promise((resolve, reject) => {
+        const res = {
+          statusCode: 200,
+          setHeader() {},
+          end(body: string) {
+            try {
+              const result = JSON.parse(body) as Record<string, unknown>
+              assert.equal(res.statusCode, 200, String(result.error ?? 'HTTP request failed'))
+              resolve(result)
+            } catch (error) { reject(error) }
+          },
+        }
+        try { route.handler(req, res as unknown as ServerResponse) }
+        catch (error) { reject(error) }
+      })
+    },
     released: () => registrationsReleased,
     dispose() {
       for (const cleanup of cleanups.reverse()) cleanup()
@@ -74,10 +99,11 @@ test('package identity and Config expose an enabled-by-default native plugin', (
   assert.equal(Config({ enabled: false }).enabled, false)
 })
 
-test('activation installs the native adapter, provider directory and model discovery', () => {
+test('activation returns a valid void Cordis effect and installs the adapter, directory and discovery', () => {
   const f = fixture()
   try {
-    assert.ok(f.activate())
+    // Real Cordis rejects a plain service instance as "Invalid effect" and rolls routes back.
+    assert.equal(f.activate(), undefined)
     assert.equal(f.adapters.length, 1)
     assert.deepEqual(f.adapters[0]?.providers, ['doubao'])
     assert.equal(typeof (f.adapters[0]?.adapter as { prepareCall?: unknown }).prepareCall, 'function')
@@ -135,22 +161,27 @@ test('every HTTP path is exact, unique and scoped to the plugin prefix', () => {
 test('registered discovery reads the current catalog without gateway access', async () => {
   const f = fixture()
   try {
-    const service = f.activate()
-    assert.ok(service)
+    assert.equal(f.activate(), undefined)
     const discover = f.discoveries[0]?.discover
     assert.ok(discover)
     assert.deepEqual(await discover(), [])
     const model: ModelConfig = {
       id: 'work-test-fixture', name: 'Test model', modelItemKey:'5',mode:'work',source:'manual', enabled: true,
-      contextWindow: 32768, maxTokens: 4096, images: true,
-      reasoning: false, tools: true, thinking: 'auto',
+      contextWindow: 81920, maxTokens: 4096, images: false,
+      reasoning: false, tools: true, thinking: 'auto', badge: '限时优惠 0.01x',
     }
-    service.store.mutate(draft => { draft.models = [model] })
+    await f.request('/models/save', { models: [model] })
     assert.deepEqual(await discover(), [{
       id: model.id, name: model.name, contextWindow: model.contextWindow,
-      maxTokens: model.maxTokens, inputModalities: ['text', 'image'],
+      maxTokens: model.maxTokens, inputModalities: ['text'],
     }])
-    service.store.mutate(draft => { draft.models = [] })
+    const adapter = f.adapters[0]?.adapter as { listModels(provider: string): Promise<Record<string, unknown>[]> }
+    const [listed] = await adapter.listModels('doubao')
+    assert.equal(listed.id, model.id)
+    assert.equal(listed.name, model.name)
+    assert.equal(listed.description, model.badge)
+    assert.deepEqual(listed.badge, { text: model.badge, tone: 'info' })
+    await f.request('/models/save', { models: [] })
     assert.deepEqual(await discover(), [])
   } finally { f.dispose() }
 })

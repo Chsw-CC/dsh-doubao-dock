@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { DoubaoClient, DoubaoError, type WorkStreamEvent } from '../src/doubao/client.js'
-import { record } from '../src/doubao/protocol.js'
+import { CheckinRequestError, DoubaoClient, DoubaoError, type WorkStreamEvent } from '../src/doubao/client.js'
+import { DAILY_CHECKIN_GROUP, PATHS, record } from '../src/doubao/protocol.js'
 import type { DoubaoSessionSecret, ModelConfig } from '../src/types.js'
 const session: DoubaoSessionSecret = { cookie: 'sessionid=private-session; msToken=private-ms-token', userAgent: 'Own Browser/1', referer: 'https://www.doubao.com/chat/', secChUa: '"Chromium";v="147"', query: { aid: 'own-aid', device_id: 'own-device', fp: 'own-fp' }, capturedAt: '2026-11-28' }
 const model: ModelConfig = { id: 'seed-lite-7b', modelItemKey: 'seed-lite-7b', name: 'Lite', mode: 'work', source: 'fallback', enabled: true, contextWindow: 128000, maxTokens: 8192, images: false, reasoning: true, tools: true, thinking: 'enabled' }
@@ -14,6 +14,150 @@ const end = frame('SSE_REPLY_END', {})
 const collect = async (stream: AsyncIterable<WorkStreamEvent>): Promise<WorkStreamEvent[]> => { const out: WorkStreamEvent[] = []; for await (const event of stream) out.push(event); return out }
 const finishedAck = (): Response => Response.json({ code: 0, data: { msgs: [{ body: { agent_finished: {} } }] } })
 const path = (url: string | URL | Request): string => new URL(String(url)).pathname
+const checkinDetail = (checkedInToday: boolean, extra: Record<string, unknown> = {}): unknown => ({ code: 0, data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [{ campaign_code: 'daily_signin', campaign_group_code: DAILY_CHECKIN_GROUP, daily_checkin: { checked_in_today: checkedInToday, ...extra } }] } })
+const checkinSession: DoubaoSessionSecret = { ...session, query: { ...session.query, runtime_version: 'own-runtime' } }
+
+test('check-in discovers the account daily task, claims its confirmed scene and verifies today again', async () => {
+  const seen: Array<{ path: string; body: unknown }> = []
+  let reads = 0
+  const client = new DoubaoClient({ session: checkinSession, fetch: async (url, init) => {
+    const endpoint = new URL(String(url))
+    assert.equal(endpoint.origin, 'https://www.doubao.com')
+    assert.equal(endpoint.searchParams.get('runtime_version'), 'own-runtime')
+    assert.equal(endpoint.searchParams.get('device_id'), 'own-device')
+    assert.equal(new Headers(init?.headers).get('cookie'), session.cookie)
+    assert.equal(init?.method, 'POST')
+    seen.push({ path: endpoint.pathname, body: JSON.parse(String(init?.body)) })
+    return Response.json(endpoint.pathname === PATHS.campaign ? checkinDetail(reads++ > 0) : { code: 0, data: { checked_in: true, idempotent: false, reward_status: 3, reward_amount: 200, secret: 'must-not-return' } })
+  } })
+  assert.deepEqual(await client.checkin(), { status: 'success', reward: 200 })
+  assert.deepEqual(seen, [
+    { path: PATHS.campaign, body: { campaign_group_code: DAILY_CHECKIN_GROUP } },
+    { path: PATHS.checkin, body: { scene: DAILY_CHECKIN_GROUP } },
+    { path: PATHS.campaign, body: { campaign_group_code: DAILY_CHECKIN_GROUP } },
+  ])
+})
+
+test('check-in accepts its endpoints business success codes 0 and 200 without loosening task confirmation', async () => {
+  for (const code of [200, '200', 0, '0']) {
+    let reads = 0
+    const client = new DoubaoClient({ session: checkinSession, fetch: async url => {
+      if (path(url) === PATHS.campaign) return Response.json({ ...record(checkinDetail(reads++ > 0)), code })
+      return Response.json({ code, data: { checked_in: true, reward_status: 3, reward_amount: 200 } })
+    } })
+    assert.deepEqual(await client.checkin(), { status: 'success', reward: 200 })
+    assert.equal(reads, 2)
+  }
+  const unconfirmed = new DoubaoClient({ session: checkinSession, fetch: async () => Response.json({ code: 200, data: {} }) })
+  await assert.rejects(unconfirmed.checkin(), (error: unknown) => error instanceof CheckinRequestError && error.code === 'INVALID_RESPONSE' && error.phase === 'activity')
+  const nonCampaign = new DoubaoClient({ session, fetch: async () => Response.json({ code: 200, data: { user_id_str: '1' } }) })
+  await assert.rejects(nonCampaign.getIdentity(), (error: unknown) => error instanceof DoubaoError && error.code === 'UPSTREAM_ERROR' && error.upstreamCode === 200)
+})
+
+test('check-in failures retain only fixed request phases and HTTP status for safe diagnostics', async () => {
+  for (const phase of ['activity', 'claim', 'verification'] as const) {
+    let reads = 0
+    const client = new DoubaoClient({ session: checkinSession, fetch: async url => {
+      const current = path(url) === PATHS.checkin ? 'claim' : reads++ === 0 ? 'activity' : 'verification'
+      if (current === phase) return new Response('private-session private-ms-token must not be returned', { status: 404 })
+      return Response.json(current === 'claim' ? { code: 0, data: { checked_in: true } } : checkinDetail(false))
+    } })
+    await assert.rejects(client.checkin(), (error: unknown) => error instanceof CheckinRequestError && error.phase === phase && error.httpStatus === 404 && !error.message.includes('private-session'))
+  }
+  const invalidJson = new DoubaoClient({ session: checkinSession, fetch: async () => new Response('<html>private-session</html>') })
+  await assert.rejects(invalidJson.checkin(), (error: unknown) => error instanceof CheckinRequestError && error.phase === 'activity' && error.httpStatus === 200 && error.code === 'INVALID_RESPONSE' && !error.message.includes('private-session'))
+  const rejected = new DoubaoClient({ session: checkinSession, fetch: async () => Response.json({ code: 710010202, msg: 'private-session user-specific upstream text' }) })
+  await assert.rejects(rejected.checkin(), (error: unknown) => error instanceof CheckinRequestError && error.httpStatus === 200 && error.upstreamCode === 710010202)
+})
+
+test('aborting a pending check-in detail prevents claims and verification, including late responses', async () => {
+  for (const checkedInToday of [false, true]) {
+    const controller = new AbortController(), seen: string[] = []
+    let finish: ((response: Response) => void) | undefined
+    let requestSignal: AbortSignal | null | undefined
+    const client = new DoubaoClient({ session: checkinSession, fetch: async (url, init) => {
+      seen.push(path(url)); requestSignal = init?.signal
+      // Deliberately return a late reply even after cancellation to exercise the boundary.
+      return new Promise<Response>(resolve => { finish = resolve })
+    } })
+    const pending = client.checkin(controller.signal)
+    assert.ok(finish)
+    assert.equal(requestSignal?.aborted, false)
+    controller.abort()
+    assert.equal(requestSignal?.aborted, true)
+    finish(Response.json(checkinDetail(checkedInToday)))
+    await assert.rejects(pending, { name: 'AbortError' })
+    assert.deepEqual(seen, [PATHS.campaign])
+  }
+  let requests = 0
+  const controller = new AbortController()
+  controller.abort()
+  const client = new DoubaoClient({ session: checkinSession, fetch: async () => { requests++; return Response.json(checkinDetail(false)) } })
+  await assert.rejects(client.checkin(controller.signal), { name: 'AbortError' })
+  assert.equal(requests, 0, 'an already-aborted operation must not access the network')
+})
+
+test('already checked-in and accounts without the task make no claim requests', async () => {
+  for (const [payload, expected] of [
+    [checkinDetail(true, { reward: { reward_amount: 200 } }), { status: 'already', reward: 200 }],
+    [{ code: 0, data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [{ task_kind: 'chat_activity' }] } }, { status: 'unavailable', message: '豆包当前未向该账号提供每日签到活动。' }],
+  ] as const) {
+    const seen: string[] = []
+    const client = new DoubaoClient({ session: checkinSession, fetch: async url => { seen.push(path(url)); return Response.json(payload) } })
+    assert.deepEqual(await client.checkin(), expected)
+    assert.deepEqual(seen, [PATHS.campaign])
+  }
+})
+
+test('incomplete or reduced campaign reads never imply eligibility or no available check-in', async () => {
+  let requests = 0
+  const missing = new DoubaoClient({ session: { ...session, query: undefined }, fetch: async () => { requests++; return Response.json({}) } })
+  await assert.rejects(missing.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === 'IDENTITY_INCOMPLETE')
+  assert.equal(requests, 0)
+  for (const [payload, expectedCode] of [
+    [{ code: 0, data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [] } }, 'IDENTITY_INCOMPLETE'],
+    [{ code: 0, data: {} }, 'INVALID_RESPONSE'],
+    [{ data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [] } }, 'INVALID_RESPONSE'],
+    [{ code: 0, data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [{ campaign_code: 'daily_signin', daily_checkin: {} }] } }, 'INVALID_RESPONSE'],
+  ] as const) {
+    const seen: string[] = []
+    const client = new DoubaoClient({ session, fetch: async url => { seen.push(path(url)); return Response.json(payload) } })
+    await assert.rejects(client.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === expectedCode)
+    assert.deepEqual(seen, [PATHS.campaign])
+  }
+})
+
+test('idempotent claims are already done and malformed, unrewarded or unconfirmed claims fail', async () => {
+  for (const [data, confirmed, expected] of [
+    [{ checked_in: true, idempotent: true, reward_amount: 200 }, true, 'already'],
+    [{ checked_in: true }, true, 'success'],
+    [{ checked_in: false }, true, 'error'],
+    [{ idempotent: true }, true, 'error'],
+    [{ checked_in: true, reward_status: 4, reward_amount: 200 }, true, 'error'],
+    [{ checked_in: true, reward_status: 3 }, false, 'error'],
+  ] as const) {
+    let reads = 0
+    const client = new DoubaoClient({ session: checkinSession, fetch: async url => Response.json(path(url) === PATHS.campaign ? checkinDetail(reads++ > 0 && confirmed) : { code: 0, data }) })
+    if (expected === 'error') await assert.rejects(client.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === 'CHECKIN_UNCONFIRMED')
+    else assert.equal((await client.checkin()).status, expected)
+  }
+  const client = new DoubaoClient({ session: checkinSession, fetch: async () => Response.json(checkinDetail(true, { reward_status: 4 })) })
+  await assert.rejects(client.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === 'CHECKIN_REWARD_FAILED')
+})
+
+test('check-in authentication, risk challenges and transport errors preserve safe failure handling', async () => {
+  for (const code of [710012001, 710022004]) {
+    let requests = 0
+    const client = new DoubaoClient({ session: checkinSession, fetch: async () => { requests++; return Response.json({ code, msg: 'private-session private-ms-token' }) } })
+    await assert.rejects(client.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === (code === 710012001 ? 'AUTH' : 'RISK_CHALLENGE') && !error.message.includes('private-session') && !error.message.includes('private-ms-token'))
+    if (code === 710022004) {
+      await assert.rejects(client.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === 'RISK_CHALLENGE')
+      assert.equal(requests, 1)
+    }
+  }
+  const broken = new DoubaoClient({ session: checkinSession, fetch: async () => { throw new Error('network private-session private-ms-token') } })
+  await assert.rejects(broken.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === 'TRANSPORT' && !error.message.includes('private-session') && !error.message.includes('private-ms-token'))
+})
 
 test('cookie and captured identity go only to fixed official origin; redirects are refused', async () => {
   const seen: string[] = []

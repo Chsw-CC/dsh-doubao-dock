@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check (Node.js ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: ${{ matrix.node }}
+          # Release calls this workflow from a tag and builds without a shared cache.
+          cache: ${{ github.ref_type == 'branch' && 'pnpm' || '' }}
+          package-manager-cache: false
+          cache-dependency-path: pnpm-lock.yaml
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck, test and build
+        run: pnpm check
+      - name: Pack and verify installation archive
+        shell: bash
+        run: |
+          pnpm pack --pack-destination "$RUNNER_TEMP/package"
+          tar -tzf "$RUNNER_TEMP/package/"*.tgz > "$RUNNER_TEMP/package-contents.txt"
+          for entry in package.json dist/index.js dist/index.d.ts client.js cordis.patch.yml locale/en.json locale/zh.json icons/dsh-doubao-dock-128.png README.md LICENSE THIRD_PARTY_NOTICES.md; do
+            grep -Fx "package/$entry" "$RUNNER_TEMP/package-contents.txt"
+          done
+          cd "$RUNNER_TEMP/package"
+          sha256sum -- *.tgz > SHA256SUMS
+      - name: Upload installation package
+        if: matrix.node == '24'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: installation-package
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          retention-days: 7
+
+  ui:
+    name: UI smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          cache: ${{ github.ref_type == 'branch' && 'pnpm' || '' }}
+          package-manager-cache: false
+          cache-dependency-path: pnpm-lock.yaml
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Install Chrome and system dependencies
+        run: pnpm exec playwright install --with-deps chrome
+      - name: Test demo interface
+        run: pnpm test:ui
+      - name: Upload failure screenshot
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ui-failure-screenshot
+          path: /tmp/doubao-ui-failed.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+  plugin:
+    name: DeepSeek Harness plugin check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          cache: ${{ github.ref_type == 'branch' && 'pnpm' || '' }}
+          package-manager-cache: false
+          cache-dependency-path: pnpm-lock.yaml
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build plugin installation entries
+        run: pnpm build
+      - name: Check plugin installation and bundle registration
+        uses: bowenliang123/dsh-plugin-checker@e19b9d2f33a0bd3b9636670e4d2525f3ef8ecfb7 # v1
+        with:
+          dshVersion: 0.2.2-rc.5
+          pnpmVersion: 10.18.3
+          nodeVersion: '24'

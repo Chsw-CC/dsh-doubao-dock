@@ -1,11 +1,12 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { DockService, HttpError, publicError, ROUTE_PREFIX } from './service.js'
+import { ACCOUNT_IMPORT_MAX_BYTES } from './validation.js'
 const MAX_BODY=128*1024
-export async function readBody(req:IncomingMessage):Promise<unknown> {
+export async function readBody(req:IncomingMessage,maxBytes=MAX_BODY):Promise<unknown> {
   if (!(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) throw new HttpError(415,'请使用 application/json。','CONTENT_TYPE')
   let size=0
   const chunks:Buffer[]=[]
-  for await (const chunk of req) {const bytes=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);size+=bytes.length;if (size>MAX_BODY)throw new HttpError(413,'请求内容过大。','BODY_TOO_LARGE');chunks.push(bytes)}
+  for await (const chunk of req) {const bytes=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);size+=bytes.length;if (size>maxBytes)throw new HttpError(413,'请求内容过大。','BODY_TOO_LARGE');chunks.push(bytes)}
   try {return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')} catch {throw new HttpError(400,'JSON 格式无效。','INVALID_JSON')}
 }
 function guardOrigin(req:IncomingMessage):void {
@@ -22,9 +23,9 @@ export function handleHttp(service:DockService, req:IncomingMessage, res:ServerR
     try {
       guardOrigin(req)
       const path=new URL(req.url || '/', 'http://localhost').pathname.slice(ROUTE_PREFIX.length)
-      const result=await service.dispatch(req.method || 'GET',path,req.method==='POST'?await readBody(req):{})
+      const result=await service.dispatch(req.method || 'GET',path,req.method==='POST'?await readBody(req,path==='/accounts/import-file'?ACCOUNT_IMPORT_MAX_BYTES:MAX_BODY):{})
       res.statusCode=200;res.end(JSON.stringify(result))
     } catch(error) {const safe=publicError(error);res.statusCode=safe.status;res.end(JSON.stringify({ok:false,error:safe.error,code:safe.code}))}
   })()
 }
-export const ROUTES=['/state','/diagnostics','/login/start','/login/status','/login/cancel','/accounts/import','/quota','/quota/refresh','/accounts/save','/accounts/activate','/accounts/remove','/accounts/check','/models/save','/models/discover','/models/test','/activities/clear'] as const
+export const ROUTES=['/state','/diagnostics','/login/start','/login/status','/login/cancel','/accounts/import','/accounts/export','/accounts/import-file','/quota','/quota/refresh','/quotas/refresh','/checkin','/checkin/all','/checkin/settings','/accounts/save','/accounts/activate','/accounts/remove','/accounts/check','/models/save','/models/discover','/models/test','/activities/clear'] as const

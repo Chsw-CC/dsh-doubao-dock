@@ -1,13 +1,14 @@
 import assert from'node:assert/strict'
-import{test}from'node:test'
+import{test,type TestContext}from'node:test'
 import{mkdtempSync,rmSync}from'node:fs'
 import{tmpdir}from'node:os'
 import{join}from'node:path'
 import{createServer}from'node:http'
 import{DockStore}from'../src/store.js'
-import{DockService,ROUTE_PREFIX}from'../src/service.js'
-import{handleHttp}from'../src/http.js'
-import type{DoubaoClient}from'../src/doubao/client.js'
+import{DockService,publicError,ROUTE_PREFIX}from'../src/service.js'
+import{handleHttp,ROUTES}from'../src/http.js'
+import{CheckinRequestError,DoubaoError,type DoubaoClient}from'../src/doubao/client.js'
+import type{Account}from'../src/types.js'
 const session={cookie:'sessionid=private-test-cookie',userAgent:'Test Agent',query:{aid:'a',device_id:'d'},capturedAt:new Date().toISOString()}
 const model={id:'doubao-work-5',name:'测试工作模型',modelItemKey:'5',mode:'work' as const,source:'remote' as const,enabled:true,contextWindow:128000,maxTokens:8192,images:false,reasoning:true,tools:true,thinking:'auto' as const}
 function setup(t:{after:(fn:()=>void)=>void}){
@@ -34,6 +35,22 @@ test('invalid operations preserve settings and unknown model tests are blocked b
  await assert.rejects(service.dispatch('POST','/models/test',{id:'unknown'}),/先保存/)
  await service.dispatch('POST','/models/save',{models:[model]});await assert.rejects(service.dispatch('POST','/models/save',{models:[{...model,maxTokens:-1}]}))
  assert.deepEqual(service.getModels(),[model]);await assert.rejects(service.dispatch('POST','/accounts/activate',{id:'missing'}));await assert.rejects(service.dispatch('GET','/accounts/remove',{}))
+})
+
+test('catalog refresh retains a saved reasoning default only while the client still lists that effort',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'doubao-model-effort-'));t.after(()=>rmSync(dir,{recursive:true,force:true}))
+ const store=new DockStore(dir)
+ store.saveSession(session,{userId:'effort-user'},'账号','browser')
+ let reasoningLevels=[{id:'3',name:'低',level:3},{id:'8',name:'中',level:8},{id:'5',name:'高',level:5}]
+ const service=new DockService({store,createClient:()=>({listModels:async()=>[{...model,reasoningLevels}]})as unknown as DoubaoClient})
+ await service.dispatch('POST','/models/discover',{})
+ await service.dispatch('POST','/models/save',{models:[{...model,reasoningLevels,defaultReasoningEffort:'8'}]})
+ await service.dispatch('POST','/models/discover',{})
+ assert.equal(service.getModels()[0].defaultReasoningEffort,'8')
+ reasoningLevels=reasoningLevels.filter(level=>level.id!=='8')
+ await service.dispatch('POST','/models/discover',{})
+ assert.equal(service.getModels()[0].defaultReasoningEffort,undefined)
+ assert.deepEqual(service.getModels()[0].reasoningLevels,reasoningLevels)
 })
 test('HTTP rejects cross-site writes, malformed JSON and unsupported methods',async t=>{
  const{service}=setup(t),server=createServer((req,res)=>{void handleHttp(service,req,res)})
@@ -70,4 +87,415 @@ test('quota arriving after an account switch is never presented as the new accou
  assert.ok(finish);finish({windows:[],updatedAt:new Date().toISOString(),available:99})
  await assert.rejects(pending,/账号已切换/)
  assert.equal(store.snapshot().quota[a.id].available,99);assert.equal(store.snapshot().quota[b.id],undefined)
+})
+
+test('refreshing all account quotas is bounded, returns safe partial failures, and publishes cached summaries',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'doubao-all-quota-'));t.after(()=>rmSync(dir,{recursive:true,force:true}))
+ const store=new DockStore(dir),accounts=Array.from({length:9},(_,index)=>store.saveSession({...session,cookie:`sessionid=quota-${index}`},{userId:`quota-${index}`},`账号 ${index}`,'browser'))
+ let active=0,maxActive=0;const called:string[]=[]
+ const service=new DockService({store,createClient:account=>({getQuota:async()=>{
+  called.push(account.id);active++;maxActive=Math.max(maxActive,active)
+  await new Promise(resolve=>setTimeout(resolve,8));active--
+  if(account.id===accounts[3].id)throw new Error('sensitive upstream response containing a session value')
+  return{available:100+called.length,expiringSoon:3,windows:[],updatedAt:new Date().toISOString()}
+ }})as unknown as DoubaoClient})
+ assert.ok(ROUTES.includes('/quotas/refresh'))
+ const result=await service.dispatch('POST','/quotas/refresh',{}) as {ok:boolean;succeeded:number;failed:number;errors:Record<string,string>;accounts:Array<{id:string;quota?:{expiringSoon:number}}> ;results:Array<{accountId:string;ok:boolean;error?:string;code?:string}>}
+ assert.equal(result.ok,true);assert.equal(result.succeeded,8);assert.equal(result.failed,1)
+ assert.equal(called.length,9);assert.equal(new Set(called).size,9);assert.equal(maxActive,4)
+ const failure=result.results.find(row=>!row.ok)
+ assert.equal(failure?.accountId,accounts[3].id);assert.equal(failure?.code,'UPSTREAM_ERROR')
+ assert.equal(result.errors[accounts[3].id],failure?.error)
+ assert.equal(result.accounts.find(row=>row.id===accounts[0].id)?.quota?.expiringSoon,3)
+ assert.ok(!JSON.stringify(result).includes('sensitive upstream'))
+ assert.equal(Object.keys(service.state().quotas).length,8)
+ assert.equal(service.state().quotas[accounts[0].id].expiringSoon,3)
+})
+
+test('refreshing all quotas without accounts returns a useful client error',async t=>{
+ const emptyDir=mkdtempSync(join(tmpdir(),'doubao-no-quota-'));t.after(()=>rmSync(emptyDir,{recursive:true,force:true}))
+ const emptyService=new DockService({store:new DockStore(emptyDir)})
+ await assert.rejects(emptyService.dispatch('POST','/quotas/refresh',{}),/请先登录/)
+})
+
+test('batch refresh discards results for a replaced session or removed account',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'doubao-stale-batch-'));t.after(()=>rmSync(dir,{recursive:true,force:true}))
+ const store=new DockStore(dir),replaced=store.saveSession(session,{userId:'replace-user'},'原账号','browser'),removed=store.saveSession(session,{userId:'remove-user'},'移除账号','browser')
+ const complete=new Map<string,(value:{available:number;windows:never[];updatedAt:string})=>void>()
+ const service=new DockService({store,createClient:account=>({getQuota:()=>new Promise(resolve=>{complete.set(account.id,resolve)})})as unknown as DoubaoClient})
+ const pending=service.dispatch('POST','/quotas/refresh',{})
+ await Promise.resolve()
+ assert.equal(complete.size,2)
+ const updated=store.saveSession({...session,cookie:'sessionid=replaced-session',capturedAt:new Date(Date.now()+1000).toISOString()},{userId:'replace-user'},'原账号','browser')
+ assert.equal(updated.id,replaced.id)
+ await service.dispatch('POST','/accounts/remove',{id:removed.id})
+ for(const finish of complete.values())finish({available:999,windows:[],updatedAt:new Date().toISOString()})
+ const result=await pending as {succeeded:number;failed:number;errors:Record<string,string>;results:Array<{accountId:string;code?:string}>}
+ assert.equal(result.succeeded,0);assert.equal(result.failed,2)
+ assert.deepEqual(result.results.map(row=>row.code),['ACCOUNT_CHANGED','ACCOUNT_CHANGED'])
+ assert.deepEqual(store.snapshot().quota,{})
+ assert.equal(store.account(replaced.id)?.session.cookie,'sessionid=replaced-session')
+ assert.equal(store.account(removed.id),undefined)
+ assert.ok(result.errors[replaced.id]);assert.ok(result.errors[removed.id])
+})
+
+test('production check-in is locked off, clears saved scheduling and never starts a timer or login claim',async t=>{
+ t.mock.timers.enable({apis:['Date','setInterval'],now:new Date('2026-11-29T01:00:00Z')})
+ const dir=mkdtempSync(join(tmpdir(),'doubao-checkin-disabled-')),store=new DockStore(dir)
+ const account=store.saveSession(session,{userId:'disabled-checkin'},'保留账号','browser')
+ const history={date:'2026-11-29',checkedAt:'2026-11-29T01:00:00.000Z',status:'success' as const,reward:20}
+ store.mutate(d=>{d.autoCheckin=true;d.models=[model];d.checkins[account.id]=history})
+ const savedAccounts=store.snapshot().accounts
+ let checkins=0,discoveries=0,persist:((secret:typeof session,identity:{userId:string})=>void|Promise<void>)|undefined
+ const service=new DockService({store,createClient:()=>({
+  checkin:async()=>{checkins++;return{status:'success'}},
+  listModels:async()=>{discoveries++;return[model]},
+ })as unknown as DoubaoClient,createLogin:options=>{
+  persist=options.onSession
+  return{status:()=>({state:'idle',message:'test'}),cancel:async()=>({state:'cancelled',message:'test'})}as unknown as import('../src/auth.js').BrowserLoginManager
+ }})
+ t.after(async()=>{await service.dispose();rmSync(dir,{recursive:true,force:true})})
+ assert.equal(service.state().checkinEnabled,false);assert.equal(service.state().autoCheckin,false)
+ assert.equal(store.snapshot().autoCheckin,false);assert.equal(new DockStore(dir).snapshot().autoCheckin,false)
+ assert.deepEqual(store.snapshot().accounts,savedAccounts);assert.deepEqual(store.snapshot().checkins[account.id],history)
+ assert.deepEqual(service.getModels(),[model])
+ await service.runAutoCheckin();t.mock.timers.tick(2*24*60*60_000)
+ for(let i=0;i<12;i++)await Promise.resolve()
+ assert.equal(checkins,0);assert.equal(discoveries,0)
+ assert.ok(persist)
+ await persist({...session,cookie:'sessionid=disabled-login'},{userId:'disabled-login'})
+ for(let i=0;i<12;i++)await Promise.resolve()
+ assert.equal(discoveries,1,'normal model discovery after login remains available')
+ assert.equal(checkins,0,'signing in cannot reactivate daily claims')
+ store.mutate(d=>{d.autoCheckin=true})
+ await service.runAutoCheckin()
+ assert.equal(service.state().autoCheckin,false,'a stale or externally restored preference cannot unlock scheduling')
+ assert.equal(checkins,0)
+})
+
+test('disabled manual and automatic settings endpoints return safe JSON without contacting upstream',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'doubao-checkin-disabled-http-')),store=new DockStore(dir)
+ let clients=0
+ const account=store.saveSession(session,{userId:'disabled-http'},'已保存账号','browser')
+ const service=new DockService({store,createClient:()=>{clients++;return{getQuota:async()=>({available:50,windows:[],updatedAt:new Date().toISOString()})}as unknown as DoubaoClient}})
+ const server=createServer((req,res)=>{void handleHttp(service,req,res)})
+ await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve))
+ t.after(async()=>{await service.dispose();await new Promise<void>(resolve=>server.close(()=>resolve()));rmSync(dir,{recursive:true,force:true})})
+ const address=server.address();assert.ok(address&&typeof address==='object')
+ const url=`http://127.0.0.1:${address.port}${ROUTE_PREFIX}`
+ for(const[path,body]of[['/checkin',{id:account.id}],['/checkin/all',{}],['/checkin/settings',{enabled:true}]]as const){
+  const response=await fetch(url+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)})
+  assert.equal(response.status,403);assert.match(response.headers.get('content-type')??'',/application\/json/)
+  const result=await response.json()as{ok:boolean;code:string;error:string}
+  assert.equal(result.ok,false);assert.equal(result.code,'CHECKIN_DISABLED');assert.match(result.error,/暂时停用/)
+  assert.doesNotMatch(JSON.stringify(result),/private-test-cookie|Test Agent/)
+ }
+ assert.equal(clients,0,'disabled routes never instantiate an upstream client')
+ const disabled=await fetch(url+'/checkin/settings',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({enabled:false})})
+ assert.equal(disabled.status,200)
+ const state=await disabled.json()as{checkinEnabled:boolean;autoCheckin:boolean}
+ assert.equal(state.checkinEnabled,false);assert.equal(state.autoCheckin,false)
+ assert.equal(new DockStore(dir).snapshot().autoCheckin,false)
+ const quota=await service.dispatch('GET','/quota')
+ assert.equal((quota.quota as{available:number}).available,50,'ordinary quota refresh remains available')
+ assert.equal(clients,1)
+ await assert.rejects(service.dispatch('POST','/checkin',{id:'missing'}),error=>{assert.equal((error as{code:string}).code,'CHECKIN_DISABLED');return true})
+})
+
+test('the internal check-in test option cannot activate a service with the real upstream client',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'doubao-checkin-no-test-client-'))
+ const service=new DockService({store:new DockStore(dir),checkinForTests:true})
+ t.after(async()=>{await service.dispose();rmSync(dir,{recursive:true,force:true})})
+ assert.equal(service.state().checkinEnabled,false)
+ await assert.rejects(service.dispatch('POST','/checkin/all',{}),error=>{assert.equal((error as{code:string}).code,'CHECKIN_DISABLED');return true})
+})
+
+function checkinSetup(t:TestContext,perform:(account:Account,signal?:AbortSignal)=>Promise<{status:'success'|'already'|'unavailable';reward?:number}>=async()=>({status:'success',reward:20})){
+ const dir=mkdtempSync(join(tmpdir(),'doubao-checkin-test-')),store=new DockStore(dir)
+ const calls:string[]=[],quotaCalls:string[]=[]
+ const service=new DockService({store,checkinForTests:true,createClient:account=>({
+  checkin:async(signal?:AbortSignal)=>{calls.push(account.id);return perform(account,signal)},
+  getQuota:async()=>{quotaCalls.push(account.id);return{available:220,windows:[],updatedAt:new Date().toISOString()}},
+ })as unknown as DoubaoClient})
+ t.after(async()=>{await service.dispose();rmSync(dir,{recursive:true,force:true})})
+ return{dir,store,service,calls,quotaCalls}
+}
+
+test('manual check-in updates the selected account, refreshes credits and deduplicates the same Beijing day',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-28T16:05:00Z')})
+ const{store,service,calls,quotaCalls}=checkinSetup(t)
+ const first=store.saveSession(session,{userId:'checkin-a'},'签到账号','browser')
+ const second=store.saveSession({...session,cookie:'sessionid=checkin-b'},{userId:'checkin-b'},'当前账号','browser')
+ const result=await service.dispatch('POST','/checkin',{id:first.id}) as {checkin:{status:string;date:string;reward:number};accounts:Array<{id:string;checkin?:{status:string};quota?:{available:number}}>}
+ assert.equal(result.checkin.status,'success');assert.equal(result.checkin.date,'2026-11-29');assert.equal(result.checkin.reward,20)
+ assert.equal(result.accounts.find(a=>a.id===first.id)?.checkin?.status,'success')
+ assert.equal(result.accounts.find(a=>a.id===first.id)?.quota?.available,220)
+ assert.equal(store.account()?.id,second.id,'checking in another account must not change the active account')
+ await service.dispatch('POST','/checkin',{id:first.id})
+ assert.deepEqual(calls,[first.id]);assert.deepEqual(quotaCalls,[first.id])
+ const current=await service.dispatch('POST','/checkin',{}) as {checkin:{status:string}}
+ assert.equal(current.checkin.status,'success');assert.deepEqual(calls,[first.id,second.id])
+ assert.ok(!JSON.stringify(result).includes('private-test-cookie'))
+ t.mock.timers.setTime(new Date('2026-11-29T16:05:00Z').getTime())
+ await service.dispatch('POST','/checkin',{id:first.id})
+ assert.deepEqual(calls,[first.id,second.id,first.id],'a new Beijing day permits the next check-in')
+})
+
+test('one-click check-in reports safe partial failures without skipping healthy accounts',async t=>{
+ let active=0,maxActive=0
+ const{store,service,calls}=checkinSetup(t,async account=>{
+  active++;maxActive=Math.max(maxActive,active)
+  await new Promise(resolve=>setTimeout(resolve,4));active--
+  if(account.label==='失效账号')throw Object.assign(new Error('private-test-cookie must stay secret'),{status:401,code:'SESSION_EXPIRED'})
+  return account.label==='已签到账号'?{status:'already'}:{status:'success',reward:15}
+ })
+ const accounts=Array.from({length:7},(_,i)=>store.saveSession({...session,cookie:`sessionid=checkin-${i}`},{userId:`batch-checkin-${i}`},i===2?'失效账号':i===3?'已签到账号':`账号 ${i}`,'browser'))
+ const result=await service.dispatch('POST','/checkin/all',{}) as {ok:boolean;succeeded:number;failed:number;errors:Record<string,string>;results:Array<{accountId:string;ok:boolean;code?:string;checkin?:{status:string}}>;accounts:Array<{id:string;checkin?:{status:string}}>}
+ assert.equal(result.ok,true);assert.equal(result.succeeded,6);assert.equal(result.failed,1)
+ assert.equal(calls.length,7);assert.equal(new Set(calls).size,7);assert.ok(maxActive<=4,'batch concurrency stays bounded')
+ assert.equal(result.results[2].accountId,accounts[2].id);assert.equal(result.results[2].code,'SESSION_EXPIRED')
+ assert.equal(result.results[3].checkin?.status,'already')
+ assert.ok(result.errors[accounts[2].id]);assert.equal(result.accounts.find(a=>a.id===accounts[2].id)?.checkin?.status,'error')
+ assert.ok(!JSON.stringify(result).includes('private-test-cookie'))
+ assert.ok(ROUTES.some(route=>String(route)==='/checkin'));assert.ok(ROUTES.some(route=>String(route)==='/checkin/all'));assert.ok(ROUTES.some(route=>String(route)==='/checkin/settings'))
+})
+
+test('check-in rejects missing accounts and invalid automatic settings without changing persisted preferences',async t=>{
+ const{store,service,calls}=checkinSetup(t)
+ assert.equal(service.state().autoCheckin,false);assert.equal(service.state().checkinTimezone,'Asia/Shanghai')
+ await assert.rejects(service.dispatch('POST','/checkin',{}),/请先登录/)
+ await assert.rejects(service.dispatch('POST','/checkin/all',{}),/请先登录/)
+ await assert.rejects(service.dispatch('POST','/checkin',{id:'missing'}),/账号不存在/)
+ for(const enabled of ['true',1,null,undefined])await assert.rejects(service.dispatch('POST','/checkin/settings',{enabled}))
+ assert.equal(store.snapshot().autoCheckin,false);assert.deepEqual(calls,[])
+ const enabled=await service.dispatch('POST','/checkin/settings',{enabled:true})
+ assert.equal(enabled.autoCheckin,true);assert.equal(new DockStore(store.directory).snapshot().autoCheckin,true)
+ const disabled=await service.dispatch('POST','/checkin/settings',{enabled:false})
+ assert.equal(disabled.autoCheckin,false);assert.equal(new DockStore(store.directory).snapshot().autoCheckin,false)
+})
+
+test('automatic check-in handles newly added accounts and skips completed accounts until the next Beijing day',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-29T01:00:00Z')})
+ const{store,service,calls}=checkinSetup(t)
+ const first=store.saveSession(session,{userId:'auto-checkin-a'},'A','browser')
+ await service.runAutoCheckin();assert.deepEqual(calls,[],'automatic check-in is opt-in')
+ store.mutate(d=>{d.autoCheckin=true})
+ await service.runAutoCheckin();await service.runAutoCheckin()
+ assert.deepEqual(calls,[first.id])
+ const second=store.saveSession({...session,cookie:'sessionid=auto-b'},{userId:'auto-checkin-b'},'B','browser')
+ await service.runAutoCheckin();assert.deepEqual(calls,[first.id,second.id])
+ t.mock.timers.setTime(new Date('2026-11-29T16:01:00Z').getTime())
+ await service.runAutoCheckin()
+ assert.deepEqual(calls,[first.id,second.id,first.id,second.id])
+ store.mutate(d=>{d.autoCheckin=false})
+ t.mock.timers.setTime(new Date('2026-11-30T16:01:00Z').getTime())
+ await service.runAutoCheckin();assert.equal(calls.length,4)
+})
+
+test('automatic check-in backs off failed requests and caps same-day retries',async t=>{
+ const start=new Date('2026-11-29T01:00:00Z').getTime()
+ t.mock.timers.enable({apis:['Date'],now:start})
+ const{store,service,calls}=checkinSetup(t,async()=>{throw new Error('transient sensitive upstream failure')})
+ store.saveSession(session,{userId:'retry-checkin'},'暂时失败','browser');store.mutate(d=>{d.autoCheckin=true})
+ await service.runAutoCheckin();await service.runAutoCheckin();assert.equal(calls.length,1)
+ t.mock.timers.setTime(start+59*60_000);await service.runAutoCheckin();assert.equal(calls.length,1)
+ for(let hour=1;hour<=4;hour++){t.mock.timers.setTime(start+hour*3_600_000+1);await service.runAutoCheckin()}
+ assert.equal(calls.length,3,'only three attempts per account and Beijing day are allowed')
+ assert.ok(!JSON.stringify(service.state()).includes('transient sensitive upstream'))
+ t.mock.timers.setTime(new Date('2026-11-29T16:01:00Z').getTime());await service.runAutoCheckin()
+ assert.equal(calls.length,4,'the next day receives a fresh attempt budget')
+})
+
+test('expired credentials and risk-control errors are not retried automatically on the same day',async t=>{
+ const start=new Date('2026-11-29T01:00:00Z').getTime()
+ t.mock.timers.enable({apis:['Date'],now:start})
+ const{store,service,calls}=checkinSetup(t,async account=>{throw Object.assign(new Error('upstream secret'),account.label==='验证'?{code:'RISK_CHALLENGE',status:429}:{code:'SESSION_EXPIRED',status:401})})
+ store.saveSession(session,{userId:'expired-checkin'},'过期','browser')
+ store.saveSession({...session,cookie:'sessionid=challenge-checkin'},{userId:'risk-checkin'},'验证','browser')
+ store.mutate(d=>{d.autoCheckin=true})
+ await service.runAutoCheckin();assert.equal(calls.length,2)
+ t.mock.timers.setTime(start+4*3_600_000);await service.runAutoCheckin();assert.equal(calls.length,2)
+})
+
+test('manual and automatic check-in share a pending request for the same account',async t=>{
+ let finish:((value:{status:'success';reward:number})=>void)|undefined
+ const{store,service,calls}=checkinSetup(t,()=>new Promise(resolve=>{finish=resolve}))
+ const account=store.saveSession(session,{userId:'concurrent-checkin'},'并发签到','browser')
+ store.mutate(d=>{d.autoCheckin=true})
+ const automatic=service.runAutoCheckin(),manual=service.dispatch('POST','/checkin',{id:account.id})
+ await Promise.resolve();assert.equal(calls.length,1);assert.ok(finish)
+ finish({status:'success',reward:20});await Promise.all([automatic,manual])
+ assert.equal(calls.length,1);assert.equal(store.publicAccounts()[0].checkin?.status,'success')
+})
+
+test('accounts without an active check-in campaign are skipped rather than reported as rewarded',async t=>{
+ const{store,service,calls}=checkinSetup(t,async()=>({status:'unavailable'}))
+ const account=store.saveSession(session,{userId:'no-campaign-checkin'},'暂无活动','browser')
+ store.mutate(d=>{d.autoCheckin=true})
+ const result=await service.dispatch('POST','/checkin/all',{}) as {succeeded:number;failed:number;skipped:number;results:Array<{ok:boolean;checkin:{status:string;reward?:number}}>}
+ assert.equal(result.succeeded,0);assert.equal(result.failed,0);assert.equal(result.skipped,1)
+ assert.equal(result.results[0].ok,true);assert.equal(result.results[0].checkin.status,'unavailable');assert.equal(result.results[0].checkin.reward,undefined)
+ await service.runAutoCheckin();assert.deepEqual(calls,[account.id],'automatic check-in skips unavailable campaigns for the rest of the day')
+ await service.dispatch('POST','/checkin',{id:account.id});assert.deepEqual(calls,[account.id,account.id],'a user may explicitly retry after a campaign becomes available')
+})
+
+test('late check-in responses cannot restore a removed account or overwrite a replacement session',async t=>{
+ const complete=new Map<string,(value:{status:'success';reward:number})=>void>()
+ const{store,service}=checkinSetup(t,account=>new Promise(resolve=>{complete.set(account.id,resolve)}))
+ const replaced=store.saveSession(session,{userId:'checkin-replaced'},'旧会话','browser')
+ const removed=store.saveSession({...session,cookie:'sessionid=checkin-removed'},{userId:'checkin-removed'},'删除账号','browser')
+ const pending=service.dispatch('POST','/checkin/all',{});await Promise.resolve()
+ assert.equal(complete.size,2)
+ store.saveSession({...session,cookie:'sessionid=checkin-new-session',capturedAt:new Date(Date.now()+1000).toISOString()},{userId:'checkin-replaced'},'新会话','browser')
+ await service.dispatch('POST','/accounts/remove',{id:removed.id})
+ for(const finish of complete.values())finish({status:'success',reward:999})
+ const result=await pending as {succeeded:number;failed:number;results:Array<{code?:string}>}
+ assert.equal(result.succeeded,0);assert.equal(result.failed,2)
+ assert.deepEqual(result.results.map(row=>row.code),['ACCOUNT_CHANGED','ACCOUNT_CHANGED'])
+ assert.deepEqual(store.snapshot().checkins,{})
+ assert.equal(store.account(replaced.id)?.session.cookie,'sessionid=checkin-new-session');assert.equal(store.account(removed.id),undefined)
+})
+
+test('removing an account deletes its check-in status and disposal prevents late check-in writes',async t=>{
+ let finish:((value:{status:'success'})=>void)|undefined
+ const{store,service}=checkinSetup(t,()=>new Promise(resolve=>{finish=resolve}))
+ const account=store.saveSession(session,{userId:'disposed-checkin'},'关闭签到','browser')
+ const removed=store.saveSession({...session,cookie:'sessionid=checkin-cleanup'},{userId:'checkin-cleanup'},'清理签到','browser')
+ store.mutate(d=>{d.checkins[removed.id]={date:'2026-11-29',checkedAt:'2026-11-29T01:00:00.000Z',status:'success'}})
+ await service.dispatch('POST','/accounts/remove',{id:removed.id})
+ assert.deepEqual(store.snapshot().checkins,{})
+ const pending=service.dispatch('POST','/checkin',{id:account.id});await Promise.resolve();assert.ok(finish)
+ await service.dispose();finish({status:'success'})
+ await assert.rejects(pending,/停用/)
+ assert.deepEqual(store.snapshot().checkins,{})
+})
+
+test('turning automatic check-in off cancels pending results and leaves queued accounts untouched',async t=>{
+ const complete:Array<(value:{status:'success'})=>void>=[]
+ const{store,service,calls}=checkinSetup(t,()=>new Promise(resolve=>{complete.push(resolve)}))
+ for(let i=0;i<9;i++)store.saveSession({...session,cookie:`sessionid=stop-checkin-${i}`},{userId:`stop-checkin-${i}`},`账号 ${i}`,'browser')
+ store.mutate(d=>{d.autoCheckin=true})
+ const automatic=service.runAutoCheckin();await Promise.resolve()
+ assert.equal(calls.length,4,'the first bounded worker batch has started')
+ await service.dispatch('POST','/checkin/settings',{enabled:false})
+ for(const finish of complete)finish({status:'success'})
+ await automatic
+ assert.equal(calls.length,4,'disabling automatic check-in leaves queued accounts untouched')
+ assert.equal(Object.keys(store.snapshot().checkins).length,0,'cancelled pending results must not be persisted as successful check-ins')
+ assert.equal(store.snapshot().autoCheckin,false)
+})
+
+test('confirmed check-in remains successful when the independent credit refresh fails',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'doubao-checkin-credit-failure-')),store=new DockStore(dir)
+ const account=store.saveSession(session,{userId:'credit-failure-checkin'},'签到成功','browser')
+ const service=new DockService({store,checkinForTests:true,createClient:()=>({checkin:async()=>({status:'success',reward:20}),getQuota:async()=>{throw new Error('private upstream quota details')}})as unknown as DoubaoClient})
+ t.after(async()=>{await service.dispose();rmSync(dir,{recursive:true,force:true})})
+ const result=await service.dispatch('POST','/checkin',{id:account.id}) as {ok:boolean;checkin:{status:string;reward:number;message:string}}
+ assert.equal(result.ok,true);assert.equal(result.checkin.status,'success');assert.equal(result.checkin.reward,20)
+ assert.match(result.checkin.message,/积分刷新失败/)
+ assert.equal(store.publicAccounts()[0].checkin?.status,'success')
+ assert.ok(!JSON.stringify(result).includes('private upstream'))
+})
+
+test('persisted automatic check-in starts without opening settings and its daily timer stops on disposal',async t=>{
+ t.mock.timers.enable({apis:['Date','setInterval'],now:new Date('2026-11-29T01:00:00Z')})
+ const dir=mkdtempSync(join(tmpdir(),'doubao-checkin-startup-')),store=new DockStore(dir)
+ store.saveSession(session,{userId:'startup-checkin'},'自动签到','browser');store.mutate(d=>{d.autoCheckin=true})
+ let calls=0
+ const service=new DockService({store:new DockStore(dir),checkinForTests:true,createClient:()=>({checkin:async()=>{calls++;return{status:'success'}},getQuota:async()=>({windows:[],updatedAt:new Date().toISOString()})})as unknown as DoubaoClient})
+ t.after(async()=>{await service.dispose();rmSync(dir,{recursive:true,force:true})})
+ const flush=async()=>{for(let i=0;i<20;i++)await Promise.resolve()}
+ await flush();assert.equal(calls,1,'restoring an enabled service immediately performs today’s check-in')
+ t.mock.timers.setTime(new Date('2026-11-29T16:01:00Z').getTime());t.mock.timers.tick(60_000)
+ await flush();assert.equal(calls,2,'the timer notices the next Beijing day without a client request')
+ await service.dispose()
+ t.mock.timers.setTime(new Date('2026-11-30T16:01:00Z').getTime());t.mock.timers.tick(60_000)
+ await flush();assert.equal(calls,2,'disposing the service removes its repeating timer')
+})
+
+test('a renewed session waits for an older pending check-in and then makes its own authenticated request',async t=>{
+ for(const oldOutcome of ['success','failure']as const)await t.test(`old request ends with ${oldOutcome}`,async child=>{
+  let finishOld:((value:{status:'success';reward:number})=>void)|undefined
+  let rejectOld:((error:Error)=>void)|undefined
+  const cookies:string[]=[]
+  const{store,service}=checkinSetup(child,account=>{
+   cookies.push(account.session.cookie)
+   if(account.session.cookie===session.cookie)return new Promise((resolve,reject)=>{finishOld=resolve;rejectOld=reject})
+   return Promise.resolve({status:'success',reward:42})
+  })
+  const account=store.saveSession(session,{userId:'pending-renew-checkin'},'续期账号','browser')
+  const old=service.dispatch('POST','/checkin',{id:account.id})
+  const rejectedOld=assert.rejects(old,error=>{assert.equal((error as {code?:string}).code,'ACCOUNT_CHANGED');return true})
+  await Promise.resolve();assert.ok(finishOld);assert.ok(rejectOld)
+  store.saveSession({...session,cookie:'sessionid=renewed-pending-checkin',capturedAt:new Date(Date.now()+1000).toISOString()},{userId:'pending-renew-checkin'},undefined,'browser')
+  const current=service.dispatch('POST','/checkin',{id:account.id})
+  const currentOutcome=current.then(value=>({ok:true as const,value}),error=>({ok:false as const,error}))
+  await Promise.resolve()
+  assert.deepEqual(cookies,[session.cookie],'a replacement request waits for the previous account operation to finish')
+  if(oldOutcome==='success')finishOld({status:'success',reward:999})
+  else rejectOld(new Error('sensitive error from the replaced session'))
+  await rejectedOld
+  const result=await currentOutcome
+  assert.equal(result.ok,true,'the renewed session must not inherit the old request error')
+  assert.equal((result.value.checkin as {status:string;reward:number}).status,'success')
+  assert.equal((result.value.checkin as {reward:number}).reward,42)
+  assert.deepEqual(cookies,[session.cookie,'sessionid=renewed-pending-checkin'])
+  assert.equal(store.publicAccounts()[0].checkin?.reward,42)
+  assert.ok(!JSON.stringify(service.state()).includes('sensitive error'))
+ })
+})
+
+test('check-in reward failures and unconfirmed results expose stable safe public errors',()=>{
+ for(const[code,message]of[
+  ['CHECKIN_REWARD_FAILED','豆包已记录今日签到，但奖励发放失败，请在豆包官方页面查看。'],
+  ['CHECKIN_UNCONFIRMED','豆包尚未确认签到及奖励结果，请在豆包官方页面检查后重试。'],
+ ]){
+  const result=publicError(Object.assign(new Error('private-test-cookie upstream details'),{code,status:502}))
+  assert.deepEqual(result,{status:502,error:message,code})
+  assert.ok(!JSON.stringify(result).includes('private-test-cookie'))
+ }
+ assert.deepEqual(publicError(Object.assign(new Error('private upstream 403 response'),{code:'AUTH',status:403})),{status:401,error:'豆包未接受当前登录会话，请重新登录并完成页面验证。',code:'SESSION_EXPIRED'})
+})
+
+test('check-in public diagnostics preserve fixed phases and safe numeric codes without upstream text',async t=>{
+ for(const[phase,status,code,upstreamCode,expected]of[
+  ['activity',400,'INVALID_REQUEST',undefined,/读取签到活动失败（HTTP 400）/],
+  ['claim',200,'UPSTREAM_ERROR',710010202,/提交签到失败（HTTP 200，上游错误码 710010202）/],
+  ['verification',503,'SERVER',undefined,/确认签到结果失败（HTTP 503）/],
+  ['activity',200,'INVALID_RESPONSE',undefined,/读取签到活动失败（HTTP 200，响应格式不兼容）/],
+  ['activity',undefined,'TRANSPORT',undefined,/读取签到活动失败（网络连接失败）/],
+ ]as const){
+  const error=new CheckinRequestError(new DoubaoError('private-test-cookie raw upstream URL ?sessionid=secret',code,502,upstreamCode),phase,status)
+  const result=publicError(error)
+  assert.equal(result.code,'CHECKIN_UPSTREAM_ERROR');assert.match(result.error,expected)
+  assert.doesNotMatch(JSON.stringify(result),/private-test-cookie|sessionid|secret|raw upstream/)
+ }
+ const unknownCode=publicError(new CheckinRequestError(new DoubaoError('private upstream details','UPSTREAM_ERROR',502,123456789), 'activity',200))
+ assert.doesNotMatch(unknownCode.error,/123456789|private upstream/)
+ const{store,service}=checkinSetup(t,async()=>{throw new CheckinRequestError(new DoubaoError('private-test-cookie response text','INVALID_REQUEST',400),'claim',400)})
+ const account=store.saveSession(session,{userId:'checkin-diagnostic'},'签到账号','browser')
+ const result=await service.dispatch('POST','/checkin/all',{})as{failed:number;results:Array<{code:string;error:string}>}
+ assert.equal(result.failed,1);assert.equal(result.results[0].code,'CHECKIN_UPSTREAM_ERROR')
+ assert.match(result.results[0].error,/提交签到失败（HTTP 400）/)
+ assert.equal(store.snapshot().checkins[account.id].message,result.results[0].error)
+ assert.doesNotMatch(JSON.stringify(result),/private-test-cookie|response text/)
+})
+
+test('removing an account or disposing the service aborts its in-flight client check-in',async t=>{
+ for(const action of ['remove','dispose']as const)await t.test(action,async child=>{
+  let captured:AbortSignal|undefined
+  const{store,service}=checkinSetup(child,(_account,signal)=>new Promise((_resolve,reject)=>{
+   captured=signal
+   signal?.addEventListener('abort',()=>reject(new DOMException('cancelled','AbortError')),{once:true})
+  }))
+  const account=store.saveSession(session,{userId:`abort-checkin-${action}`},'取消签到','browser')
+  const pending=service.dispatch('POST','/checkin',{id:account.id})
+  const rejected=assert.rejects(pending,error=>{assert.equal((error as {code?:string}).code,action==='remove'?'ACCOUNT_CHANGED':'DISPOSED');return true})
+  await Promise.resolve();assert.ok(captured,'the service passes an abort signal into the Doubao client');assert.equal(captured.aborted,false)
+  if(action==='remove')await service.dispatch('POST','/accounts/remove',{id:account.id})
+  else await service.dispose()
+  assert.equal(captured.aborted,true,'ending the account operation cancels the actual upstream transport')
+  await rejected
+  assert.deepEqual(store.snapshot().checkins,{})
+ })
 })

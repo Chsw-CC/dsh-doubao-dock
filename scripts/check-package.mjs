@@ -7,6 +7,10 @@ assert.equal(entry.name,pkg.name)
 assert.equal(typeof entry.apply,'function')
 assert.ok(entry.Config)
 const client=readFileSync(new URL('../client.js',import.meta.url),'utf8')
+const {ROUTES}=await import('../dist/http.js')
+for(const path of ['/checkin','/checkin/all','/checkin/settings']){
+ assert.ok(ROUTES.includes(path),`Missing built check-in route: ${path}; rebuild the plugin before loading it`)
+}
 assert.ok(client.includes('__ModuleLoader__.load'))
 assert.ok(!client.includes('方舟'),'The shipped settings must target Doubao Work, not Ark')
 assert.ok(client.includes('/login/start'),'The sign-in action must be wired')

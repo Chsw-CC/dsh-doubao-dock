@@ -13,9 +13,12 @@ export const PATHS = {
   chat: '/chat/completion', identity: '/passport/account/info/v2/',
   models: '/alice/slot/action_bar_v3/brief_list',
   quota: '/alice/commerce/sale/subscription/quota/summary/',
+  campaign: '/alice/ug/campaign/v3/detail/', checkin: '/alice/ug/campaign/landing/checkin',
   ack: '/alice/office/tool_local/msg/ack', upload: '/alice/office/tool_local/upload_command_result',
   complete: '/alice/office/tool_local/msg/complete',
 } as const
+// The PC campaign's task is discovered before any claim; this is not proof of eligibility.
+export const DAILY_CHECKIN_GROUP = 'pc_incentive_task_mvp_v3'
 
 export function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
@@ -24,6 +27,33 @@ export const string = (value: unknown): string | undefined => typeof value === '
 export function number(value: unknown): number | undefined {
   if (typeof value === 'string' && /^[\d,]+(?:\.\d+)?$/.test(value)) value = Number(value.replaceAll(',', ''))
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+export interface DailyCheckinTask { scene: string; checkedInToday: boolean; reward?: number; rewardFailed: boolean }
+export interface CheckinResult { status: 'success' | 'already' | 'unavailable'; reward?: number; message?: string }
+
+/** A missing task is meaningful only in a well-formed reply for the requested campaign. */
+export function parseDailyCheckin(payload: unknown): DailyCheckinTask | undefined {
+  const data = record(record(payload)?.data)
+  if (!data || !Array.isArray(data.tasks) || data.tasks.some(task => !record(task))) throw new Error('豆包签到活动响应缺少有效任务列表。')
+  const group = string(data.campaign_group_code) ?? string(data.campaign_code)
+  if (group !== DAILY_CHECKIN_GROUP) throw new Error('豆包签到活动响应未确认当前活动。')
+  const task = data.tasks.map(record).find(row => row?.campaign_code === 'daily_signin' || row?.task_kind === 'daily_signin')
+  if (!task) return undefined
+  const scene = string(task.campaign_group_code) ?? group
+  const daily = record(task.daily_checkin)
+  if (scene !== group || !daily || typeof daily.checked_in_today !== 'boolean') throw new Error('豆包签到任务状态尚未确认。')
+  const reward = number(record(daily.reward)?.reward_amount)
+  return { scene, checkedInToday: daily.checked_in_today, ...(reward !== undefined ? { reward } : {}), rewardFailed: number(daily.reward_status) === 4 }
+}
+
+/** Only the upstream's explicit acknowledgement proves a successful claim. */
+export function parseCheckinResult(payload: unknown): CheckinResult {
+  const data = record(record(payload)?.data)
+  if (!data || data.checked_in !== true) throw new Error('豆包未确认签到完成。')
+  if (number(data.reward_status) === 4) throw new Error('豆包已记录签到，但签到奖励发放失败。')
+  const reward = number(data.reward_amount)
+  return { status: data.idempotent === true ? 'already' : 'success', ...(reward !== undefined ? { reward } : {}) }
 }
 
 /** IDs are deliberately strings. Only models explicitly grouped as work are offered. */
@@ -55,7 +85,10 @@ export function parseModels(payload: unknown): ModelConfig[] {
         const label = string(option?.name)
         return level === undefined || !label || !Number.isSafeInteger(level) ? [] : [{ id: String(level), name: label, level }]
       }) : []
-      const tags = Array.isArray(item.tag_list) ? item.tag_list.flatMap(tag => string(record(tag)?.text) ?? []) : []
+      const tags = [...new Set(Array.isArray(item.tag_list) ? item.tag_list.flatMap(tag => {
+        const label = string(record(tag)?.text)?.trim()
+        return label ? [label] : []
+      }) : [])]
       rows.push({
         id, modelItemKey: id, name, enabled: false, mode: 'work', source: 'remote',
         contextWindow: 128000, maxTokens: 8192, images: false, reasoning: true, tools: true, thinking: 'enabled',
@@ -72,7 +105,9 @@ export function parseQuota(payload: unknown): QuotaSummary {
   const data = record(record(payload)?.data)
   if (!data) throw new Error('额度响应缺少数据。')
   const windows: QuotaSummary['windows'] = []
+  const now = Date.now()
   let available: number | undefined
+  let expiringSoon: number | undefined
   for (const sectionKey of ['window_limit_section', 'enterprise_window_limit_section', 'incentive_quota_section']) {
     const section = record(data[sectionKey])
     const groups = Array.isArray(section?.window_limit_groups) ? section.window_limit_groups : []
@@ -90,6 +125,13 @@ export function parseQuota(payload: unknown): QuotaSummary {
         const actualAmounts = total !== undefined && used !== undefined
         // Rolling usage windows constrain the same credits; adding them double-counts.
         if (actualAmounts && (type === 3 || type === 4)) available = (available ?? 0) + Math.max(0, total - used)
+        // Only explicit incentive windows with a real point balance can contribute.
+        // Percentage windows and subscription credits are not reported as expiring points.
+        if (sectionKey === 'incentive_quota_section' && type === 3 && actualAmounts && end !== undefined) {
+          const endMs = end < 1e12 ? end * 1000 : end
+          const remaining = Math.max(0, total - used)
+          if (endMs > now && endMs <= now + 7 * 24 * 60 * 60 * 1000) expiringSoon = (expiringSoon ?? 0) + remaining
+        }
         windows.push({
           name,
           ...(actualAmounts ? { total, used, remaining: Math.max(0, total - used), unit: '积分' }
@@ -103,6 +145,7 @@ export function parseQuota(payload: unknown): QuotaSummary {
   return {
     ...(string(subscription?.short_name) ?? string(subscription?.product_name) ? { planName: string(subscription?.short_name) ?? string(subscription?.product_name) } : {}),
     ...(available !== undefined ? { available } : {}),
+    ...(expiringSoon !== undefined ? { expiringSoon } : {}),
     windows, updatedAt: new Date().toISOString(),
   }
 }
@@ -121,8 +164,9 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
   const model = options.model
   const levels = model.reasoningLevels ?? [{ id: '3', name: '低', level: 3 }, { id: '4', name: '中', level: 4 }, { id: '5', name: '高', level: 5 }]
   const named = { low: 3, medium: 4, mid: 4, high: 5, xhigh: 6, max: 7 } as Record<string, number>
-  const selected = levels.find(level => level.id === options.reasoningEffort)
-    ?? levels.find(level => level.level === named[options.reasoningEffort ?? 'high'])
+  const requestedEffort = options.reasoningEffort ?? model.defaultReasoningEffort
+  const selected = levels.find(level => level.id === requestedEffort)
+    ?? (requestedEffort ? levels.find(level => level.level === named[requestedEffort]) : undefined)
     ?? levels.at(-1)
   const effort = selected?.level ?? 5
   const localMessageId = randomUUID()

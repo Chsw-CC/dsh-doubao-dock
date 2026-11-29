@@ -34,5 +34,4 @@ export function apply(ctx:HostContext,config:{enabled?:boolean}={}) {
   ctx.inject(['webServer'],webCtx=>{
     for(const path of ROUTES)webCtx.effect(()=>webCtx.webServer.register({kind:'exact',path:ROUTE_PREFIX+path,handler:(req,res)=>{void handleHttp(service,req,res)}}),`doubao: ${path}`)
   })
-  return service
 }

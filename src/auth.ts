@@ -50,7 +50,7 @@ export function parseCookieHeader(raw: unknown): string {
     if (at <= 0 || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || !value || /[;\s]/.test(value)) throw new AuthError('Cookie 格式无效，请复制请求头中的 name=value 内容。', 'INVALID_COOKIE')
     pairs.set(name, value)
   }
-  if (!pairs.has('sessionid')) throw new AuthError('Cookie 缺少 sessionid，请重新登录豆包并复制完整请求头。', 'INVALID_COOKIE')
+  if (!pairs.has('sessionid')) throw new AuthError('Cookie 缺少 sessionid，请重新登录豆包并复制完整的 Cookie 请求头值。', 'INVALID_COOKIE')
   return [...pairs].map(([name, value]) => `${name}=${value}`).join('; ')
 }
 
@@ -60,7 +60,7 @@ function sessionSecret(raw: BrowserSnapshot): DoubaoSessionSecret {
   let referer = DOUBAO_LOGIN_URL
   if (raw.referer) {
     try { const url = new URL(raw.referer); if (url.origin !== 'https://www.doubao.com' || url.username || url.password) throw new Error(); url.hash = ''; referer = url.href }
-    catch { throw new AuthError('Referer 必须来自同一豆包网页登录页面。', 'INVALID_IDENTITY') }
+    catch { throw new AuthError('Referer 必须是 https://www.doubao.com 下的页面地址。', 'INVALID_IDENTITY') }
   }
   const query = sanitizeIdentityQuery(raw.query ?? {})
   if (!query.aid || !query.device_id) throw new AuthError('缺少同次登录浏览器的 aid 或 device_id。请使用浏览器登录，并在该窗口的工作模式发送一条自选消息以采集身份。', 'IDENTITY_REQUIRED')
@@ -81,7 +81,7 @@ export async function verifySession(secret: DoubaoSessionSecret, options: { fetc
     if (signal.aborted) throw new AuthError('登录验证已取消或超时，请重试。', options.signal?.aborted ? 'ABORTED' : 'TIMEOUT', 504)
     throw new AuthError('无法验证豆包登录状态，请检查网络后重试。', 'NETWORK', 502)
   }
-  if (response.status === 401 || response.status === 403) throw new AuthError('豆包登录已失效，请重新登录。', 'SESSION_EXPIRED', 401)
+  if (response.status === 401 || response.status === 403) throw new AuthError('豆包未接受当前登录会话，请重新登录并完成页面验证。', 'SESSION_EXPIRED', 401)
   if (response.status === 429) throw new AuthError('豆包暂时限制了验证请求，请稍后重试。', 'RATE_LIMITED', 429)
   if (!response.ok) throw new AuthError('豆包账号服务暂时不可用，请稍后重试。', 'UPSTREAM_ERROR', 502)
   let payload: Record<string, unknown>
@@ -89,7 +89,7 @@ export async function verifySession(secret: DoubaoSessionSecret, options: { fetc
     const text = await response.text()
     if (text.length > 1_048_576) throw new Error()
     payload = JSON.parse(text) as Record<string, unknown>
-  } catch { throw new AuthError('豆包账号服务返回了无法识别的结果，请重新登录。', 'INVALID_RESPONSE', 502) }
+  } catch { throw new AuthError('豆包账号服务返回了无法识别的结果，请稍后重试；若持续失败，可能需要更新插件。', 'INVALID_RESPONSE', 502) }
   const data = payload?.data as Record<string, unknown> | undefined
   if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.name !== 'string' || !data.name.trim() || (data.error_code !== undefined && Number(data.error_code) !== 0)) throw new AuthError('豆包登录未完成或已失效，请在浏览器中重新登录。', 'SESSION_EXPIRED', 401)
   const id = data.user_id_str ?? data.user_id ?? data.uid
@@ -179,14 +179,14 @@ export class BrowserLoginManager {
           signal.throwIfAborted()
           if (generation !== this.generation) return
           await this.options.onSession(secret, account)
-          if (generation === this.generation) this.current = { state: 'success', message: '豆包账号已连接，可以关闭登录提示。', accountName: account.nickname }
+          if (generation === this.generation) this.current = { state: 'success', message: '豆包账号已连接，可返回设置查看账号。', accountName: account.nickname }
           return
         }
         await delay(this.pollMs, undefined, { signal })
       }
       signal.throwIfAborted()
     } catch (error) {
-      if (generation === this.generation) this.current = { state: controller.signal.aborted ? 'cancelled' : 'error', message: timed.aborted ? '等待登录超时，请重新点击浏览器登录。' : safeMessage(error) }
+      if (generation === this.generation) this.current = { state: controller.signal.aborted ? 'cancelled' : 'error', message: timed.aborted ? '等待登录超时，请重新发起登录。' : safeMessage(error) }
     } finally {
       await browser?.close().catch(() => {})
       if (generation === this.generation) { this.browser = undefined; this.controller = undefined }
@@ -356,7 +356,7 @@ export async function launchLoginBrowser(options: { directory: string; signal: A
         return { cookie: [...cookies].map(([name, value]) => `${name}=${value}`).join('; '), ...identity, capturedAt: new Date().toISOString() }
       },
       async close() { options.signal.removeEventListener('abort', abort); await close() },
-      progress: () => identityPending ? '已检测到登录会话，正在等待工作身份。请在此浏览器切到「工作」，发送一条你选择的消息以完成身份采集。' : '请在弹出的独立浏览器中扫码或使用手机号登录豆包。',
+      progress: () => identityPending ? '已检测到登录会话，仍需获取工作模式的请求参数。请在此浏览器切到「工作」并手动发送一条消息，插件不会自动发送。' : '请在弹出的独立浏览器中扫码或使用手机号登录豆包。',
     }
   } catch (error) { options.signal.removeEventListener('abort', abort); await close(); throw error }
 }
