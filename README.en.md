@@ -9,6 +9,8 @@
 Browser sign-in · Multiple accounts · Model settings and tests · Credits in chat
 
 [![npm version](https://img.shields.io/npm/v/dsh-doubao-dock?logo=npm)](https://www.npmjs.com/package/dsh-doubao-dock)
+[![npm downloads](https://img.shields.io/npm/dt/dsh-doubao-dock?logo=npm)](https://www.npmjs.com/package/dsh-doubao-dock)
+[![GitHub stars](https://img.shields.io/github/stars/Jensen0925/dsh-doubao-dock?style=flat&logo=github)](https://github.com/Jensen0925/dsh-doubao-dock/stargazers)
 [![CI](https://github.com/Jensen0925/dsh-doubao-dock/actions/workflows/ci.yml/badge.svg)](https://github.com/Jensen0925/dsh-doubao-dock/actions/workflows/ci.yml)
 [![MIT License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
