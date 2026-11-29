@@ -1,4 +1,4 @@
-import test from 'node:test'
+import { test } from 'vitest'
 import assert from 'node:assert/strict'
 import { buildWorkPrompt, createDoubaoAdapter, type HostChunk } from '../src/adapter.js'
 import { DoubaoClient } from '../src/doubao/client.js'

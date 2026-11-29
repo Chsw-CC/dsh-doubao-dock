@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import {test}from'node:test'
+import {test,type TestContext}from'vitest'
 import{mkdtempSync,readFileSync,statSync,writeFileSync,rmSync}from'node:fs'
 import{tmpdir}from'node:os'
 import{join}from'node:path'
 import{DockStore}from'../src/store.js'
 import{validateModels,validateSession}from'../src/validation.js'
-function scratch(t:{after:(fn:()=>void)=>void}){const dir=mkdtempSync(join(tmpdir(),'doubao-store-test-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));return dir}
+function scratch(t:TestContext){const dir=mkdtempSync(join(tmpdir(),'doubao-store-test-'));t.onTestFinished(()=>rmSync(dir,{recursive:true,force:true}));return dir}
 const session={cookie:'sessionid=test-only-not-a-real-session; sid_tt=test',userAgent:'Test Browser/1',query:{aid:'test',device_id:'test-device'},capturedAt:'2026-11-28T10:00:00Z'}
 const model={id:'work-5',name:'工作模型',modelItemKey:'5',mode:'work',source:'manual',enabled:true,contextWindow:128000,maxTokens:8192,images:false,reasoning:true,tools:true,thinking:'auto'}
 test('sessions persist atomically with owner-only permissions; public accounts never contain secrets',t=>{

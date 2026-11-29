@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { onTestFinished, test } from 'vitest'
 import vm from 'node:vm'
 import { readFileSync } from 'node:fs'
 
@@ -378,9 +378,9 @@ test('account backups download as JSON blobs and release their temporary URL and
   assert.ok(environment.anchors.every((anchor) => !anchor.attached))
 })
 
-test('account import opens the native file chooser synchronously and cancellation needs no modal or request', async (t) => {
+test('account import opens the native file chooser synchronously and cancellation needs no modal or request', async () => {
   const app = modelPageHarness(loggedInModels([]))
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush()
   const input = accountBackupInput(app)
   let opened = 0
@@ -399,7 +399,7 @@ test('account import opens the native file chooser synchronously and cancellatio
   assert.equal(!!app.button('导入账号').props.disabled, false)
 })
 
-test('backup selection validates immediately, shows safe errors and allows the same file to retry after a service failure', async (t) => {
+test('backup selection validates immediately, shows safe errors and allows the same file to retry after a service failure', async () => {
   const state = loggedInModels([])
   let attempts = 0
   const app = modelPageHarness(state, (path) => {
@@ -407,7 +407,7 @@ test('backup selection validates immediately, shows safe errors and allows the s
     if (++attempts === 1) return Response.json({ ok: false, error: '导入服务暂不可用，请重试。' }, { status: 503 })
     return { ...structuredClone(state), added: 1, updated: 0, failed: 0, results: [{ index: 0, label: '备份账号 1', ok: true }] }
   })
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush()
   for (const file of [
     accountBackupFile('{"fixture-backup-secret-invalid-json":'),
@@ -440,14 +440,14 @@ test('backup selection validates immediately, shows safe errors and allows the s
   assert.equal(app.confirmations.length, 0)
 })
 
-test('automatic account import locks file reading and posting, reports partial failures and preserves model drafts', async (t) => {
+test('automatic account import locks file reading and posting, reports partial failures and preserves model drafts', async () => {
   const state = loggedInModels([{ ...model }])
   let finishRead, finish, reads = 0, opened = 0
   const app = modelPageHarness(state, (path) => {
     assert.equal(path, '/accounts/import-file')
     return new Promise((resolve) => { finish = resolve })
   })
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush(); await app.clickTab('模型')
   app.find((node) => node.props?.['aria-label'] === '启用 Example').props.onChange({ target: { checked: false } }); await app.flush()
   await app.clickTab('账号')
@@ -514,30 +514,28 @@ test('unmounting while a backup is being read prevents a late automatic import r
   assert.equal(app.requests.filter((call) => call.path === '/accounts/import-file').length, 0)
 })
 
-test('an active login prevents opening or reading an account backup even through a stale event callback', async (t) => {
-  for (const loginState of ['starting', 'waiting']) await t.test(loginState, async (t) => {
-    const state = { ...loggedInModels([]), login: { state: loginState, startedAt: '2026-11-29T01:00:00Z' } }
-    const app = modelPageHarness(state)
-    t.after(() => app.unmount())
-    await app.flush()
-    let opened = 0, reads = 0
-    const input = accountBackupInput(app)
-    input.props.ref.current = { click() { opened++ } }
-    assert.equal(app.button('导入账号').props.disabled, true)
-    app.button('导入账号').props.onClick()
-    const file = accountBackupFile(accountBackupFixture(), { text: async () => { reads++; return JSON.stringify(accountBackupFixture()) } })
-    const target = { files: [file], value: file.name }
-    await input.props.onChange({ target, currentTarget: target }); await app.flush()
-    assert.equal(opened, 0)
-    assert.equal(reads, 0)
-    assert.equal(app.requests.filter((call) => call.path === '/accounts/import-file').length, 0)
-  })
+test.each(['starting', 'waiting'])('an active login (%s) prevents opening or reading an account backup even through a stale event callback', async (loginState) => {
+  const state = { ...loggedInModels([]), login: { state: loginState, startedAt: '2026-11-29T01:00:00Z' } }
+  const app = modelPageHarness(state)
+  onTestFinished(() => app.unmount())
+  await app.flush()
+  let opened = 0, reads = 0
+  const input = accountBackupInput(app)
+  input.props.ref.current = { click() { opened++ } }
+  assert.equal(app.button('导入账号').props.disabled, true)
+  app.button('导入账号').props.onClick()
+  const file = accountBackupFile(accountBackupFixture(), { text: async () => { reads++; return JSON.stringify(accountBackupFixture()) } })
+  const target = { files: [file], value: file.name }
+  await input.props.onChange({ target, currentTarget: target }); await app.flush()
+  assert.equal(opened, 0)
+  assert.equal(reads, 0)
+  assert.equal(app.requests.filter((call) => call.path === '/accounts/import-file').length, 0)
 })
 
-test('cancelling all-account or per-account export confirms the plaintext credential risk and sends no request', async (t) => {
+test('cancelling all-account or per-account export confirms the plaintext credential risk and sends no request', async () => {
   const environment = accountDownloadEnvironment()
   const app = modelPageHarness(loggedInModels([]), null, { ...environment.options, confirm: false })
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush()
   app.button('导出全部').props.onClick(); await app.flush()
   app.find((node) => node.props?.['aria-label'] === '导出账号 主账号').props.onClick(); await app.flush()
@@ -550,7 +548,7 @@ test('cancelling all-account or per-account export confirms the plaintext creden
   assert.equal(environment.blobs.length, 0)
 })
 
-test('all-account and per-account exports post the requested scope and download backups without exposing credentials in the page', async (t) => {
+test('all-account and per-account exports post the requested scope and download backups without exposing credentials in the page', async () => {
   const environment = accountDownloadEnvironment()
   const state = loggedInModels([{ ...model }])
   state.accounts.push({ id: 'b', label: '备用账号' })
@@ -561,7 +559,7 @@ test('all-account and per-account exports post the requested scope and download 
     backups.push(backup)
     return { ok: true, backup }
   }, environment.options)
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush()
   app.button('导出全部').props.onClick(); await flushAccountDownloads(app, environment)
   app.find((node) => node.props?.['aria-label'] === '导出账号 备用账号').props.onClick(); await flushAccountDownloads(app, environment)
@@ -579,7 +577,7 @@ test('all-account and per-account exports post the requested scope and download 
   assert.equal(app.find((node) => node.props?.['aria-label'] === '启用 Example').props.checked, true)
 })
 
-test('account export is guarded while pending and a later server failure creates no download', async (t) => {
+test('account export is guarded while pending and a later server failure creates no download', async () => {
   const environment = accountDownloadEnvironment()
   let finish, attempts = 0
   const app = modelPageHarness(loggedInModels([]), (path) => {
@@ -587,7 +585,7 @@ test('account export is guarded while pending and a later server failure creates
     if (++attempts === 1) return new Promise((resolve) => { finish = resolve })
     return Response.json({ ok: false, error: '账号不存在或已移除。' }, { status: 404 })
   }, environment.options)
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush()
   const exportAll = app.button('导出全部').props.onClick
   const exportOne = app.find((node) => node.props?.['aria-label'] === '导出账号 主账号').props.onClick
@@ -635,7 +633,7 @@ function modelSaveStatus(app) {
 const modelTestRequests = (app) => app.requests.filter((call) => call.path === '/models/test')
 const loggedInModels = (models) => ({ ...workState(), accounts: [{ id: 'a', label: '主账号' }], activeAccountId: 'a', models })
 
-test('each saved model can be tested directly, including disabled models and unknown prices, without changing configuration', async (t) => {
+test('each saved model can be tested directly, including disabled models and unknown prices, without changing configuration', async () => {
   const state = loggedInModels([
     { ...model, id: 'high', name: '高倍率模型', badge: '0.2x' },
     { ...model, id: 'disabled', name: '未启用模型', enabled: false },
@@ -646,7 +644,7 @@ test('each saved model can be tested directly, including disabled models and unk
     assert.equal(path, '/models/test')
     return { ok: true, latencyMs: 123 }
   })
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush(); await app.clickTab('模型')
   assert.ok(app.button('测试启用模型'))
   assert.equal(app.find((node) => node.type === 'select' && node.props?.['aria-label'] === '测试模型'), undefined)
@@ -670,13 +668,13 @@ test('each saved model can be tested directly, including disabled models and unk
   assert.equal(!!app.button('保存模型配置').props.disabled, true)
 })
 
-test('only the edited or unsaved model loses its individual test action while any draft disables batch testing', async (t) => {
+test('only the edited or unsaved model loses its individual test action while any draft disables batch testing', async () => {
   const state = loggedInModels([{ ...model, id: 'edited', name: '修改中' }, { ...model, id: 'saved', name: '已保存' }])
   const app = modelPageHarness(state, (path) => {
     assert.equal(path, '/models/test')
     return { ok: true, latencyMs: 40 }
   })
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush(); await app.clickTab('模型')
   modelTestButton(app, '修改中').props.onClick(); await app.flush()
   assert.match(modelTestResult(app, '修改中'), /成功|通过/)
@@ -697,7 +695,7 @@ test('only the edited or unsaved model loses its individual test action while an
   assert.deepEqual(state.models.map((entry) => entry.id), ['edited', 'saved'])
 })
 
-test('batch testing confirms once, ignores search and filters, preserves saved order, and continues after a failed model', async (t) => {
+test('batch testing confirms once, ignores search and filters, preserves saved order, and continues after a failed model', async () => {
   const state = loggedInModels([
     { ...model, id: 'first', name: '第一项', badge: '0.8x' },
     { ...model, id: 'disabled', name: '未启用', enabled: false, badge: '0x' },
@@ -712,7 +710,7 @@ test('batch testing confirms once, ignores search and filters, preserves saved o
     inFlight++; maxInFlight = Math.max(maxInFlight, inFlight)
     return new Promise((resolve) => pending.push({ id: JSON.parse(options.body).id, finish: (result) => { inFlight--; resolve(result) } }))
   })
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush(); await app.clickTab('模型')
   app.find((node) => node.props?.['aria-label'] === '搜索模型名称或 Key').props.onChange({ target: { value: '筛选可见' } })
   app.find((node) => node.props?.['aria-label'] === '筛选模型').props.onChange({ target: { value: 'reasoning' } })
@@ -748,9 +746,9 @@ test('batch testing confirms once, ignores search and filters, preserves saved o
   assert.equal(!!app.button('保存模型配置').props.disabled, true)
 })
 
-test('cancelling either model test confirmation sends no request and leaves actions available', async (t) => {
+test('cancelling either model test confirmation sends no request and leaves actions available', async () => {
   const app = modelPageHarness(loggedInModels([{ ...model }]), null, { confirm: false })
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush(); await app.clickTab('模型')
   modelTestButton(app, 'Example').props.onClick(); await app.flush()
   app.button('测试启用模型').props.onClick(); await app.flush()
@@ -761,14 +759,14 @@ test('cancelling either model test confirmation sends no request and leaves acti
   assert.equal(app.find((node) => node.props?.['aria-label'] === '测试结果 — Example'), undefined)
 })
 
-test('model tests require a connected account and batch testing requires at least one enabled saved model', async (t) => {
+test('model tests require a connected account and batch testing requires at least one enabled saved model', async () => {
   for (const [state, individualDisabled] of [
     [{ ...workState(), models: [{ ...model }] }, true],
     [{ ...loggedInModels([{ ...model }]), activeAccountId: 'missing' }, true],
     [loggedInModels([{ ...model, enabled: false }]), false],
   ]) {
     const app = modelPageHarness(state)
-    t.after(() => app.unmount())
+    onTestFinished(() => app.unmount())
     await app.flush(); await app.clickTab('模型')
     assert.equal(!!modelTestButton(app, 'Example').props.disabled, individualDisabled)
     assert.equal(!!app.button('测试启用模型').props.disabled, true)
@@ -776,13 +774,13 @@ test('model tests require a connected account and batch testing requires at leas
   }
 })
 
-test('an individual model test prevents duplicate or batch requests until its result arrives', async (t) => {
+test('an individual model test prevents duplicate or batch requests until its result arrives', async () => {
   let finish
   const app = modelPageHarness(loggedInModels([{ ...model }]), (path) => {
     assert.equal(path, '/models/test')
     return new Promise((resolve) => { finish = resolve })
   })
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush(); await app.clickTab('模型')
   const individual = modelTestButton(app, 'Example').props.onClick
   const batch = app.button('测试启用模型').props.onClick
@@ -797,14 +795,14 @@ test('an individual model test prevents duplicate or batch requests until its re
   assert.equal(!!app.button('测试启用模型').props.disabled, false)
 })
 
-test('other pending model actions disable individual and batch tests until they finish', async (t) => {
+test('other pending model actions disable individual and batch tests until they finish', async () => {
   let finish
   const state = loggedInModels([{ ...model }])
   const app = modelPageHarness(state, (path) => {
     assert.equal(path, '/models/discover')
     return new Promise((resolve) => { finish = resolve })
   })
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush(); await app.clickTab('模型')
   app.button('同步在线目录').props.onClick(); await app.flush()
   assert.equal(!!modelTestButton(app, 'Example').props.disabled, true)
@@ -876,7 +874,7 @@ test('successful login polling reloads accounts before disposing its own request
   app.unmount()
 })
 
-test('login refresh preserves edits made while its state response is pending and discard restores the fresh catalog', async (t) => {
+test('login refresh preserves edits made while its state response is pending and discard restores the fresh catalog', async () => {
   let state = loggedInModels([{ ...model }]), releaseRefresh
   const app = pageHarness(async (path) => {
     if (path === '/state') {
@@ -892,7 +890,7 @@ test('login refresh preserves edits made while its state response is pending and
     if (path === '/quota') return { ok: true, accountId: state.activeAccountId, quota: { windows: [] } }
     throw new Error(path)
   })
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush()
   await app.button('添加豆包账号').props.onClick(); await app.flush()
   await app.clickTab('模型')
@@ -1038,7 +1036,7 @@ test('compact model cards preserve hidden work metadata and drafts across tab ch
   app.unmount()
 })
 
-test('model save feedback remains beside the button, survives tab changes and locks duplicate submissions', async (t) => {
+test('model save feedback remains beside the button, survives tab changes and locks duplicate submissions', async () => {
   const state = { ...workState(), models: [{ ...model }] }
   let finishSave, finishRefresh, submitted
   const app = pageHarness(async (path, options) => {
@@ -1052,7 +1050,7 @@ test('model save feedback remains beside the button, survives tab changes and lo
     state.models = submitted
     return { ok: true }
   })
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush(); await app.clickTab('模型')
   assert.equal(modelSaveStatus(app).props['data-state'], 'idle')
   assert.equal(app.textOf(modelSaveStatus(app)), '')
@@ -1089,7 +1087,7 @@ test('model save feedback remains beside the button, survives tab changes and lo
   assert.equal(app.button('保存模型配置').props.disabled, false)
 })
 
-test('failed model saves keep the draft and show a local error until a successful retry', async (t) => {
+test('failed model saves keep the draft and show a local error until a successful retry', async () => {
   const state = { ...workState(), models: [{ ...model }] }
   let saveCount = 0
   const app = pageHarness(async (path, options) => {
@@ -1099,7 +1097,7 @@ test('failed model saves keep the draft and show a local error until a successfu
     state.models = JSON.parse(options.body).models
     return { ok: true }
   })
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush(); await app.clickTab('模型')
   app.find((node) => node.props?.['aria-label'] === '启用 Example').props.onChange({ target: { checked: false } })
   await app.flush()
@@ -1119,7 +1117,7 @@ test('failed model saves keep the draft and show a local error until a successfu
   assert.equal(app.button('已保存').props.disabled, true)
 })
 
-test('a confirmed model save remains saved when the following state refresh fails and does not post twice', async (t) => {
+test('a confirmed model save remains saved when the following state refresh fails and does not post twice', async () => {
   const state = { ...workState(), models: [{ ...model }] }
   let committed = false
   const app = pageHarness(async (path, options) => {
@@ -1132,7 +1130,7 @@ test('a confirmed model save remains saved when the following state refresh fail
     committed = true
     return { ok: true }
   })
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush(); await app.clickTab('模型')
   app.find((node) => node.props?.['aria-label'] === '启用 Example').props.onChange({ target: { checked: false } })
   await app.flush()
@@ -1155,10 +1153,10 @@ test('a confirmed model save remains saved when the following state refresh fail
   assert.equal(app.button('保存模型配置').props.disabled, false)
 })
 
-test('invalid hidden output metadata is rejected in the save bar without sending a save request', async (t) => {
+test('invalid hidden output metadata is rejected in the save bar without sending a save request', async () => {
   const state = { ...workState(), models: [{ ...model, maxTokens: 0 }] }
   const app = modelPageHarness(state)
-  t.after(() => app.unmount())
+  onTestFinished(() => app.unmount())
   await app.flush(); await app.clickTab('模型')
   assert.equal(app.find((node) => node.type === 'input' && node.props?.type === 'number'), undefined)
   app.find((node) => node.props?.['aria-label'] === '启用 Example').props.onChange({ target: { checked: false } }); await app.flush()
@@ -1170,70 +1168,66 @@ test('invalid hidden output metadata is rejected in the save bar without sending
   assert.equal(app.button('保存模型配置').props.disabled, false)
 })
 
-test('discarding and rediscovering model drafts clear an earlier save confirmation', async (t) => {
-  for (const action of ['discard', 'discover']) await t.test(action, async (t) => {
-    const state = { ...workState(), accounts: [{ id: 'a', label: '主账号' }], models: [{ ...model }] }
-    const app = modelPageHarness(state, (path, options) => {
-      if (path === '/models/save') { state.models = JSON.parse(options.body).models; return { ok: true } }
-      assert.equal(path, '/models/discover')
-      return { ok: true, count: state.models.length }
-    })
-    t.after(() => app.unmount())
-    await app.flush(); await app.clickTab('模型')
-    const checkbox = () => app.find((node) => node.props?.['aria-label'] === '启用 Example')
-    checkbox().props.onChange({ target: { checked: false } }); await app.flush()
-    await app.button('保存模型配置').props.onClick(); await app.flush()
-    assert.equal(modelSaveStatus(app).props['data-state'], 'success')
-    if (action === 'discard') {
-      checkbox().props.onChange({ target: { checked: true } }); await app.flush()
-      app.button('放弃修改').props.onClick()
-    } else {
-      await app.button('同步在线目录').props.onClick()
-    }
-    await app.flush()
-    assert.equal(modelSaveStatus(app).props['data-state'], 'idle')
-    assert.doesNotMatch(app.textOf(modelSaveStatus(app)), /已保存/)
-    assert.ok(app.button('保存模型配置'))
-    assert.equal(modelSaveStatus(app).props['data-dirty'], false)
-    assert.equal(app.requests.filter((call) => call.path === '/models/save').length, 1)
+test.each(['discard', 'discover'])('%s clears an earlier model save confirmation', async (action) => {
+  const state = { ...workState(), accounts: [{ id: 'a', label: '主账号' }], models: [{ ...model }] }
+  const app = modelPageHarness(state, (path, options) => {
+    if (path === '/models/save') { state.models = JSON.parse(options.body).models; return { ok: true } }
+    assert.equal(path, '/models/discover')
+    return { ok: true, count: state.models.length }
   })
+  onTestFinished(() => app.unmount())
+  await app.flush(); await app.clickTab('模型')
+  const checkbox = () => app.find((node) => node.props?.['aria-label'] === '启用 Example')
+  checkbox().props.onChange({ target: { checked: false } }); await app.flush()
+  await app.button('保存模型配置').props.onClick(); await app.flush()
+  assert.equal(modelSaveStatus(app).props['data-state'], 'success')
+  if (action === 'discard') {
+    checkbox().props.onChange({ target: { checked: true } }); await app.flush()
+    app.button('放弃修改').props.onClick()
+  } else {
+    await app.button('同步在线目录').props.onClick()
+  }
+  await app.flush()
+  assert.equal(modelSaveStatus(app).props['data-state'], 'idle')
+  assert.doesNotMatch(app.textOf(modelSaveStatus(app)), /已保存/)
+  assert.ok(app.button('保存模型配置'))
+  assert.equal(modelSaveStatus(app).props['data-dirty'], false)
+  assert.equal(app.requests.filter((call) => call.path === '/models/save').length, 1)
 })
 
-test('settings expose no check-in actions even when an older backend advertises automatic check-in', async (t) => {
+test.each([{ checkinEnabled: false, autoCheckin: false }, { checkinEnabled: true, autoCheckin: true }, { autoCheckin: true }])('settings expose no check-in actions with legacy flags %j', async (flags) => {
   assert.doesNotMatch(source, /(?:request|run)\(['"]\/checkin/)
-  for (const flags of [{ checkinEnabled: false, autoCheckin: false }, { checkinEnabled: true, autoCheckin: true }, { autoCheckin: true }]) await t.test(JSON.stringify(flags), async () => {
-    const state = { ...workState(), ...flags, models: [{ ...model }], accounts: [
-      { id: 'a', label: '主账号', quota: { available: 20, windows: [] }, checkin: { status: 'success', date: '2026-11-29', reward: 20 } },
-      { id: 'b', label: '备用账号', quota: { available: 40, windows: [] } },
-    ], activeAccountId: 'a' }
-    if (!Object.hasOwn(flags, 'checkinEnabled')) delete state.checkinEnabled
-    const app = pageHarness(async (path, options) => {
-      if (path === '/state') return structuredClone(state)
-      if (path === '/quota') return { accountId: state.activeAccountId, quota: state.accounts.find((account) => account.id === state.activeAccountId).quota }
-      if (path === '/quota/refresh') { state.accounts[0].quota.available = 77; return { ok: true, accountId: 'a', quota: state.accounts[0].quota } }
-      if (path === '/accounts/check') return { ok: true, checks: [] }
-      if (path === '/accounts/activate') { state.activeAccountId = JSON.parse(options.body).id; return { ok: true } }
-      throw new Error(path)
-    })
-    await app.flush()
-    assert.doesNotMatch(app.text, /签到/)
-    assert.equal(app.find((node) => typeof node.props?.onClick === 'function' && /签到/.test(app.textOf(node))), undefined)
-    assert.equal(app.find((node) => node.type === 'input' && /签到/.test(node.props?.['aria-label'] || '')), undefined)
-    assert.ok(app.button('导入账号')); assert.ok(app.button('导出全部'))
-    await app.clickTab('模型')
-    app.find((node) => node.props?.['aria-label'] === '启用 Example').props.onChange({ target: { checked: false } })
-    await app.flush(); await app.clickTab('账号')
-    await app.button('刷新额度').props.onClick(); await app.flush()
-    assert.match(app.text, /77可用积分/)
-    await app.button('检查全部').props.onClick(); await app.flush()
-    await app.button('切换').props.onClick(); await app.flush()
-    assert.equal(state.activeAccountId, 'b')
-    assert.match(app.text, /40可用积分/)
-    await app.clickTab('模型')
-    assert.equal(app.find((node) => node.props?.['aria-label'] === '启用 Example').props.checked, false)
-    assert.equal(app.requests.filter((call) => call.path.startsWith('/checkin')).length, 0)
-    app.unmount()
+  const state = { ...workState(), ...flags, models: [{ ...model }], accounts: [
+    { id: 'a', label: '主账号', quota: { available: 20, windows: [] }, checkin: { status: 'success', date: '2026-11-29', reward: 20 } },
+    { id: 'b', label: '备用账号', quota: { available: 40, windows: [] } },
+  ], activeAccountId: 'a' }
+  if (!Object.hasOwn(flags, 'checkinEnabled')) delete state.checkinEnabled
+  const app = pageHarness(async (path, options) => {
+    if (path === '/state') return structuredClone(state)
+    if (path === '/quota') return { accountId: state.activeAccountId, quota: state.accounts.find((account) => account.id === state.activeAccountId).quota }
+    if (path === '/quota/refresh') { state.accounts[0].quota.available = 77; return { ok: true, accountId: 'a', quota: state.accounts[0].quota } }
+    if (path === '/accounts/check') return { ok: true, checks: [] }
+    if (path === '/accounts/activate') { state.activeAccountId = JSON.parse(options.body).id; return { ok: true } }
+    throw new Error(path)
   })
+  await app.flush()
+  assert.doesNotMatch(app.text, /签到/)
+  assert.equal(app.find((node) => typeof node.props?.onClick === 'function' && /签到/.test(app.textOf(node))), undefined)
+  assert.equal(app.find((node) => node.type === 'input' && /签到/.test(node.props?.['aria-label'] || '')), undefined)
+  assert.ok(app.button('导入账号')); assert.ok(app.button('导出全部'))
+  await app.clickTab('模型')
+  app.find((node) => node.props?.['aria-label'] === '启用 Example').props.onChange({ target: { checked: false } })
+  await app.flush(); await app.clickTab('账号')
+  await app.button('刷新额度').props.onClick(); await app.flush()
+  assert.match(app.text, /77可用积分/)
+  await app.button('检查全部').props.onClick(); await app.flush()
+  await app.button('切换').props.onClick(); await app.flush()
+  assert.equal(state.activeAccountId, 'b')
+  assert.match(app.text, /40可用积分/)
+  await app.clickTab('模型')
+  assert.equal(app.find((node) => node.props?.['aria-label'] === '启用 Example').props.checked, false)
+  assert.equal(app.requests.filter((call) => call.path.startsWith('/checkin')).length, 0)
+  app.unmount()
 })
 
 test('composer keeps quota refresh, account switching and settings while suppressing all check-in actions and prompts', async () => {

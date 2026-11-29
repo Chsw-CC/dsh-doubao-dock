@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { test, type TestContext } from 'node:test'
+import { test, type TestContext } from 'vitest'
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -23,7 +23,7 @@ function fixture(t: TestContext, verify: (account: Account) => Promise<SessionId
     persist = options.onSession
     return { status: () => login, start: () => { login = { state: 'waiting', message: 'test' }; return login }, cancel: async () => { login = { state: 'cancelled', message: 'test' }; return login } } as BrowserLoginManager
   } })
-  t.after(async () => { await service.dispose(); rmSync(directory, { recursive: true, force: true }) })
+  t.onTestFinished(async () => { await service.dispose(); rmSync(directory, { recursive: true, force: true }) })
   return { directory, store, service, setLogin: (value: LoginStatus) => { login = value }, persist: (secret: DoubaoSessionSecret, identity: SessionIdentity) => persist!(secret, identity) }
 }
 interface ImportReply { added: number; updated: number; failed: number; results: Array<{ index: number; label: string; ok: boolean; error?: string; code?: string }> }
@@ -180,7 +180,7 @@ test('large but supported backups round trip over HTTP while other routes retain
   const { store, service } = fixture(t)
   const server = createServer((req, res) => { void handleHttp(service, req, res) })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-  t.after(() => server.close())
+  t.onTestFinished(() => new Promise<void>(resolve => server.close(() => resolve())))
   const address = server.address(); assert.ok(address && typeof address === 'object')
   const base = `http://127.0.0.1:${address.port}${ROUTE_PREFIX}`
   const incoming = backup(['one', 'two'])
@@ -249,7 +249,7 @@ test('the original raw cookie import route still delegates to the login manager 
       return { state: 'success', message: 'test' }
     },
   }) as unknown as BrowserLoginManager, createClient: () => ({ listModels: async () => [] }) as unknown as DoubaoClient })
-  t.after(async () => { await service.dispose(); rmSync(directory, { recursive: true, force: true }) })
+  t.onTestFinished(async () => { await service.dispose(); rmSync(directory, { recursive: true, force: true }) })
   const secret = session('raw')
   const result = await service.dispatch('POST', '/accounts/import', { label: '原始导入', cookie: secret.cookie, userAgent: secret.userAgent, query: secret.query })
   assert.equal((result.login as LoginStatus).state, 'success')

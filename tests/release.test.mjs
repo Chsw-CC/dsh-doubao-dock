@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { test } from 'vitest'
 import { checkRegistryVersion, checkRelease } from '../scripts/check-release.mjs'
 import { compareVersions, NPM_REGISTRY, PACKAGE_NAME, prepareRelease, readJson, registryMetadata, repinMarketIndex, ROOT, versionEdits } from '../scripts/release.mjs'
 
@@ -11,7 +11,7 @@ function fixture(t) {
   for (const name of ['package.json', 'client.js', 'src', 'locale', 'icons', 'docs', 'screenshots.json', 'cordis.patch.yml', 'LICENSE', ...readdirSync(ROOT).filter(name => name.endsWith('.md'))]) cpSync(join(ROOT, name), join(root, name), { recursive: true })
   const pkg = readJson(root, 'package.json')
   writeFileSync(join(root, 'CHANGELOG.md'), `# Changes\n\n## [${pkg.version}] - unreleased\n\nFixture notes.\n`)
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  t.onTestFinished(() => rmSync(root, { recursive: true, force: true }))
   return { root, pkg }
 }
 const sourceCommit = '2902b832b1d69fe804a7f0695f254533697efd04'

@@ -32,6 +32,14 @@ pnpm dev --demo
 
 `pnpm check` 依次执行类型检查、离线测试、构建、发布元数据检查和包入口检查。它也会验证正式截图路径与资源是否存在，并拒绝根目录遗留的 `.preview-*.png`。
 
+离线测试使用 Vitest，在 Node 环境中运行 `tests/` 下的 `.test.ts` 和 `.test.mjs`，配置见根目录 `vitest.config.ts`：
+
+```sh
+pnpm test                            # 单次运行全部离线测试
+pnpm test:watch                      # 监听文件变更
+pnpm test tests/service.test.ts       # 只运行指定测试文件
+```
+
 浏览器交互检查使用 Chrome 和模拟数据：
 
 ```sh
