@@ -8,7 +8,7 @@ import { compareVersions, NPM_REGISTRY, PACKAGE_NAME, prepareRelease, readJson, 
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'doubao-release-test-'))
-  for (const name of ['package.json', 'client.js', 'src', 'locale', 'icons', 'docs', 'screenshots.json', 'cordis.patch.yml', ...readdirSync(ROOT).filter(name => name.endsWith('.md'))]) cpSync(join(ROOT, name), join(root, name), { recursive: true })
+  for (const name of ['package.json', 'client.js', 'src', 'locale', 'icons', 'docs', 'screenshots.json', 'cordis.patch.yml', 'LICENSE', ...readdirSync(ROOT).filter(name => name.endsWith('.md'))]) cpSync(join(ROOT, name), join(root, name), { recursive: true })
   const pkg = readJson(root, 'package.json')
   writeFileSync(join(root, 'CHANGELOG.md'), `# Changes\n\n## [${pkg.version}] - unreleased\n\nFixture notes.\n`)
   t.after(() => rmSync(root, { recursive: true, force: true }))

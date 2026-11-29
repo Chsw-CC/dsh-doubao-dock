@@ -1,131 +1,207 @@
-# Doubao Dock
+<div align="center">
 
-**Bring Doubao Work to DeepSeek Harness.** Sign in to Doubao through a separate browser window, manage accounts, discover the current Work model menu and quota, and hand model tool requests to Harness for execution.
+<img src="icons/dsh-doubao-dock-256.png" width="96" alt="Doubao Dock icon" />
 
-> This is an unofficial third-party plugin with no affiliation with Doubao, ByteDance, or DeepSeek.
+# Doubao Dock · 豆包驿站
 
-[中文说明](README.md) · [Security](SECURITY.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+**Bring Doubao Work models to DeepSeek Harness.**
 
-## Features
+Browser sign-in · Multiple accounts · Model settings and tests · Credits in chat
 
-- **Separate browser sign-in:** Log in through a dedicated Chrome or Edge window without reading or modifying an existing Doubao client or browser profile.
-- **Multiple accounts:** Keep verified accounts on your computer, rename them, switch between them, and remove them. Signing in to the same account again updates its existing session.
-- **Account import and export:** Export one or all accounts as a JSON backup. Imports verify sign-in status through read-only requests, merge matching accounts, and skip sessions that fail verification with an explanation.
-- **Check-in temporarily disabled:** Automatic, batch, and individual check-in are unavailable. Open the official Doubao client to check for available check-in rewards.
-- **Live model discovery:** Read the models, actual model keys, usage multipliers, and reasoning levels visible to your account in the Doubao Work menu. Enable the models you want to use.
-- **Streaming and tool handoff:** Receive Work responses and visible reasoning. Tool requests go to tools declared by Harness; the plugin does not run upstream commands directly.
-- **Quota and diagnostics:** View account status and quota returned by the upstream service, and copy redacted diagnostics without session credentials. An unknown quota stays unknown instead of appearing as zero.
-- **Credits beside the composer:** View the current Doubao account's credits beside the message input. Open the panel to check balances, refresh all accounts, switch accounts, or open settings. Promotional credits explicitly reported as expiring within the next seven days are shown separately; unavailable balances appear as `—`.
+[![npm version](https://img.shields.io/npm/v/dsh-doubao-dock?logo=npm)](https://www.npmjs.com/package/dsh-doubao-dock)
+[![CI](https://github.com/Jensen0925/dsh-doubao-dock/actions/workflows/ci.yml/badge.svg)](https://github.com/Jensen0925/dsh-doubao-dock/actions/workflows/ci.yml)
+[![MIT License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-### Settings preview
+[简体中文](README.md) · English
 
-| Accounts and quota | Model settings |
-| --- | --- |
-| ![Account management and quota demo](docs/assets/accounts-demo.png) | ![Model catalog and reasoning settings demo](docs/assets/models-demo.png) |
+[Install and update](#install-and-update) · [Quick start](#quick-start) · [Features](#features) · [FAQ](#faq) · [Changelog](CHANGELOG.md) · [Issues](https://github.com/Jensen0925/dsh-doubao-dock/issues)
 
-| Dark theme | Narrow layout |
-| --- | --- |
-| ![Doubao Dock dark theme demo](docs/assets/dark-demo.png) | ![Doubao Dock narrow layout demo](docs/assets/mobile-demo.png) |
+</div>
 
-These screenshots use demo data. They do not represent a particular account's available models or allowance. The actual catalog and quota depend on what the Doubao service returns for your account.
+Use your own Doubao Work account to select models in Harness, receive streaming replies and visible reasoning, and hand tool calls to Harness for execution. The plugin connects directly to the host's model picker without a separate proxy service.
 
-## Installation
+> An unofficial third-party plugin with no affiliation with Doubao, ByteDance, or the operators of DeepSeek / DeepSeek Harness. A valid account with Work access is required. Model calls and tests may consume Work allowance. See [Security](SECURITY.md).
 
-Install from GitHub through DeepSeek Harness:
+## Screenshots
 
-```bash
-dsh plugin --profile YOUR_PROFILE add github:Jensen0925/dsh-doubao-dock
+| Accounts and credits | Model settings and tests |
+| :---: | :---: |
+| [![Multiple accounts, balances, and backups](docs/assets/accounts-demo.png)](docs/assets/accounts-demo.png) | [![Live model catalog, reasoning settings, and tests](docs/assets/models-demo.png)](docs/assets/models-demo.png) |
+
+Screenshots show the standalone development preview with demo data; click to view full size. Actual models, multipliers, balances, and availability depend on what Doubao returns for your account.
+
+<details>
+<summary>Show dark theme and narrow layout</summary>
+
+![Doubao Dock dark theme](docs/assets/dark-demo.png)
+
+<img src="docs/assets/mobile-demo.png" width="390" alt="Doubao Dock account management on a narrow screen" />
+
+</details>
+
+## Install and update
+
+Before installing, you need:
+
+- **DeepSeek Harness** with third-party bundle support. Host interfaces were checked against `0.2.2-rc.5`; see the [compatibility notes (Chinese)](docs/DEVELOPMENT.md#环境准备).
+- A Doubao account with access to **Work mode**.
+- **Chrome or Edge on the computer running the plugin**, to open the separate sign-in window.
+
+### Install in Harness
+
+Open the installation entry in the plugin manager, enter the npm package name, and follow the prompts to install and enable it:
+
+```text
+dsh-doubao-dock
 ```
 
-Replace `YOUR_PROFILE` with your actual profile name. You can also enter the Git repository URL `https://github.com/Jensen0925/dsh-doubao-dock.git` in the Harness plugin manager. Git installations compile the host module through `prepare`; the browser entry `client.js` is committed with the source. If Harness asks you to allow build scripts, review the source, allow them in the corresponding profile, and retry. Published npm packages already contain the compiled files.
+The npm release includes compiled files. Check for updates in the plugin manager and restart if prompted by the host.
 
-You can also enter the npm package name `dsh-doubao-dock` in the Harness plugin manager. Running `npm install` alone installs files but does not enable the plugin. Harness versions supporting format 1 custom indexes can add this project-maintained index:
+<details>
+<summary>Other options: CLI, Git, offline package, and custom index</summary>
+
+**CLI:** If the Harness CLI is configured, run the commands below. Replace `web` with your actual profile:
+
+```sh
+# Install
+dsh plugin --profile web add dsh-doubao-dock
+
+# Update to the latest release
+dsh plugin --profile web update dsh-doubao-dock@latest
+```
+
+**Git:** Enter the repository URL in the plugin manager:
+
+```text
+https://github.com/Jensen0925/dsh-doubao-dock.git
+```
+
+Git installations compile locally. If the host asks you to allow build scripts, allow them in the relevant profile and retry.
+
+**Offline package:** Download `dsh-doubao-dock-0.2.0.tgz` from [GitHub Releases](https://github.com/Jensen0925/dsh-doubao-dock/releases), verify it against `SHA256SUMS` from the same release, and install it through the host's local package installation entry.
+
+**Custom index:** Harness versions supporting format 1 custom plugin indexes can add this project's index under **插件 → 发现 (Plugins → Discover)**:
 
 ```text
 https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/main/market-index.json
 ```
 
-The index pins a published npm version and uses its registry publication time. It does not imply official or community marketplace inclusion. See [Publishing and plugin indexes](RELEASE.md).
+The index points to published npm packages. See the [publishing guide (Chinese)](RELEASE.md#给使用者) for more installation and index details.
 
-To build a local installation package, install the Node.js version required below. If `corepack` is unavailable (it is no longer bundled starting with Node.js 25), run `npm install --global corepack` first:
+</details>
 
-```bash
-corepack enable
+Install through the Harness plugin manager or CLI. Running `npm install` alone does not enable the plugin in the host.
+
+## Quick start
+
+The settings interface uses Chinese labels.
+
+1. **Sign in:** Open **设置 → 豆包 → 账号 (Settings → Doubao → Accounts)**, choose **添加豆包账号 (Add Doubao account)**, and complete sign-in in the separate browser window.
+2. **Choose models:** Open **模型 (Models)** and review the catalog synced after sign-in. If it has not loaded, choose **同步在线目录 (Sync live catalog)**. Enable the models you want, adjust their settings, and select **保存模型配置 (Save model settings)**.
+3. **Start chatting:** Return to your conversation and select a model under **豆包工作 · Doubao Work** in the model picker.
+
+> **Still waiting after sign-in?** If the plugin reports a missing Work request identity, switch to Doubao **Work mode** in the browser window it opened, **send one message yourself**, and return to the plugin to wait for verification. The sign-in flow does not send that message for you.
+
+## Features
+
+### Accounts and backups
+
+Use **账号 (Accounts)** to add, rename, switch, or remove accounts, and check sign-in status and available allowance. Sign-in uses a separate Chrome / Edge profile without reading or modifying your existing browser or Doubao client profiles. Signing in to the same user again updates the existing session.
+
+Export one account or all accounts, or import a JSON backup created by this plugin. Imports verify identities through read-only requests, merge matching users, and report each result. Each file supports up to **2 MiB / 50 accounts**. Backups transfer accounts only, without model settings or quota data. If accounts already exist, imports preserve the current selection.
+
+**Backups contain unencrypted login credentials, including cookies. Do not share or upload them.** Expired sessions require signing in again.
+
+### Model settings and tests
+
+Use **模型 (Models)** to search by name or key, filter enabled or reasoning models, and review the credit multipliers returned by the catalog.
+
+| Setting | What it does |
+| --- | --- |
+| Enabled models | Choose which models appear in the Harness model picker. |
+| Thinking | Request thinking on or off, subject to the model's support. |
+| Default reasoning level | Choose from the levels provided by the live catalog. |
+| Context length | Adjust the context budget used by the plugin. |
+
+Changes remain drafts until you choose **保存模型配置 (Save model settings)**. Context budgets and default output lengths are plugin settings, rather than guarantees of the upstream model's actual limits.
+
+After saving, use **测试模型 (Test model)** to check one model, or **测试启用模型 (Test enabled models)** to test enabled models in sequence and view each result and duration. **Model tests send real requests and may consume Work allowance.** Account checks and credit refreshes use read-only endpoints without sending model conversations.
+
+### Credits in a conversation
+
+The entry to the right of the message input shows the current account's credits. Open it to view balances across accounts, refresh all accounts, switch manually, or open settings. Promotional credits explicitly reported as expiring within the next **seven days** are shown separately. Unavailable balances appear as `—`.
+
+You choose the account manually. The plugin does not switch accounts when allowance runs out or a request fails, and it does not automatically resend failed requests.
+
+### Activity and diagnostics
+
+**活动记录 (Activity)** keeps the latest 200 local operation results across restarts. Filter by result, refresh, or clear the records. They do not contain cookies, device parameters, or conversation content.
+
+**诊断 (Diagnostics)** summarizes plugin, account, and model status and lets you copy redacted diagnostics. When reporting an issue, include the Harness version, plugin version, reproduction steps, and diagnostic information.
+
+## Supported scope and notes
+
+- **Supported:** Text workflows, streaming replies, visible reasoning, and Harness tool handoff. Harness handles tool execution and approval; the plugin passes requests and results for tools declared in the current turn.
+- **Unavailable:** Image input, image generation, Doubao client CUA, and cloud computers.
+- **Check-in is temporarily disabled:** Automatic, batch, and individual check-in are unavailable. Check the official Doubao client for activities.
+- **Locally stored sessions:** Session files and account backups are unencrypted. See [Security](SECURITY.md) for permissions and data handling boundaries.
+
+The Doubao Work protocol is not a stable public API. Upstream changes may affect sign-in or model calls. A listed model does not guarantee account access, and balances and multipliers are not a live bill. Use accounts you own or are authorized to access.
+
+## FAQ
+
+<details>
+<summary>Why are the settings page or models missing after installation?</summary>
+
+Check that the plugin is enabled, inspect Harness loading errors, and restart if prompted. Git installations also need permission to run build scripts. After signing in, sync the catalog, enable the models you need, and save. Avoid enabling another plugin that registers the same `doubao` provider.
+
+</details>
+
+<details>
+<summary>Do I need a Doubao API key? Can I sign in on a remote server?</summary>
+
+This plugin uses the browser session of a Doubao Work account, rather than a Volcengine Ark API key. Sign-in opens Chrome / Edge on the machine running the plugin, and you need to interact with that window. Accessing a remote Harness page does not open the sign-in window on the visitor's computer.
+
+</details>
+
+<details>
+<summary>What if a session expires, allowance runs out, or a model request fails?</summary>
+
+First check sign-in status, Work permissions, and allowance on the Accounts page. If the session expires or verification is required, add the account again and complete sign-in or verification in the separate browser. If allowance runs out, manually switch to an account with available allowance. If the problem persists, check Diagnostics and include redacted information in your report.
+
+</details>
+
+<details>
+<summary>Where is local data stored? How do I migrate accounts?</summary>
+
+The default location is `~/.config/dsh-doubao-dock/state.json`. If `APPDATA` or `XDG_CONFIG_HOME` is set, the corresponding configuration directory is used; `DOUBAO_DOCK_HOME` can specify a separate directory. Use account export and import to migrate accounts. Backups contain unencrypted login credentials, the destination machine still needs access to Doubao, and expired sessions require signing in again.
+
+</details>
+
+## Development and contribution
+
+You need Node.js `^22.19.0 || >=24.9.0` and pnpm `10.18.3`. Run from the repository root:
+
+```sh
 pnpm install --frozen-lockfile
 pnpm check
-pnpm pack
-```
-
-Install the generated `dsh-doubao-dock-0.2.0.tgz` in the plugin manager, or use a local project directory if your host supports it. Avoid enabling another plugin that registers the same `doubao` provider at the same time.
-
-## Getting started
-
-The plugin settings currently use Chinese labels; translations are included below.
-
-1. Open **Settings → 豆包 → 账号 (Accounts)** and choose **添加豆包账号 (Add Doubao account)**. Chrome or Edge must be installed on your computer.
-2. Sign in to Doubao in the new browser window. If the plugin still needs the Work request identity, switch to Doubao **Work** in that window and **send one message yourself**. The sign-in process does not send a message automatically.
-3. Refresh the model catalog after signing in. On the **模型 (Models)** tab, check the models you need, choose their default reasoning level, thinking setting, and context length, then save. Reasoning levels come from the live catalog; image input is currently unavailable.
-4. Return to the Harness model picker and select a model under **豆包工作 (Doubao Work)**.
-
-If the session expires or the service requests verification, complete verification in the separate browser or sign in again. The plugin does not bypass verification challenges, account permissions, or quota limits.
-
-To back up or migrate accounts, choose **导出全部 (Export all)** on the Accounts page or **导出 (Export)** beside an individual account. Choose **导入账号 (Import accounts)** and select a JSON file to validate and import its accounts immediately. Each file supports up to 2 MiB and 50 accounts. Imports preserve model configuration and the currently selected account. **Backups contain plain-text login credentials, including cookies. Do not share or upload them; expired sessions require signing in again.**
-
-## Scope and limitations
-
-- This version supports text workflows, visible reasoning, and Harness tool handoff. Image uploads, image generation, Doubao client CUA, and cloud computers are outside its current scope.
-- Models come from the Doubao Work menu. Names, usage multipliers, and permissions may change. A visible model is not a guarantee that your account can always call it. The context budget and default output length are plugin settings, not the actual limits of the Doubao model.
-- **测试模型 (Test model)** on each model checks that model individually. **测试启用模型 (Test enabled models)** checks all saved, enabled models in sequence and shows each result. Tests send real requests and may consume Work allowance. Account checks and quota refreshes are read-only operations.
-- Real reward claiming with browser sessions has not been verified. Check-in timers do not run, and manual claims and attempts to enable automatic check-in are rejected. Saved accounts and historical records are retained.
-- Harness executes tool calls. The plugin only accepts host tools declared for the current turn, and Harness returns the actual results to subsequent context.
-- The Doubao Work protocol is not a stable public API. Upstream changes, account restrictions, or risk challenges can interrupt sign-in or model requests.
-- Only sign in to accounts you own or are authorized to use.
-- Login sessions are stored in plain text in a local configuration file. On systems that support POSIX permissions, the plugin restricts access to the current user; access on Windows depends on the system configuration. The file is not encrypted with an OS keychain or DPAPI. Protect your system account and never share cookies or browser request identity data.
-
-Sessions are stored at `~/.config/dsh-doubao-dock/state.json` by default. When `APPDATA` or `XDG_CONFIG_HOME` is set, the corresponding configuration directory is used. Set `DOUBAO_DOCK_HOME` to use a separate directory. See [Security](SECURITY.md) for details.
-
-## Development and verification
-
-Requires Node.js `^22.19.0 || >=24.9.0` and pnpm `10.18.3` (pinned through `packageManager`). If `corepack` is unavailable, run `npm install --global corepack` first. Host interfaces were checked against DeepSeek Harness `0.2.2-rc.5`; compatibility with every earlier version is not claimed.
-
-```bash
-corepack enable
-pnpm install --frozen-lockfile
-pnpm check
-```
-
-Start the preview with simulated accounts and a mock upstream service:
-
-```bash
 pnpm dev --demo
 ```
 
-Demo mode uses temporary data and consumes no real allowance. Running `pnpm dev` without demo mode uses a separate `.preview-data/` directory and does not read accounts from an installed copy of the plugin. Sign-in and model tests in that mode contact the Doubao service.
+The demo preview uses simulated accounts and a mock upstream service without consuming real allowance. See the [development guide (Chinese)](docs/DEVELOPMENT.md) for setup, browser checks, screenshot updates, and local packaging.
 
-Run the browser interaction checks with Chrome and simulated data:
+| Document | Contents |
+| --- | --- |
+| [Development guide (Chinese)](docs/DEVELOPMENT.md) | Setup, preview, automated checks, and directory conventions. |
+| [Implementation notes](docs/IMPLEMENTATION.md) | Protocol adaptation, tool handoff, and verification boundaries. |
+| [Commit and version rules](COMMITS.md) | Commit messages, generated artifacts, and versioning. |
+| [Publishing and plugin indexes](RELEASE.md) | npm publishing, release checks, and index maintenance. |
+| [Changelog](CHANGELOG.md) | Changes in each version. |
 
-```bash
-pnpm exec playwright install chrome
-pnpm test:ui
-```
+Give the project a Star on [GitHub](https://github.com/Jensen0925/dsh-doubao-dock), and share feedback and improvements through [Issues](https://github.com/Jensen0925/dsh-doubao-dock/issues) or a pull request.
 
-### Directory and artifact conventions
+## License and acknowledgments
 
-- `src/` contains plugin service sources. `client.js` is the browser entry loaded by the host and stays at the project root. `scripts/` contains development and verification scripts; `tests/` contains automated tests.
-- `icons/` contains plugin icons. `docs/assets/` contains demo screenshots referenced by documentation and listed in `screenshots.json`. Run `pnpm test:ui --screenshots` to update them.
-- Keep temporary preview images and UI test screenshots in `test-results/ui/`, outside the project root. Git ignores this directory, and CI collects failure screenshots from it.
-- `dist/` contains build output. `.preview-data/` contains separate local data for the normal development preview and may include sign-in credentials. Both directories are ignored by Git and must not be committed manually.
+Licensed under [MIT](LICENSE). See [Third-party notices and acknowledgments](THIRD_PARTY_NOTICES.md) for reference projects, dependencies, and their licenses.
 
-`pnpm check` also validates documentation screenshot paths and required assets, and rejects leftover `.preview-*.png` files at the project root.
-
-### CI and releases
-
-Branch pushes and pull requests run `pnpm check` on Node.js 22/24, verify the installation archive, and run a separate Chrome UI smoke test in GitHub Actions. Another job uses `bowenliang123/dsh-plugin-checker` to verify plugin installation and bundle registration against DeepSeek Harness `0.2.2-rc.5`. CI can also be started manually from the Actions page. The verified `.tgz` and `SHA256SUMS` are retained as workflow artifacts.
-
-The release and index process follows `Jensen0925/dsh-codearts-dock`. Ordinary commits and pushes to `main` only run CI. Upgrade versions explicitly with `node scripts/release.mjs X.Y.Z`, commit as `chore: release vX.Y.Z`, then push the matching tag to publish. Manual Release runs default to verification and packaging; disabling `dry_run` requires selecting the matching version tag.
-
-The release workflow disables dependency caching, reruns the complete CI, verifies the tag and unpublished version, then publishes the same verified `.tgz` through npm Trusted Publishing (OIDC) with provenance. Stable versions use `latest`; prereleases use `next`. A GitHub Release with the archive, SHA256 checksums, and release notes is created only after npm publishing succeeds. Initial npm authorization requires the maintainer's sign-in and 2FA; no local publishing token is stored.
-
-After publishing succeeds, run `node scripts/release.mjs --repin` to update `market-index.json` from the registry version and actual publication time, then commit the index separately. See [Publishing and plugin indexes](RELEASE.md) for authorization, releases, retries, and community submissions; [Commit and version rules](COMMITS.md) for versioning; and [Changelog](CHANGELOG.md) for changes.
-
-See the [English overview](docs/DETAIL.md), [Chinese overview](docs/DETAIL.zh.md), [implementation notes](docs/IMPLEMENTATION.md), and [third-party notices](THIRD_PARTY_NOTICES.md) for more information.
+Doubao, 字节跳动 / ByteDance, DeepSeek, and DeepSeek Harness names and trademarks belong to their respective owners and are used only to identify compatible services.
