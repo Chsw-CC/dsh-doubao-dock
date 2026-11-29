@@ -89,6 +89,54 @@ test('quota arriving after an account switch is never presented as the new accou
  assert.equal(store.snapshot().quota[a.id].available,99);assert.equal(store.snapshot().quota[b.id],undefined)
 })
 
+test('account checks discard stale identity successes and failures after renewal, removal or disposal',async t=>{
+ for(const action of ['renew','remove','readd','dispose']as const)for(const outcome of ['success','failure']as const)await t.test(`${action}: ${outcome}`,async child=>{
+  const dir=mkdtempSync(join(tmpdir(),'doubao-account-check-race-')),store=new DockStore(dir)
+  const account=store.saveSession(session,{userId:'check-user',nickname:'原身份'},'原账号','browser')
+  let finish:((identity:{userId:string;nickname:string})=>void)|undefined,fail:((error:Error)=>void)|undefined,quotaCalls=0
+  const service=new DockService({store,createClient:()=>({getIdentity:()=>new Promise((resolve,reject)=>{finish=resolve;fail=reject}),getQuota:async()=>{quotaCalls++;return{windows:[],updatedAt:new Date().toISOString()}}})as unknown as DoubaoClient})
+  child.after(async()=>{await service.dispose();rmSync(dir,{recursive:true,force:true})})
+  const pending=service.dispatch('POST','/accounts/check',{id:account.id})
+  const rejected=assert.rejects(pending,error=>{assert.equal((error as {status?:number}).status,409);assert.equal((error as {code?:string}).code,action==='dispose'?'DISPOSED':'ACCOUNT_CHANGED');return true})
+  assert.ok(finish);assert.ok(fail)
+  if(action==='renew'){
+   const renewed=store.saveSession({...session,cookie:'sessionid=renewed-check-session',capturedAt:new Date(Date.now()+1000).toISOString()},{userId:'check-user',nickname:'更新身份'},'更新账号','browser')
+   assert.equal(renewed.id,account.id)
+  }else if(action==='dispose')await service.dispose()
+  else{
+   await service.dispatch('POST','/accounts/remove',{id:account.id})
+   if(action==='readd')assert.notEqual(store.saveSession(session,{userId:'check-user',nickname:'重新加入身份'},'重新加入账号','browser').id,account.id)
+  }
+  const before=store.snapshot()
+  if(outcome==='success')finish({userId:'check-user',nickname:'过期请求身份'})
+  else fail(new DoubaoError('旧会话已过期','AUTH',401))
+  await rejected
+  assert.deepEqual(store.snapshot(),before,'a stale check must not overwrite identity, health or activities')
+  assert.equal(quotaCalls,0,'a stale identity check must not start another upstream request')
+ })
+})
+
+test('account checks discard stale health while the optional quota request is pending',async t=>{
+ for(const action of ['renew','readd','dispose']as const)for(const outcome of ['success','failure']as const)await t.test(`${action}: ${outcome}`,async child=>{
+  const dir=mkdtempSync(join(tmpdir(),'doubao-account-check-quota-race-')),store=new DockStore(dir)
+  const account=store.saveSession(session,{userId:'quota-check-user'},'账号','browser')
+  let finish:((quota:{windows:never[];updatedAt:string})=>void)|undefined,fail:((error:Error)=>void)|undefined
+  const service=new DockService({store,createClient:()=>({getIdentity:async()=>({userId:'quota-check-user',nickname:'已验证身份'}),getQuota:()=>new Promise((resolve,reject)=>{finish=resolve;fail=reject})})as unknown as DoubaoClient})
+  child.after(async()=>{await service.dispose();rmSync(dir,{recursive:true,force:true})})
+  const pending=service.dispatch('POST','/accounts/check',{id:account.id})
+  const rejected=assert.rejects(pending,error=>{assert.equal((error as {status?:number}).status,409);assert.equal((error as {code?:string}).code,action==='dispose'?'DISPOSED':'ACCOUNT_CHANGED');return true})
+  await Promise.resolve();assert.ok(finish);assert.ok(fail)
+  if(action==='renew')store.saveSession({...session,cookie:'sessionid=renewed-quota-check-session'},{userId:'quota-check-user',nickname:'更新身份'},'更新账号','browser')
+  else if(action==='dispose')await service.dispose()
+  else{await service.dispatch('POST','/accounts/remove',{id:account.id});store.saveSession(session,{userId:'quota-check-user',nickname:'重新加入身份'},'重新加入账号','browser')}
+  const before=store.snapshot()
+  if(outcome==='success')finish({windows:[],updatedAt:new Date().toISOString()})
+  else fail(new DoubaoError('额度暂不可用','SERVER',503))
+  await rejected
+  assert.deepEqual(store.snapshot(),before,'optional quota completion must not restore stale health or activities')
+ })
+})
+
 test('refreshing all account quotas is bounded, returns safe partial failures, and publishes cached summaries',async t=>{
  const dir=mkdtempSync(join(tmpdir(),'doubao-all-quota-'));t.after(()=>rmSync(dir,{recursive:true,force:true}))
  const store=new DockStore(dir),accounts=Array.from({length:9},(_,index)=>store.saveSession({...session,cookie:`sessionid=quota-${index}`},{userId:`quota-${index}`},`账号 ${index}`,'browser'))

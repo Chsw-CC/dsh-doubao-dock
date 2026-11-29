@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Verify the release package without publishing
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -16,9 +22,11 @@ jobs:
   checks:
     name: Release checks
     uses: ./.github/workflows/ci.yml
+    with:
+      release: true
 
   publish:
-    name: Publish to npm
+    name: Verify package and publish to npm
     needs: checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -34,18 +42,22 @@ jobs:
           node-version: '24'
           registry-url: https://registry.npmjs.org/
           package-manager-cache: false
-      - name: Verify tag matches package version
+      - name: Verify publishing target
         env:
           RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_REF_TYPE: ${{ github.ref_type }}
+          RELEASE_PUBLISH: ${{ github.event_name == 'push' || inputs.dry_run == false }}
         run: |
           node --input-type=module <<'NODE'
           import { readFileSync } from 'node:fs'
           const { version } = JSON.parse(readFileSync('package.json', 'utf8'))
-          if (process.env.RELEASE_TAG !== `v${version}`) {
+          if (process.env.RELEASE_PUBLISH === 'true' && (process.env.RELEASE_REF_TYPE !== 'tag' || process.env.RELEASE_TAG !== `v${version}`)) {
             console.error(`Release tag must be v${version}, received ${process.env.RELEASE_TAG}`)
             process.exit(1)
           }
           NODE
+      - name: Verify release metadata and unpublished version
+        run: node scripts/check-release.mjs --unpublished
       - name: Download verified installation package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -54,11 +66,31 @@ jobs:
       - name: Verify package checksum
         working-directory: ${{ runner.temp }}/package
         run: sha256sum --check SHA256SUMS
+      - name: Verify archive version
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, readdirSync } from 'node:fs'
+          import { join } from 'node:path'
+          import { execFileSync } from 'node:child_process'
+          import assert from 'node:assert/strict'
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
+          const directory = join(process.env.RUNNER_TEMP, 'package')
+          const archives = readdirSync(directory).filter(name => name.endsWith('.tgz'))
+          assert.equal(archives.length, 1)
+          const packed = JSON.parse(execFileSync('tar', ['-xOf', join(directory, archives[0]), 'package/package.json'], { encoding: 'utf8' }))
+          assert.equal(packed.name, pkg.name)
+          assert.equal(packed.version, pkg.version)
+          NODE
+      - name: Verify npm supports Trusted Publishing
+        run: npm install --global npm@11.21.3 --registry=https://registry.npmjs.org/
       # Configure npm Trusted Publishing for Jensen0925/dsh-doubao-dock,
       # workflow release.yml, with direct npm publish enabled. No npm token is used.
       - name: Publish verified package to npm with OIDC
+        if: github.event_name == 'push' || inputs.dry_run == false
         env:
           RELEASE_TAG: ${{ github.ref_name }}
+          NODE_AUTH_TOKEN: ''
+          NPM_TOKEN: ''
         shell: bash
         run: |
           dist_tag=latest
@@ -66,11 +98,16 @@ jobs:
             dist_tag=next
           fi
           npm publish "$RUNNER_TEMP/package/"*.tgz \
+            --registry=https://registry.npmjs.org/ \
             --access public --provenance --ignore-scripts --tag "$dist_tag"
+      - name: Report dry run
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run != false
+        run: echo 'Release checks passed. The verified installation package is available in the installation-package artifact; nothing was published.'
 
   release:
     name: Publish GitHub Release
     needs: publish
+    if: github.event_name == 'push' || inputs.dry_run == false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

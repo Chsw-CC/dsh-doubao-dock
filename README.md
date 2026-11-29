@@ -37,9 +37,17 @@
 dsh plugin --profile YOUR_PROFILE add github:Jensen0925/dsh-doubao-dock
 ```
 
-将 `YOUR_PROFILE` 替换为你实际使用的 profile。首次从 GitHub 安装时，宿主可能提示允许运行构建脚本；安装前请检查并信任代码来源。也可以在 Harness 插件管理器中搜索 **Doubao Dock**（插件市场收录后）。
+将 `YOUR_PROFILE` 替换为你实际使用的 profile。也可以在 Harness 插件管理页输入 Git 仓库地址 `https://github.com/Jensen0925/dsh-doubao-dock.git`。Git 安装会通过 `prepare` 编译宿主模块；浏览器入口 `client.js` 已随源码提交。若宿主提示允许运行构建脚本，请检查代码来源，并在对应 profile 中允许后重试。npm 发布包已包含编译文件。
 
-手动构建本地安装包：
+也可以在 Harness 插件管理页的安装入口输入 npm 包名 `dsh-doubao-dock`。单独运行 `npm install` 只会安装文件，不会启用插件。支持格式 1 自定义插件索引的 Harness 版本，可添加项目维护的索引：
+
+```text
+https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/main/market-index.json
+```
+
+索引固定到已发布的 npm 版本，发布时间来自 registry；它不代表官方或社区市场收录。完整说明见 [发布与插件索引](RELEASE.md)。
+
+手动构建本地安装包前，请安装下文要求的 Node.js。若找不到 `corepack`（Node.js 25 起不再自带），先执行 `npm install --global corepack`：
 
 ```bash
 corepack enable
@@ -48,7 +56,7 @@ pnpm check
 pnpm pack
 ```
 
-然后在插件管理器中安装生成的 `dsh-doubao-dock-0.1.1.tgz`，或按宿主支持的本地目录方式安装项目。不要同时启用另一个注册同名 `doubao` provider 的插件。
+然后在插件管理器中安装生成的 `dsh-doubao-dock-0.2.0.tgz`，或按宿主支持的本地目录方式安装项目。不要同时启用另一个注册同名 `doubao` provider 的插件。
 
 ## 开始使用
 
@@ -75,7 +83,7 @@ pnpm pack
 
 ## 开发与验证
 
-需要 Node.js `^22.19.0 || >=24.9.0` 和 pnpm `10.18.3`（已通过 `packageManager` 固定版本）。宿主接口按 DeepSeek Harness `0.2.2-rc.5` 核对，尚未声明与所有历史版本兼容。
+需要 Node.js `^22.19.0 || >=24.9.0` 和 pnpm `10.18.3`（已通过 `packageManager` 固定版本）。若找不到 `corepack`，先执行 `npm install --global corepack`。宿主接口按 DeepSeek Harness `0.2.2-rc.5` 核对，尚未声明与所有历史版本兼容。
 
 ```bash
 corepack enable
@@ -98,29 +106,23 @@ pnpm exec playwright install chrome
 pnpm test:ui
 ```
 
+### 目录与产物约定
+
+- `src/` 为插件服务源码，`client.js` 是宿主加载的浏览器入口，保留在根目录；`scripts/` 存放开发与检查脚本，`tests/` 存放自动化测试。
+- `icons/` 存放插件图标；`docs/assets/` 只存放文档正式引用的演示截图，并在 `screenshots.json` 中登记。需要更新时运行 `pnpm test:ui --screenshots`。
+- 临时预览截图和界面测试截图统一放在 `test-results/ui/`，不放在项目根目录。该目录由 Git 忽略，CI 失败截图也从这里收集。
+- `dist/` 是构建产物；`.preview-data/` 是普通开发预览的独立本机数据，可能包含登录凭据。两者均由 Git 忽略，不应手动提交。
+
+`pnpm check` 同时检查正式截图路径与资源是否存在，并拒绝根目录遗留的 `.preview-*.png`。
+
 ### CI 与发布
 
 推送分支或提交 Pull Request 后，GitHub Actions 会在 Node.js 22/24 上执行 `pnpm check`、检查安装包内容，并运行独立的 Chrome 界面检查。另一个检查任务使用 `bowenliang123/dsh-plugin-checker`，在 DeepSeek Harness `0.2.2-rc.5` 中验证插件安装与 bundle 注册。也可以在 Actions 页面手动触发 CI。检查通过的 `.tgz` 和 `SHA256SUMS` 会保存为工作流产物。
 
-Release 参考 `bowenliang123/dsh-context`，通过 npm Trusted Publishing（OIDC）发布，不使用长期 npm token。首次启用前，在 npm 的 `dsh-doubao-dock` 包设置中添加 GitHub Actions Trusted Publisher：
+发布与索引流程参考 `Jensen0925/dsh-codearts-dock`。普通提交和推送 `main` 只运行 CI；版本只在准备发行时由 `node scripts/release.mjs X.Y.Z` 统一升级。发布提交使用 `chore: release vX.Y.Z`，推送匹配的标签后才正式发布。手动运行 Release 默认只校验和打包；关闭 `dry_run` 时必须选择匹配的版本标签。
 
-| 字段 | 值 |
-| --- | --- |
-| Organization or user | `Jensen0925` |
-| Repository | `dsh-doubao-dock` |
-| Workflow filename | `release.yml`（只填文件名） |
-| Environment name | 留空（工作流未设置 environment） |
-| Allowed actions | 启用直接执行 `npm publish` |
+Release 工作流禁用依赖缓存、重新执行完整 CI，校验版本与标签、确认版本尚未发布，再通过 npm Trusted Publishing（OIDC）发布已校验的同一份 `.tgz`，附带 provenance。正式版使用 `latest`，预发布使用 `next`。npm 成功后才创建附带安装包、SHA256 和发布说明的 GitHub Release。首次 npm 授权需本人完成登录和 2FA，本地不保存发布令牌。
 
-新建 Trusted Publisher 后需在 2 天内成功发布一次；若已过期，需要删除后重新添加。没有这项 npm 侧配置时，OIDC 发布会失败。配置要求见 [npm Trusted Publishing 文档](https://docs.npmjs.com/trusted-publishers/)。
-
-发布前更新 `package.json` 中的版本号，并同步 `src/service.ts` 的 `VERSION`、`src/protocol/host.ts` 的 User-Agent 版本、`client.js` 的备用显示版本及 README 中的安装包文件名。提交并推送后，再推送同名的 `v` 标签。例如将版本更新为 `0.1.1` 后：
-
-```bash
-git tag v0.1.1
-git push origin v0.1.1
-```
-
-Release 工作流会禁用依赖缓存并重新运行完整 CI，确认标签与 `package.json` 版本一致，再将已校验的同一份 `.tgz` 发布到 npm，并生成 provenance。正式版使用 npm 的 `latest` 标签；`v0.2.0-rc.1` 等预发布版本使用 `next`，不会覆盖正式版。npm 发布成功后，工作流创建附带安装包、SHA256 校验文件和自动发布说明的 GitHub Release，预发布版本会标记为 Pre-release。GitHub 发布使用仓库自带的 `GITHUB_TOKEN`。
+发布成功后运行 `node scripts/release.mjs --repin`，用 registry 中的版本和真实发布时间更新 `market-index.json`，再单独提交索引。完整首次授权、发布、重试和社区索引步骤见 [发布与插件索引](RELEASE.md)，版本规则见 [提交与版本规则](COMMITS.md)，本次变更见 [更新记录](CHANGELOG.md)。
 
 更多内容见 [英文项目简介](docs/DETAIL.md)、[中文详细说明](docs/DETAIL.zh.md)、[实现说明](docs/IMPLEMENTATION.md) 和 [第三方组件与致谢](THIRD_PARTY_NOTICES.md)。

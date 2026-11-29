@@ -37,9 +37,17 @@ Install from GitHub through DeepSeek Harness:
 dsh plugin --profile YOUR_PROFILE add github:Jensen0925/dsh-doubao-dock
 ```
 
-Replace `YOUR_PROFILE` with your actual profile name. On the first GitHub installation, Harness may ask you to allow build scripts; review and trust the source before allowing them. You can also search for **Doubao Dock** in the Harness plugin manager once it is listed in the marketplace.
+Replace `YOUR_PROFILE` with your actual profile name. You can also enter the Git repository URL `https://github.com/Jensen0925/dsh-doubao-dock.git` in the Harness plugin manager. Git installations compile the host module through `prepare`; the browser entry `client.js` is committed with the source. If Harness asks you to allow build scripts, review the source, allow them in the corresponding profile, and retry. Published npm packages already contain the compiled files.
 
-To build a local installation package:
+You can also enter the npm package name `dsh-doubao-dock` in the Harness plugin manager. Running `npm install` alone installs files but does not enable the plugin. Harness versions supporting format 1 custom indexes can add this project-maintained index:
+
+```text
+https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/main/market-index.json
+```
+
+The index pins a published npm version and uses its registry publication time. It does not imply official or community marketplace inclusion. See [Publishing and plugin indexes](RELEASE.md).
+
+To build a local installation package, install the Node.js version required below. If `corepack` is unavailable (it is no longer bundled starting with Node.js 25), run `npm install --global corepack` first:
 
 ```bash
 corepack enable
@@ -48,7 +56,7 @@ pnpm check
 pnpm pack
 ```
 
-Install the generated `dsh-doubao-dock-0.1.1.tgz` in the plugin manager, or use a local project directory if your host supports it. Avoid enabling another plugin that registers the same `doubao` provider at the same time.
+Install the generated `dsh-doubao-dock-0.2.0.tgz` in the plugin manager, or use a local project directory if your host supports it. Avoid enabling another plugin that registers the same `doubao` provider at the same time.
 
 ## Getting started
 
@@ -78,7 +86,7 @@ Sessions are stored at `~/.config/dsh-doubao-dock/state.json` by default. When `
 
 ## Development and verification
 
-Requires Node.js `^22.19.0 || >=24.9.0` and pnpm `10.18.3` (pinned through `packageManager`). Host interfaces were checked against DeepSeek Harness `0.2.2-rc.5`; compatibility with every earlier version is not claimed.
+Requires Node.js `^22.19.0 || >=24.9.0` and pnpm `10.18.3` (pinned through `packageManager`). If `corepack` is unavailable, run `npm install --global corepack` first. Host interfaces were checked against DeepSeek Harness `0.2.2-rc.5`; compatibility with every earlier version is not claimed.
 
 ```bash
 corepack enable
@@ -101,29 +109,23 @@ pnpm exec playwright install chrome
 pnpm test:ui
 ```
 
+### Directory and artifact conventions
+
+- `src/` contains plugin service sources. `client.js` is the browser entry loaded by the host and stays at the project root. `scripts/` contains development and verification scripts; `tests/` contains automated tests.
+- `icons/` contains plugin icons. `docs/assets/` contains demo screenshots referenced by documentation and listed in `screenshots.json`. Run `pnpm test:ui --screenshots` to update them.
+- Keep temporary preview images and UI test screenshots in `test-results/ui/`, outside the project root. Git ignores this directory, and CI collects failure screenshots from it.
+- `dist/` contains build output. `.preview-data/` contains separate local data for the normal development preview and may include sign-in credentials. Both directories are ignored by Git and must not be committed manually.
+
+`pnpm check` also validates documentation screenshot paths and required assets, and rejects leftover `.preview-*.png` files at the project root.
+
 ### CI and releases
 
 Branch pushes and pull requests run `pnpm check` on Node.js 22/24, verify the installation archive, and run a separate Chrome UI smoke test in GitHub Actions. Another job uses `bowenliang123/dsh-plugin-checker` to verify plugin installation and bundle registration against DeepSeek Harness `0.2.2-rc.5`. CI can also be started manually from the Actions page. The verified `.tgz` and `SHA256SUMS` are retained as workflow artifacts.
 
-Following `bowenliang123/dsh-context`, releases publish through npm Trusted Publishing (OIDC) without a long-lived npm token. Before enabling it, add a GitHub Actions Trusted Publisher in the npm settings for `dsh-doubao-dock`:
+The release and index process follows `Jensen0925/dsh-codearts-dock`. Ordinary commits and pushes to `main` only run CI. Upgrade versions explicitly with `node scripts/release.mjs X.Y.Z`, commit as `chore: release vX.Y.Z`, then push the matching tag to publish. Manual Release runs default to verification and packaging; disabling `dry_run` requires selecting the matching version tag.
 
-| Field | Value |
-| --- | --- |
-| Organization or user | `Jensen0925` |
-| Repository | `dsh-doubao-dock` |
-| Workflow filename | `release.yml` (filename only) |
-| Environment name | Leave blank (the workflow does not set an environment) |
-| Allowed actions | Enable direct `npm publish` |
+The release workflow disables dependency caching, reruns the complete CI, verifies the tag and unpublished version, then publishes the same verified `.tgz` through npm Trusted Publishing (OIDC) with provenance. Stable versions use `latest`; prereleases use `next`. A GitHub Release with the archive, SHA256 checksums, and release notes is created only after npm publishing succeeds. Initial npm authorization requires the maintainer's sign-in and 2FA; no local publishing token is stored.
 
-A new Trusted Publisher must complete a successful publish within 2 days. Delete and recreate it if it expires. OIDC publishing will fail until this npm-side configuration is in place. See the [npm Trusted Publishing documentation](https://docs.npmjs.com/trusted-publishers/) for configuration requirements.
-
-To release, update the version in `package.json` and synchronize `VERSION` in `src/service.ts`, the User-Agent version in `src/protocol/host.ts`, the fallback display version in `client.js`, and the installation archive filename in both READMEs. Commit and push these changes, then push a matching `v` tag. For example, after updating the version to `0.1.1`:
-
-```bash
-git tag v0.1.1
-git push origin v0.1.1
-```
-
-The release workflow disables dependency caching and reruns the full CI, verifies that the tag matches the package version, and publishes the same verified `.tgz` to npm with provenance. Stable releases use npm's `latest` tag; pre-releases such as `v0.2.0-rc.1` use `next` without replacing the stable version. After npm publishing succeeds, it creates a GitHub Release with the installation archive, SHA256 checksums, and generated release notes. Pre-release versions are marked accordingly. GitHub publishing uses the repository's built-in `GITHUB_TOKEN`.
+After publishing succeeds, run `node scripts/release.mjs --repin` to update `market-index.json` from the registry version and actual publication time, then commit the index separately. See [Publishing and plugin indexes](RELEASE.md) for authorization, releases, retries, and community submissions; [Commit and version rules](COMMITS.md) for versioning; and [Changelog](CHANGELOG.md) for changes.
 
 See the [English overview](docs/DETAIL.md), [Chinese overview](docs/DETAIL.zh.md), [implementation notes](docs/IMPLEMENTATION.md), and [third-party notices](THIRD_PARTY_NOTICES.md) for more information.

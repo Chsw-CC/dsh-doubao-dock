@@ -4,7 +4,7 @@ import { BrowserLoginManager, AuthError, type BrowserLoginOptions } from './auth
 import { CheckinRequestError, DoubaoClient } from './doubao/client.js'
 import { ACCOUNT_BACKUP_FORMAT, ACCOUNT_IMPORT_MAX_BYTES, InputError, object, text, validateAccountBackup, validateModels } from './validation.js'
 import type { Account, AccountBackup, CheckinStatus, Health, ModelConfig, QuotaSummary, VerifiedAccountImport } from './types.js'
-export const VERSION='0.1.1'
+export const VERSION='0.2.0'
 export const ROUTE_PREFIX='/plugins/dsh-doubao-dock'
 export const CHECKIN_TIMEZONE='Asia/Shanghai'
 export function checkinDate(now=Date.now()):string{return new Date(now+8*60*60*1000).toISOString().slice(0,10)}
@@ -262,8 +262,11 @@ export class DockService {
   }
   private async checkAccount(account:Account):Promise<Health>{
     const started=Date.now();let health:Health
-    try{const identity=await this.client(account).getIdentity();health={state:'available',checkedAt:new Date().toISOString(),latencyMs:Date.now()-started,message:'登录验证成功（只读检查）'};this.store.mutate(d=>{const row=d.accounts.find(a=>a.id===account.id);if(row)row.identity=identity});try{await this.quota(account)}catch{/* Quota is independently optional. */}}
+    const assertCurrent=()=>{if(this.disposed)throw new HttpError(409,'插件已停用。','DISPOSED');if(!this.sameSession(account))throw new HttpError(409,'账号已移除或会话已更新，请重试。','ACCOUNT_CHANGED')}
+    assertCurrent()
+    try{const identity=await this.client(account).getIdentity();assertCurrent();health={state:'available',checkedAt:new Date().toISOString(),latencyMs:Date.now()-started,message:'登录验证成功（只读检查）'};this.store.mutate(d=>{const row=d.accounts.find(a=>a.id===account.id);if(row)row.identity=identity});try{await this.quota(account)}catch{/* Quota is independently optional. */}}
     catch(error){const safe=publicError(error);health={state:safe.code==='SESSION_EXPIRED'?'credentials':safe.status===429?'rate_limited':safe.code==='TIMEOUT'?'network':'error',checkedAt:new Date().toISOString(),message:safe.error}}
+    assertCurrent()
     this.store.mutate(d=>{if(d.accounts.some(a=>a.id===account.id))d.health[account.id]=health});this.record('connection.check',health.state==='available'?'success':'error');return health
   }
   async dispatch(method:string,path:string,body:unknown={}):Promise<Record<string,unknown>>{

@@ -1,0 +1,54 @@
+{
+  "format": 1,
+  "title": {
+    "zh": "Doubao Dock 插件索引",
+    "en": "Doubao Dock plugin index"
+  },
+  "description": {
+    "zh": "项目维护的第三方插件索引；非官方审核或推荐。",
+    "en": "Project-maintained third-party index; not an official review or endorsement."
+  },
+  "metadata": {
+    "categories": {
+      "models": {
+        "title": {
+          "zh": "模型接入",
+          "en": "Model providers"
+        }
+      }
+    }
+  },
+  "plugins": [
+    {
+      "name": "dsh-doubao-dock",
+      "title": "Doubao Dock · 豆包驿站",
+      "description": "将豆包「工作」模式接入 DeepSeek Harness，支持浏览器登录、多账号管理、在线模型与额度查看，以及由 Harness 执行的工具交接。",
+      "author": "Jensen0925",
+      "homepage": "https://github.com/Jensen0925/dsh-doubao-dock",
+      "repository": {
+        "url": "https://github.com/Jensen0925/dsh-doubao-dock"
+      },
+      "icon": "https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/2902b832b1d69fe804a7f0695f254533697efd04/icons/dsh-doubao-dock-128.png",
+      "metadata": {
+        "category": "models",
+        "keywords": [
+          "dsh-plugin",
+          "deepseek-harness",
+          "doubao",
+          "doubao-work",
+          "llm-adapter"
+        ]
+      },
+      "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1795878189,
+          "source": {
+            "type": "npm",
+            "registry": "https://registry.npmjs.org/"
+          }
+        }
+      ]
+    }
+  ]
+}

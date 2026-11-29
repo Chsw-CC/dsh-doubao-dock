@@ -5,6 +5,8 @@ import {fileURLToPath} from 'node:url'
 import {join} from 'node:path'
 import {chromium} from '@playwright/test'
 const root=fileURLToPath(new URL('..',import.meta.url))
+const artifacts=join(root,'test-results','ui')
+mkdirSync(artifacts,{recursive:true})
 const server=spawn(process.execPath,['--import','tsx','scripts/preview.ts','--demo'],{cwd:root,env:{...process.env,PORT:'0'},stdio:['ignore','pipe','pipe']})
 let browser,page
 const checks=[]
@@ -40,7 +42,28 @@ try{
  await page.getByText(/3,280/).first().waitFor()
  assert.equal(await page.locator('.dbd-account').count(),2)
  checks.push('accounts and real-route quota render')
- if(process.argv.includes('--screenshots')){mkdirSync(join(root,'docs/assets'),{recursive:true});await page.screenshot({path:join(root,'docs/assets/accounts-demo.png'),fullPage:true})}
+ if(process.argv.includes('--screenshots')){
+  mkdirSync(join(root,'docs/assets'),{recursive:true})
+  const docsPage=await context.newPage()
+  try{
+   await docsPage.goto(url)
+   await docsPage.getByRole('heading',{name:'工作账号',exact:true}).waitFor()
+   await docsPage.getByText(/3,280/).first().waitFor()
+   await docsPage.screenshot({path:join(root,'docs/assets/accounts-demo.png'),fullPage:true})
+   await docsPage.getByRole('button',{name:'切换主题 ◐',exact:true}).click()
+   await docsPage.screenshot({path:join(root,'docs/assets/dark-demo.png'),fullPage:true})
+   await docsPage.setViewportSize({width:390,height:844})
+   await docsPage.screenshot({path:join(root,'docs/assets/mobile-demo.png'),fullPage:true})
+   await docsPage.setViewportSize({width:1280,height:1080})
+   await docsPage.getByRole('button',{name:'切换主题 ◐',exact:true}).click()
+   await docsPage.getByRole('tab',{name:/^模型/}).click()
+   await docsPage.getByRole('button',{name:'测试启用模型',exact:true}).waitFor()
+   // Fit the document in the viewport so sticky controls cannot cover full-page captures.
+   const height=await docsPage.locator('body').evaluate(el=>el.scrollHeight)
+   await docsPage.setViewportSize({width:1280,height})
+   await docsPage.screenshot({path:join(root,'docs/assets/models-demo.png'),fullPage:true})
+  }finally{await docsPage.close()}
+ }
  await page.getByRole('button',{name:'切换',exact:true}).click()
  await page.getByRole('status').filter({hasText:'账号已切换'}).waitFor()
  assert.equal(await page.locator('.dbd-account[data-active=true] .dbd-account-name').textContent(),'日常开发')
@@ -88,7 +111,7 @@ try{
  const publicAccountState=await page.request.get(url+'/plugins/dsh-doubao-dock/state').then(response=>response.json())
  assert.ok(!JSON.stringify(publicAccountState).includes('sessionid='),'normal state responses must remain credential-free after export')
  assert.ok(!(await page.locator('body').innerText()).includes('sessionid='),'backup credentials must never be shown in the page')
- await page.screenshot({path:'/tmp/doubao-account-transfer-desktop.png',fullPage:true})
+ await page.screenshot({path:join(artifacts,'doubao-account-transfer-desktop.png'),fullPage:true})
  checks.push('all-account and per-account backups download valid demo credentials, lock duplicate actions, honor cancellation and keep normal state and page content redacted')
  await page.getByRole('tab',{name:/^模型/}).click()
  assert.equal(await page.getByRole('combobox',{name:'测试模型',exact:true}).count(),0,'model testing must not use a global model selector')
@@ -110,7 +133,7 @@ try{
   return{hasTest:!!test,testBelowMeta:!!test&&test.top>=meta.bottom,controls:row.querySelectorAll('.dbd-model-controls input[type=checkbox]').length}
  }))
  assert.ok(compactRows.every(row=>row.hasTest&&row.testBelowMeta&&row.controls===2),'each compact model row keeps capability controls above its context selector and test action')
- await page.screenshot({path:'/tmp/doubao-models-compact-desktop.png',fullPage:true})
+ await page.screenshot({path:join(artifacts,'doubao-models-compact-desktop.png'),fullPage:true})
  checks.push('compact model rows show only capability controls, token limits, reasoning, context selection and the lower-right test action')
  const effort=page.getByRole('combobox',{name:'默认推理强度 — 豆包 2.1 Pro',exact:true})
  const contextLength=page.getByRole('combobox',{name:'上下文长度 — 豆包 2.1 Pro',exact:true})
@@ -182,7 +205,7 @@ try{
  assert.equal(imported.added,1);assert.equal(imported.updated,0);assert.equal(imported.failed,0)
  await page.locator('.dbd-account').filter({hasText:'文件导入演示账号'}).waitFor()
  await page.unroute(importRoute)
- await page.screenshot({path:'/tmp/doubao-account-direct-import.png',fullPage:true})
+ await page.screenshot({path:join(artifacts,'doubao-account-direct-import.png'),fullPage:true})
  let importedState=await page.request.get(url+'/plugins/dsh-doubao-dock/state').then(response=>response.json())
  assert.equal(importedState.accounts.length,accountStateBefore.accounts.length+1)
  assert.equal(importedState.activeAccountId,accountStateBefore.activeAccountId,'importing a new account must preserve the selected account')
@@ -287,8 +310,7 @@ try{
 checks.push('model checkboxes support label clicks and keyboard selection; drafts survive tabs, save, search and test through backend')
  checks.push('reasoning effort, thinking and context controls persist across reloads; unsupported images stay disabled; discard restores saved settings')
  await page.getByLabel('搜索模型名称或 Key').fill('')
- await page.screenshot({path:'/tmp/doubao-model-test-desktop.png',fullPage:true})
- if(process.argv.includes('--screenshots'))await page.screenshot({path:join(root,'docs/assets/models-demo.png'),fullPage:true})
+ await page.screenshot({path:join(artifacts,'doubao-model-test-desktop.png'),fullPage:true})
  await page.getByRole('tab',{name:'活动记录',exact:true}).click()
  assert.ok(await page.locator('.dbd-record').count()>0)
  await page.getByRole('tab',{name:'诊断',exact:true}).click()
@@ -376,7 +398,7 @@ checks.push('model checkboxes support label clicks and keyboard selection; draft
  await credits.locator('tbody tr').filter({hasText:'日常开发'}).getByText('当前选用',{exact:true}).waitFor()
  const state=await page.request.get(url+'/plugins/dsh-doubao-dock/state').then(response=>response.json())
  assert.equal(state.accounts.find(account=>account.id===state.activeAccountId)?.label,'日常开发')
- await page.screenshot({path:'/tmp/doubao-composer-demo.png'})
+ await page.screenshot({path:join(artifacts,'doubao-composer-demo.png')})
  await page.keyboard.press('Escape');await credits.waitFor({state:'hidden'})
  await chip.click();await credits.waitFor();await page.locator('.preview-composer h2').click();await credits.waitFor({state:'hidden'})
  await chip.click();await credits.getByRole('button',{name:'⚙ 设置',exact:true}).click()
@@ -400,21 +422,20 @@ checks.push('model checkboxes support label clicks and keyboard selection; draft
  assert.equal(await credits.getByText(/今日未签到|今日签到成功|今日已签到/).count(),0)
  await credits.getByRole('button',{name:'刷新所有账号积分',exact:true}).click()
  await page.waitForFunction(()=>Array.from(document.querySelectorAll('.dbd-credit-value')).every(el=>el.textContent.includes('3,280')))
- await page.screenshot({path:'/tmp/doubao-checkin-paused-composer.png'})
+ await page.screenshot({path:join(artifacts,'doubao-checkin-paused-composer.png')})
  await page.keyboard.press('Escape')
  await page.getByRole('heading',{name:'工作账号',exact:true}).scrollIntoViewIfNeeded()
- await page.screenshot({path:'/tmp/doubao-checkin-paused-accounts.png',fullPage:true})
+ await page.screenshot({path:join(artifacts,'doubao-checkin-paused-accounts.png'),fullPage:true})
  checks.push('manual and automatic check-in controls stay absent after reload; disabled state is reported and quota refresh still works')
  await page.getByRole('button',{name:'切换主题 ◐',exact:true}).click()
  const dark=await page.locator('.dbd').evaluate(el=>getComputedStyle(el).getPropertyValue('--dbd-bg').trim())
  assert.ok(dark)
- if(process.argv.includes('--screenshots'))await page.screenshot({path:join(root,'docs/assets/dark-demo.png'),fullPage:true})
  await page.setViewportSize({width:390,height:844})
  await page.getByRole('tab',{name:/^模型/}).click()
  assert.equal(await page.getByRole('combobox',{name:'测试模型',exact:true}).count(),0)
  assert.equal(await page.getByRole('button',{name:/^测试模型 — /}).count(),savedModels.models.length)
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth),false,'per-model and batch test controls must fit mobile width')
- await page.screenshot({path:'/tmp/doubao-model-test-mobile.png',fullPage:true})
+ await page.screenshot({path:join(artifacts,'doubao-model-test-mobile.png'),fullPage:true})
  checks.push('per-model test buttons and the enabled-model batch action fit the mobile layout')
  await page.getByRole('tab',{name:/^账号/}).click()
  const overflow=await page.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth)
@@ -444,14 +465,13 @@ checks.push('model checkboxes support label clicks and keyboard selection; draft
   const bounds=await action.boundingBox()
   assert.ok(bounds&&bounds.x>=0&&bounds.x+bounds.width<=390,'long names must leave account actions within the mobile viewport')
  }
- await page.screenshot({path:'/tmp/doubao-account-long-name-mobile.png',fullPage:true})
+ await page.screenshot({path:join(artifacts,'doubao-account-long-name-mobile.png'),fullPage:true})
  await longAccount.getByRole('button',{name:'重命名',exact:true}).click()
  await renameInput.fill(originalAccountName)
  await renameDialog.getByRole('button',{name:'保存名称',exact:true}).click();await renameDialog.waitFor({state:'hidden'})
  checks.push('80-character unbroken account names wrap completely inside mobile cards without clipping or displacing account actions')
- await page.screenshot({path:'/tmp/doubao-account-transfer-mobile.png',fullPage:true})
+ await page.screenshot({path:join(artifacts,'doubao-account-transfer-mobile.png'),fullPage:true})
  checks.push('account import, export-all and per-account export buttons fit the 390px mobile layout')
- if(process.argv.includes('--screenshots'))await page.screenshot({path:join(root,'docs/assets/mobile-demo.png'),fullPage:true})
  await chip.scrollIntoViewIfNeeded();await chip.click();await credits.waitFor()
  await page.waitForFunction(()=>{
   const bounds=document.querySelector('.dbd-credit-pop')?.getBoundingClientRect()
@@ -463,7 +483,7 @@ checks.push('model checkboxes support label clicks and keyboard selection; draft
  assert.equal(popupStyle.fontSize,'14px')
  assert.match(popupStyle.fontFamily,/PingFang SC|sans-serif/)
  assert.equal(popupStyle.color,'rgb(230, 233, 237)','dark popup text must remain readable after portal')
- await page.screenshot({path:'/tmp/doubao-checkin-paused-composer-mobile.png'})
+ await page.screenshot({path:join(artifacts,'doubao-checkin-paused-composer-mobile.png')})
  assert.ok(popupBounds&&popupBounds.x>=0&&popupBounds.x+popupBounds.width<=390,`mobile credit panel must fit the viewport: ${JSON.stringify(popupBounds)}`)
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth),false,'open mobile credit panel must not create horizontal overflow')
  await page.keyboard.press('Escape')
@@ -473,7 +493,7 @@ checks.push('model checkboxes support label clicks and keyboard selection; draft
  assert.deepEqual(errors,[])
  console.log(JSON.stringify({ok:true,checks,pageErrors:errors},null,2))
 }catch(error){
- if(page){await page.screenshot({path:'/tmp/doubao-ui-failed.png',fullPage:true}).catch(()=>{});console.error(JSON.stringify({checks,text:(await page.locator('body').innerText().catch(()=>'' )).slice(0,4500)}))}
+ if(page){await page.screenshot({path:join(artifacts,'doubao-ui-failed.png'),fullPage:true}).catch(()=>{});console.error(JSON.stringify({checks,text:(await page.locator('body').innerText().catch(()=>'' )).slice(0,4500)}))}
  throw error
 }finally{
  await browser?.close()
