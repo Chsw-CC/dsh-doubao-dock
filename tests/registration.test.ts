@@ -4,16 +4,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 import { apply, Config, inject, name } from '../src/index.js'
 import { ROUTES } from '../src/http.js'
-import { ROUTE_PREFIX } from '../src/service.js'
+import { DockService, ROUTE_PREFIX } from '../src/service.js'
 import type { ModelConfig } from '../src/types.js'
 
 type Context = Parameters<typeof apply>[0]
 type RegisteredRoute = { kind: 'exact'; path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }
 
-function fixture(entryId?: string) {
+function fixture(entryId?: string, connectionAvailable = true) {
   const home = mkdtempSync(join(tmpdir(), 'doubao-registration-'))
   const previous = process.env.DOUBAO_DOCK_HOME
   const adapters: Array<{ providers: string[]; adapter: unknown }> = []
@@ -23,6 +23,15 @@ function fixture(entryId?: string) {
   const requestedServices: string[][] = []
   const cleanups: Array<() => unknown> = []
   const events: Array<[string, string]> = []
+  const accessChecks: IncomingMessage[] = []
+  let rejection: 401 | 403 | undefined
+  const connection = {
+    requestRejection(req: IncomingMessage) {
+      assert.equal(this, connection, 'the host connection method must retain its receiver')
+      accessChecks.push(req)
+      return rejection
+    },
+  }
   let registrationsReleased = 0
   const disposable = () => () => { registrationsReleased++ }
   const effect = (callback: () => unknown) => {
@@ -42,8 +51,10 @@ function fixture(entryId?: string) {
     emit(event, provider) { events.push([event, provider]) },
     inject(services, callback) {
       requestedServices.push(services)
+      if (!connectionAvailable && services.includes('connection')) return
       callback({
         effect,
+        connection,
         webServer: {
           register(route) { routes.push(route); return disposable() },
         },
@@ -51,7 +62,8 @@ function fixture(entryId?: string) {
     },
   }
   return {
-    home, ctx, adapters, directories, discoveries, routes, requestedServices, events,
+    home, ctx, adapters, directories, discoveries, routes, requestedServices, events, accessChecks,
+    rejectRequests(status: 401 | 403 | undefined) { rejection = status },
     activate(config: { enabled?: boolean } = {}) {
       process.env.DOUBAO_DOCK_HOME = home
       try { return apply(ctx, config) }
@@ -60,28 +72,32 @@ function fixture(entryId?: string) {
         else process.env.DOUBAO_DOCK_HOME = previous
       }
     },
-    request(path: string, body: unknown): Promise<Record<string, unknown>> {
+    rawRequest(path: string, body: unknown = {}, method = 'POST') {
       const route = routes.find(route => route.path === ROUTE_PREFIX + path)
       assert.ok(route, `route ${path} must be registered`)
-      const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), {
-        method: 'POST', url: ROUTE_PREFIX + path,
+      let bodyRead = false
+      const req = Object.assign(Readable.from((function* () {
+        bodyRead = true
+        yield Buffer.from(JSON.stringify(body))
+      })()), {
+        method, url: ROUTE_PREFIX + path,
         headers: { 'content-type': 'application/json', host: 'localhost' },
       }) as IncomingMessage
-      return new Promise((resolve, reject) => {
+      return new Promise<{ status: number; body: string; bodyRead: boolean; req: IncomingMessage }>((resolve, reject) => {
         const res = {
           statusCode: 200,
           setHeader() {},
-          end(body: string) {
-            try {
-              const result = JSON.parse(body) as Record<string, unknown>
-              assert.equal(res.statusCode, 200, String(result.error ?? 'HTTP request failed'))
-              resolve(result)
-            } catch (error) { reject(error) }
-          },
+          end(body = '') { resolve({ status: res.statusCode, body, bodyRead, req }) },
         }
         try { route.handler(req, res as unknown as ServerResponse) }
         catch (error) { reject(error) }
       })
+    },
+    async request(path: string, body: unknown): Promise<Record<string, unknown>> {
+      const response = await this.rawRequest(path, body)
+      const result = JSON.parse(response.body) as Record<string, unknown>
+      assert.equal(response.status, 200, String(result.error ?? 'HTTP request failed'))
+      return result
     },
     released: () => registrationsReleased,
     dispose() {
@@ -117,7 +133,7 @@ test('activation returns a valid void Cordis effect and installs the adapter, di
     assert.equal(directory.declared, false)
     assert.equal(f.discoveries.length, 1)
     assert.equal(f.discoveries[0]?.namespace, name)
-    assert.deepEqual(f.requestedServices, [['webServer']])
+    assert.deepEqual(f.requestedServices, [['webServer', 'connection']])
   } finally { f.dispose() }
 })
 
@@ -156,6 +172,55 @@ test('every HTTP path is exact, unique and scoped to the plugin prefix', () => {
     f.dispose()
     assert.equal(f.released(), ROUTES.length + 3)
   } finally { rmSync(f.home, { recursive: true, force: true }) }
+})
+
+test.for([401, 403] as const)('host access rejection %i blocks every route before reading the body or dispatching', async status => {
+  const f = fixture()
+  const dispatch = vi.spyOn(DockService.prototype, 'dispatch')
+  try {
+    f.activate()
+    f.rejectRequests(status)
+    for (const path of ROUTES) {
+      for (const method of ['GET', 'POST']) {
+        const response = await f.rawRequest(path, {}, method)
+        assert.equal(response.status, status, `${method} ${path}`)
+        assert.equal(response.body, '')
+        assert.equal(response.bodyRead, false)
+        assert.equal(f.accessChecks.at(-1), response.req)
+      }
+    }
+    assert.equal(f.accessChecks.length, ROUTES.length * 2)
+    assert.equal(dispatch.mock.calls.length, 0)
+  } finally {
+    dispatch.mockRestore()
+    f.dispose()
+  }
+})
+
+test('host access is checked per request and admitted requests still reach the HTTP handler', async () => {
+  const f = fixture()
+  try {
+    f.activate()
+    const allowed = await f.rawRequest('/state', {}, 'GET')
+    assert.equal(allowed.status, 200)
+    assert.equal(JSON.parse(allowed.body).ok, true)
+    f.rejectRequests(401)
+    assert.equal((await f.rawRequest('/state', {}, 'GET')).status, 401)
+    f.rejectRequests(undefined)
+    const resumed = await f.rawRequest('/state', {}, 'GET')
+    assert.equal(resumed.status, 200)
+    assert.equal(JSON.parse(resumed.body).ok, true)
+    assert.equal(f.accessChecks.length, 3)
+  } finally { f.dispose() }
+})
+
+test('HTTP routes are not registered when the host connection service is unavailable', () => {
+  const f = fixture(undefined, false)
+  try {
+    f.activate()
+    assert.deepEqual(f.requestedServices, [['webServer', 'connection']])
+    assert.equal(f.routes.length, 0)
+  } finally { f.dispose() }
 })
 
 test('registered discovery reads the current catalog without gateway access', async () => {

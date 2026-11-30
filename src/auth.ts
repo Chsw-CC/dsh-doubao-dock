@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { isAbsolute, join, win32 } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parseUserId } from './identity.js'
+import { InputError } from './validation.js'
 import type { DoubaoSessionSecret, SessionIdentity } from './types.js'
 
 export const DOUBAO_LOGIN_URL = 'https://www.doubao.com/chat/'
@@ -30,25 +31,28 @@ export interface BrowserLoginOptions {
   launch?: (options: { directory: string; signal: AbortSignal }) => Promise<LoginBrowser>
 }
 const ACTIVE = new Set<LoginState>(['starting', 'waiting'])
-const CORE_COOKIES = ['sessionid', 'sessionid_ss', 'sid_tt', 'uid_tt']
+const RETRYABLE_VERIFICATION = new Set(['SESSION_EXPIRED', 'NETWORK', 'TIMEOUT', 'RATE_LIMITED', 'UPSTREAM_ERROR', 'INVALID_RESPONSE'])
 const VOLATILE_QUERY = new Set(['mstoken', 'ms_token', 'a_bogus', 'x-bogus', '_signature', 'web_tab_id', 'local_conversation_id', 'conversation_id', 'request_id'])
 
 /** Only stable identity fields survive; signatures, tokens and arbitrary query values do not. */
 export function sanitizeIdentityQuery(value: Record<string, unknown> | URLSearchParams): Record<string, string> {
   const entries = value instanceof URLSearchParams ? [...value.entries()] : Object.entries(value)
-  return Object.fromEntries(entries.slice(0, 100).filter(([key, v]) => /^[a-zA-Z0-9_-]{1,100}$/.test(key) && !VOLATILE_QUERY.has(key.toLowerCase()) && !/(?:token|secret|password|cookie|authorization|api[_-]?key|sessionid)/i.test(key) && typeof v === 'string' && v.length <= 1024 && !/[\r\n\u0000]/.test(v))) as Record<string, string>
+  const query = Object.fromEntries(entries.filter(([key, v]) => /^[a-zA-Z0-9_-]{1,80}$/.test(key) && !VOLATILE_QUERY.has(key.toLowerCase()) && !/(?:token|secret|password|cookie|authorization|api[_-]?key|sessionid)/i.test(key) && typeof v === 'string' && v.trim().length > 0 && v.length <= 1024 && !/[\u0000-\u001f\u007f]/.test(v)).map(([key, v]) => [key, (v as string).trim()])) as Record<string, string>
+  const required = Object.entries(query).filter(([key]) => key === 'aid' || key === 'device_id')
+  const optional = Object.entries(query).filter(([key]) => key !== 'aid' && key !== 'device_id')
+  return Object.fromEntries([...required, ...optional].slice(0, 80))
 }
 
 /** Accept a Cookie header, never cURL text or another site's stored cookie database. */
 export function parseCookieHeader(raw: unknown): string {
-  if (typeof raw !== 'string' || raw.length > 65_536 || /[\r\n\u0000-\u001f\u007f]/.test(raw)) throw new AuthError('Cookie 格式无效，请粘贴完整的 Cookie 请求头值。', 'INVALID_COOKIE')
+  if (typeof raw !== 'string' || raw.length > 32_768 || /[\r\n\u0000-\u001f\u007f]/.test(raw)) throw new AuthError('Cookie 格式无效或超过 32 KiB，请粘贴完整的 Cookie 请求头值。', 'INVALID_COOKIE')
   const source = raw.trim().replace(/^cookie\s*:\s*/i, '')
   const pairs = new Map<string, string>()
   for (const part of source.split(';')) {
     if (!part.trim()) continue
     const at = part.indexOf('=')
     const name = part.slice(0, at).trim(), value = part.slice(at + 1).trim()
-    if (at <= 0 || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || !value || /[;\s]/.test(value)) throw new AuthError('Cookie 格式无效，请复制请求头中的 name=value 内容。', 'INVALID_COOKIE')
+    if (at <= 0 || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || (name === 'sessionid' && !value) || /[;\s]/.test(value)) throw new AuthError('Cookie 格式无效，请复制请求头中的 name=value 内容。', 'INVALID_COOKIE')
     pairs.set(name, value)
   }
   if (!pairs.has('sessionid')) throw new AuthError('Cookie 缺少 sessionid，请重新登录豆包并复制完整的 Cookie 请求头值。', 'INVALID_COOKIE')
@@ -152,6 +156,7 @@ export class BrowserLoginManager {
   }
   private async run(generation: number, controller: AbortController): Promise<void> {
     let browser: LoginBrowser | undefined
+    let savingVerifiedSession = false
     const timed = AbortSignal.timeout(this.timeoutMs)
     const signal = AbortSignal.any([controller.signal, timed])
     try {
@@ -160,26 +165,40 @@ export class BrowserLoginManager {
       if (generation !== this.generation) return
       this.browser = browser
       this.current = { ...this.current, state: 'waiting', message: '请在弹出的浏览器中扫码或使用手机号登录豆包。' }
-      let lastRejectedCookie: string | undefined
+      let lastAttemptedCookie: string | undefined
+      let retryAt = 0, rateLimitedUntil = 0, verificationFailures = 0
       while (!signal.aborted) {
         const snapshot = await browser.snapshot(signal)
+        signal.throwIfAborted()
+        if (generation !== this.generation) return
         if (!snapshot && browser.progress) this.current = { ...this.current, state: 'waiting', message: browser.progress() }
-        if (snapshot && snapshot.cookie !== lastRejectedCookie) {
+        if (snapshot && Date.now() >= rateLimitedUntil && (snapshot.cookie !== lastAttemptedCookie || Date.now() >= retryAt)) {
+          if (snapshot.cookie !== lastAttemptedCookie) verificationFailures = 0
+          lastAttemptedCookie = snapshot.cookie
           let account: DoubaoIdentity
           const secret = sessionSecret(snapshot)
           this.current = { ...this.current, state: 'waiting', message: '已检测到会话，正在验证账号…' }
           try { account = await verifySession(secret, { fetch: this.options.fetch, signal }) }
           catch (error) {
-            if (error instanceof AuthError && error.code === 'SESSION_EXPIRED') {
-              lastRejectedCookie = snapshot.cookie
-              this.current = { ...this.current, state: 'waiting', message: '登录尚未完成，请在浏览器中继续完成验证。' }
+            signal.throwIfAborted()
+            if (generation !== this.generation) return
+            if (error instanceof AuthError && RETRYABLE_VERIFICATION.has(error.code)) {
+              verificationFailures++
+              const retryMs = error.code === 'RATE_LIMITED' ? 30_000 : Math.min(30_000, 5000 * 2 ** Math.min(verificationFailures - 1, 3))
+              retryAt = Date.now() + retryMs
+              if (error.code === 'RATE_LIMITED') rateLimitedUntil = retryAt
+              this.current = { ...this.current, state: 'waiting', message: error.code === 'SESSION_EXPIRED'
+                ? '登录尚未完成，请在浏览器中继续完成验证；插件会自动重新检查。'
+                : error.code === 'RATE_LIMITED' ? '豆包暂时限制了验证请求，30 秒后自动重试，请保留登录窗口。'
+                : '账号验证暂时失败，插件会自动重试，请保留登录窗口并检查网络。' }
               await delay(this.pollMs, undefined, { signal }); continue
             }
             throw error
           }
           signal.throwIfAborted()
           if (generation !== this.generation) return
-          await this.options.onSession(secret, account)
+          savingVerifiedSession = true
+          if (!await this.saveVerifiedSession(secret, account, generation, signal)) return
           if (generation === this.generation) this.current = { state: 'success', message: '豆包账号已连接，可返回设置查看账号。', accountName: account.nickname }
           return
         }
@@ -187,11 +206,57 @@ export class BrowserLoginManager {
       }
       signal.throwIfAborted()
     } catch (error) {
-      if (generation === this.generation) this.current = { state: controller.signal.aborted ? 'cancelled' : 'error', message: timed.aborted ? '等待登录超时，请重新发起登录。' : safeMessage(error) }
+      if (generation === this.generation) this.current = { state: controller.signal.aborted ? 'cancelled' : 'error', message: timed.aborted ? savingVerifiedSession ? '豆包账号已验证，但保存本机会话超时。请检查本机配置目录的写入权限和磁盘空间后重试。' : '等待登录超时，请重新发起登录。' : safeMessage(error) }
     } finally {
       await browser?.close().catch(() => {})
       if (generation === this.generation) { this.browser = undefined; this.controller = undefined }
     }
+  }
+  private async saveVerifiedSession(secret: DoubaoSessionSecret, account: DoubaoIdentity, generation: number, signal: AbortSignal): Promise<boolean> {
+    let failures = 0, retryAt = 0
+    while (!signal.aborted && generation === this.generation) {
+      if (Date.now() < retryAt) { await delay(this.pollMs, undefined, { signal }); continue }
+      this.current = { ...this.current, state: 'waiting', message: '豆包账号已验证，正在保存本机会话…' }
+      let abort = () => {}
+      try {
+        // A stalled writer must not outlive this attempt's cancellation or deadline.
+        await new Promise<void>((resolve, reject) => {
+          abort = () => reject(signal.reason)
+          signal.addEventListener('abort', abort, { once: true })
+          if (signal.aborted) { abort(); return }
+          Promise.resolve().then(() => {
+            signal.throwIfAborted()
+            if (generation !== this.generation) return
+            return this.options.onSession(secret, account)
+          }).then(resolve, reject)
+        })
+        signal.throwIfAborted()
+        return generation === this.generation
+      } catch (error) {
+        signal.throwIfAborted()
+        if (generation !== this.generation) return false
+        const retryMs = Math.min(30_000, 5000 * 2 ** Math.min(failures++, 3))
+        retryAt = Date.now() + retryMs
+        this.current = { ...this.current, state: 'waiting', message: `${this.saveFailureMessage(error)}${retryMs / 1000} 秒后自动重试，请保留登录窗口，无需重新扫码。` }
+      } finally { signal.removeEventListener('abort', abort) }
+    }
+    signal.throwIfAborted()
+    return false
+  }
+  private saveFailureMessage(error: unknown): string {
+    let reason = '本机配置暂时无法写入，请检查目录写入权限和磁盘空间'
+    if (error instanceof InputError) {
+      reason = error.message === '最多保存 50 个账号' ? '已达到 50 个账号上限，请先移除不需要的账号'
+        : error.message.startsWith('本机账号配置超过 4 MB 上限') ? '本机账号配置已超过容量上限，请减少账号或请求身份参数'
+        : /^(?:请求身份参数|请求参数名称)/.test(error.message) ? '工作请求身份参数未通过本机校验，请更新插件后重试'
+        : '会话数据未通过本机校验，请更新插件后重试'
+    } else {
+      const code = (error as NodeJS.ErrnoException | null)?.code
+      if (code === 'EACCES' || code === 'EPERM') reason = '本机配置目录缺少写入权限，请检查目录权限'
+      else if (code === 'ENOSPC') reason = '本机磁盘空间不足，请释放空间'
+      else if (code === 'EROFS') reason = '本机配置目录位于只读磁盘，请改用可写目录'
+    }
+    return `豆包账号已验证，但尚未保存本机会话：${reason}。`
   }
 }
 function safeMessage(error: unknown): string { return error instanceof AuthError ? error.message : '登录过程未完成，请关闭登录窗口后重试。' }
@@ -265,7 +330,7 @@ export async function launchLoginBrowser(options: { directory: string; signal: A
   options.signal.throwIfAborted()
   mkdirSync(options.directory, { recursive: true, mode: 0o700 })
   const profile = mkdtempSync(join(options.directory, 'login-browser-'))
-  const child = spawn(executable, ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--new-window', DOUBAO_LOGIN_URL], { stdio: 'ignore', windowsHide: false, detached: false, shell: false })
+  const child = spawn(executable, ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--new-window', 'about:blank'], { stdio: 'ignore', windowsHide: false, detached: false, shell: false })
   let exited = false
   child.once('exit', () => { exited = true })
   child.once('error', () => { exited = true })
@@ -302,6 +367,7 @@ export async function launchLoginBrowser(options: { directory: string; signal: A
     const sessions = new Set<string>()
     let identityPriority = 0
     let identityPending = false
+    let navigationNeedsAttention = false
     cdp.onEvent = frame => {
       if (frame.method !== 'Network.requestWillBeSent' || !frame.sessionId || !sessions.has(frame.sessionId)) return
       const request = frame.params?.request as { url?: unknown; headers?: Record<string, unknown> } | undefined
@@ -322,21 +388,38 @@ export async function launchLoginBrowser(options: { directory: string; signal: A
       let referer = DOUBAO_LOGIN_URL
       if (typeof observedReferer === 'string') { try { const parsed = new URL(observedReferer); if (parsed.origin === 'https://www.doubao.com' && !parsed.username && !parsed.password) { parsed.hash = ''; referer = parsed.href } } catch { /* Keep the fixed official page. */ } }
       identity = { userAgent: typeof observedUa === 'string' ? observedUa : userAgent, referer, query: { ...(identity.query ?? {}), ...query }, ...(typeof secChUa === 'string' ? { secChUa } : {}) }
+      if (complete) navigationNeedsAttention = false
     }
+    let loginTargetId: string | undefined
+    let loginSessionId: string | undefined
     const attachPages = async () => {
+      if (loginSessionId) return
       const result = await cdp!.call('Target.getTargets')
+      options.signal.throwIfAborted()
       const targets = Array.isArray(result.targetInfos) ? result.targetInfos as Array<{ targetId?: unknown; type?: unknown; url?: unknown }> : []
-      for (const target of targets) {
-        if (target.type !== 'page' || typeof target.targetId !== 'string' || typeof target.url !== 'string' || !/^https:\/\/www\.doubao\.com\//.test(target.url)) continue
-        if (attachedTargets.has(target.targetId)) continue
-        const attached = await cdp!.call('Target.attachToTarget', { targetId: target.targetId, flatten: true })
-        if (typeof attached.sessionId !== 'string') continue
-        attachedTargets.add(target.targetId); sessions.add(attached.sessionId)
-        await cdp!.call('Network.enable', {}, attached.sessionId)
-        await cdp!.call('Page.reload', { ignoreCache: false }, attached.sessionId)
+      // Claim only the blank page created for this login. Other pages are never
+      // attached or refreshed, including an already visible QR login page.
+      const target = targets.find(target => target.type === 'page' && typeof target.targetId === 'string' && target.url === 'about:blank' && (!loginTargetId || target.targetId === loginTargetId))
+      if (!target || typeof target.targetId !== 'string') return
+      loginTargetId = target.targetId
+      const attached = await cdp!.call('Target.attachToTarget', { targetId: loginTargetId, flatten: true })
+      if (typeof attached.sessionId !== 'string') return
+      sessions.add(attached.sessionId)
+      await cdp!.call('Network.enable', {}, attached.sessionId)
+      options.signal.throwIfAborted()
+      loginSessionId = attached.sessionId
+      // Listen before the first real navigation so no reload can invalidate a
+      // QR code or interrupt a login that the user has already completed.
+      try {
+        const navigation = await cdp!.call('Page.navigate', { url: DOUBAO_LOGIN_URL }, loginSessionId)
+        navigationNeedsAttention = typeof navigation.errorText === 'string' && Boolean(navigation.errorText)
+      } catch (error) {
+        // A slow navigation or net::ERR_ABORTED can recover in this same tab.
+        // Retain its listener rather than discarding the user's login window.
+        if (error instanceof AuthError && error.code === 'BROWSER_TIMEOUT') navigationNeedsAttention = true
+        else throw error
       }
     }
-    const attachedTargets = new Set<string>()
     return {
       async snapshot(signal) {
         signal.throwIfAborted()
@@ -349,15 +432,16 @@ export async function launchLoginBrowser(options: { directory: string; signal: A
         for (const row of rows) {
           const domain = typeof row.domain === 'string' ? row.domain.replace(/^\./, '') : ''
           if (!(domain === 'doubao.com' || domain === 'www.doubao.com') || typeof row.name !== 'string' || typeof row.value !== 'string' || (typeof row.expires === 'number' && row.expires > 0 && row.expires * 1000 < Date.now())) continue
+          if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(row.name) || /[;\s\u0000-\u001f\u007f]/.test(row.value)) continue
           if (!cookies.has(row.name)) cookies.set(row.name, row.value)
         }
-        if (!CORE_COOKIES.every(name => Boolean(cookies.get(name)))) return undefined
+        if (!cookies.get('sessionid')) return undefined
         if (!identity.query?.aid || !identity.query.device_id) { identityPending = true; return undefined }
         identityPending = false
         return { cookie: [...cookies].map(([name, value]) => `${name}=${value}`).join('; '), ...identity, capturedAt: new Date().toISOString() }
       },
       async close() { options.signal.removeEventListener('abort', abort); await close() },
-      progress: () => identityPending ? '已检测到登录会话，仍需获取工作模式的请求参数。请在此浏览器切到「工作」并手动发送一条消息，插件不会自动发送。' : '请在弹出的独立浏览器中扫码或使用手机号登录豆包。',
+      progress: () => navigationNeedsAttention ? '豆包登录页面暂时无法打开，请在当前窗口检查网络或刷新页面，无需重新添加账号。' : identityPending ? '已检测到登录会话，仍需获取工作模式的请求参数。请在此浏览器切到「工作」并手动发送一条消息，插件不会自动发送。' : '请在弹出的独立浏览器中扫码或使用手机号登录豆包。',
     }
   } catch (error) { options.signal.removeEventListener('abort', abort); await close(); throw error }
 }

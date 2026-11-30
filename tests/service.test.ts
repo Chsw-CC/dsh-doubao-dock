@@ -37,6 +37,26 @@ test('invalid operations preserve settings and unknown model tests are blocked b
  assert.deepEqual(service.getModels(),[model]);await assert.rejects(service.dispatch('POST','/accounts/activate',{id:'missing'}));await assert.rejects(service.dispatch('GET','/accounts/remove',{}))
 })
 
+test('removed client-reading endpoints are unregistered and return not found while saved accounts remain compatible',async t=>{
+ const{service,store}=setup(t)
+ const saved=store.saveSession({...session,referer:'chrome://doubao-chat/'},{userId:'existing-local-user'},'已有账号','local')
+ const before=store.snapshot()
+ const server=createServer((req,res)=>{void handleHttp(service,req,res)})
+ await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve))
+ t.onTestFinished(async()=>{await service.dispose();await new Promise<void>(resolve=>server.close(()=>resolve()))})
+ const address=server.address();assert.ok(address&&typeof address==='object')
+ const url=`http://127.0.0.1:${address.port}${ROUTE_PREFIX}`
+ for(const path of ['/login/local/profiles','/login/local/read','/login/local/import']){
+  assert.ok(!ROUTES.some(route=>String(route)===path))
+  await assert.rejects(service.dispatch('POST',path,{}),error=>{assert.equal((error as{status:number}).status,404);assert.equal((error as{code:string}).code,'NOT_FOUND');return true})
+  const response=await fetch(url+path,{method:'POST',headers:{'content-type':'application/json'},body:'{}'})
+  assert.equal(response.status,404);assert.equal((await response.json()as{code:string}).code,'NOT_FOUND')
+ }
+ assert.deepEqual(store.snapshot(),before)
+ const restored=new DockStore(store.directory).account(saved.id)
+ assert.equal(restored?.source,'local');assert.equal(restored?.session.referer,'chrome://doubao-chat/')
+})
+
 test('catalog refresh retains a saved reasoning default only while the client still lists that effort',async t=>{
  const dir=mkdtempSync(join(tmpdir(),'doubao-model-effort-'));t.onTestFinished(()=>rmSync(dir,{recursive:true,force:true}))
  const store=new DockStore(dir)

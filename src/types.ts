@@ -22,7 +22,7 @@ export interface Account {
   label: string
   session: DoubaoSessionSecret
   identity?: SessionIdentity
-  source: 'browser' | 'manual'
+  source: 'browser' | 'manual' | 'local'
   createdAt: string
 }
 export interface ModelConfig {

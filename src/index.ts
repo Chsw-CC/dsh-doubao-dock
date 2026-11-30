@@ -20,6 +20,7 @@ interface HostContext {
 }
 interface WebContext {
   effect(callback:()=>unknown,label?:string):unknown
+  connection:{requestRejection(req:IncomingMessage):401|403|undefined}
   webServer:{register(route:{kind:'exact';path:string;handler:(req:IncomingMessage,res:ServerResponse)=>void}):()=>void}
 }
 export function apply(ctx:HostContext,config:{enabled?:boolean}={}) {
@@ -31,7 +32,11 @@ export function apply(ctx:HostContext,config:{enabled?:boolean}={}) {
   ctx.effect(()=>ctx.llm.registerConfigurableProviders([{provider:'doubao',displayName:'豆包工作 · Doubao Work',settingsNs,settingsPath:[],declared:false}]),'doubao: provider directory')
   ctx.effect(()=>ctx.llm.registerModelDiscovery(settingsNs,async()=>service.getModels().map(m=>({id:m.id,name:m.name,contextWindow:m.contextWindow,maxTokens:m.maxTokens,inputModalities:m.images?['text','image']:['text']}))),'doubao: model discovery')
   ctx.effect(()=>()=>service.dispose(),'doubao: login lifecycle')
-  ctx.inject(['webServer'],webCtx=>{
-    for(const path of ROUTES)webCtx.effect(()=>webCtx.webServer.register({kind:'exact',path:ROUTE_PREFIX+path,handler:(req,res)=>{void handleHttp(service,req,res)}}),`doubao: ${path}`)
+  ctx.inject(['webServer','connection'],webCtx=>{
+    for(const path of ROUTES)webCtx.effect(()=>webCtx.webServer.register({kind:'exact',path:ROUTE_PREFIX+path,handler:(req,res)=>{
+      const rejection=webCtx.connection.requestRejection(req)
+      if(rejection!==undefined){res.statusCode=rejection;res.end();return}
+      void handleHttp(service,req,res)
+    }}),`doubao: ${path}`)
   })
 }

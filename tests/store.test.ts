@@ -21,6 +21,17 @@ test('relogging the same verified user updates the session without duplicating t
  const next=store.saveSession({...session,cookie:'sessionid=renewed-test-session'},{userId:'u1'},undefined,'browser')
  assert.equal(next.id,first.id);assert.equal(next.updated,true);assert.equal(store.snapshot().accounts.length,1);assert.equal(store.account()?.label,'主账号')
 })
+test('accounts saved by the retired desktop reader remain readable and manageable',t=>{
+ const dir=scratch(t),store=new DockStore(dir),legacySession={...session,referer:'chrome://doubao-chat/'}
+ const{id}=store.saveSession(legacySession,{userId:'legacy-local-user'},'已有客户端账号','local')
+ const before=readFileSync(store.file,'utf8'),restored=new DockStore(dir)
+ assert.equal(restored.account()?.id,id);assert.equal(restored.account()?.source,'local')
+ assert.deepEqual(restored.account()?.session,legacySession)
+ assert.equal(readFileSync(store.file,'utf8'),before)
+ restored.rename(id,'保留的账号')
+ assert.equal(restored.account()?.label,'保留的账号');assert.equal(restored.account()?.session.cookie,session.cookie)
+ assert.ok(!JSON.stringify(restored.publicAccounts()).includes(session.cookie))
+})
 test('a rejected mutation leaves disk and memory untouched',t=>{
  const store=new DockStore(scratch(t));store.saveSession(session,{},'账号','manual');const before=readFileSync(store.file,'utf8')
  assert.throws(()=>store.mutate(d=>{d.accounts=[];throw Error('rollback')}))

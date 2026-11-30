@@ -20,10 +20,10 @@ try{
  })
  browser=await chromium.launch({...(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{channel:'chrome'}),headless:true})
  const context=await browser.newContext({viewport:{width:1280,height:1080},permissions:['clipboard-read','clipboard-write']})
- page=await context.newPage();page.setDefaultTimeout(8000);const errors=[],confirmations=[],checkinRequests=[],transferPosts={exports:0,imports:0}
+ page=await context.newPage();page.setDefaultTimeout(8000);const errors=[],confirmations=[],checkinRequests=[],localLoginRequests=[],transferPosts={exports:0,imports:0}
  let dismissNextConfirmation=false
  page.on('pageerror',error=>errors.push(error.message))
- page.on('request',request=>{const path=new URL(request.url()).pathname;if(path.startsWith('/plugins/dsh-doubao-dock/checkin'))checkinRequests.push({method:request.method(),path});if(request.method()==='POST'){if(request.url().endsWith('/accounts/export'))transferPosts.exports++;if(request.url().endsWith('/accounts/import-file'))transferPosts.imports++}})
+ page.on('request',request=>{const path=new URL(request.url()).pathname;if(path.startsWith('/plugins/dsh-doubao-dock/checkin'))checkinRequests.push({method:request.method(),path});if(path.startsWith('/plugins/dsh-doubao-dock/login/local/'))localLoginRequests.push({method:request.method(),path});if(request.method()==='POST'){if(request.url().endsWith('/accounts/export'))transferPosts.exports++;if(request.url().endsWith('/accounts/import-file'))transferPosts.imports++}})
  page.on('dialog',dialog=>{if(dialog.type()==='confirm'){confirmations.push(dialog.message());if(dismissNextConfirmation){dismissNextConfirmation=false;return dialog.dismiss()}}return dialog.accept()})
  await page.goto(url)
  await page.getByRole('heading',{name:'工作账号',exact:true}).waitFor()
@@ -42,6 +42,9 @@ try{
  await page.getByText(/3,280/).first().waitFor()
  assert.equal(await page.locator('.dbd-account').count(),2)
  checks.push('accounts and real-route quota render')
+ assert.equal(await page.getByRole('button',{name:'从豆包客户端读取',exact:true}).count(),0)
+ assert.equal(await page.getByRole('dialog',{name:'从豆包客户端读取',exact:true}).count(),0)
+ checks.push('account page omits the removed native desktop account reading entry')
  if(process.argv.includes('--screenshots')){
   mkdirSync(join(root,'docs/assets'),{recursive:true})
   const docsPage=await context.newPage()
@@ -539,6 +542,8 @@ checks.push('model checkboxes support label clicks and keyboard selection; draft
  assert.deepEqual(checkinRequests,[],'account, backup, model and composer interactions must never send check-in requests while paused')
  checks.push('all browser interactions issue zero check-in requests')
  assert.deepEqual(errors,[])
+ assert.deepEqual(localLoginRequests,[])
+ checks.push('all browser interactions issue zero native desktop account reading requests')
  console.log(JSON.stringify({ok:true,checks,pageErrors:errors},null,2))
 }catch(error){
  if(page){await page.screenshot({path:join(artifacts,'doubao-ui-failed.png'),fullPage:true}).catch(()=>{});console.error(JSON.stringify({checks,text:(await page.locator('body').innerText().catch(()=>'' )).slice(0,4500)}))}

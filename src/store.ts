@@ -16,7 +16,7 @@ export class DockStore {
         if(statSync(this.file).size>4_000_000)throw Error()
         const raw=object(JSON.parse(readFileSync(this.file,'utf8')))
         if(raw.version!==2||!Array.isArray(raw.accounts)||raw.accounts.length>50)throw Error()
-        const accounts:Account[]=raw.accounts.map(row=>{const a=object(row);if(!['browser','manual'].includes(String(a.source)))throw Error();return{id:text(a.id,'账号ID'),label:text(a.label,'账号名称',80),session:validateSession(a.session),source:a.source as Account['source'],createdAt:text(a.createdAt,'创建时间'),identity:readIdentity(a.identity)}})
+        const accounts:Account[]=raw.accounts.map(row=>{const a=object(row);if(!['browser','manual','local'].includes(String(a.source)))throw Error();return{id:text(a.id,'账号ID'),label:text(a.label,'账号名称',80),session:validateSession(a.session),source:a.source as Account['source'],createdAt:text(a.createdAt,'创建时间'),identity:readIdentity(a.identity)}})
         if(new Set(accounts.map(a=>a.id)).size!==accounts.length)throw Error()
         this.data={...empty(),accounts,models:validateModels(raw.models),activeAccountId:accounts.some(a=>a.id===raw.activeAccountId)?raw.activeAccountId as string:accounts[0]?.id??null}
         this.data.autoCheckin=raw.autoCheckin===true
@@ -39,7 +39,7 @@ export class DockStore {
   saveSession(session:DoubaoSessionSecret,identity:SessionIdentity,label:string|undefined,source:Account['source']):{id:string;updated:boolean}{
     const secret=validateSession(session),safeIdentity=readIdentity(identity)
     const existing=safeIdentity?.userId?this.data.accounts.find(a=>a.identity?.userId===safeIdentity.userId):undefined
-    const id=existing?.id??randomUUID(),accountLabel=text(label||existing?.label||safeIdentity?.nickname||'豆包工作账号','账号名称',80)
+    const id=existing?.id??randomUUID(),accountLabel=text(label||existing?.label||safeIdentity?.nickname?.slice(0,80)||'豆包工作账号','账号名称',80)
     this.mutate(d=>{if(!existing&&d.accounts.length>=50)throw new InputError('最多保存 50 个账号');const a:Account={id,label:accountLabel,session:secret,identity:safeIdentity,source,createdAt:existing?.createdAt??new Date().toISOString()};if(existing)d.accounts[d.accounts.findIndex(x=>x.id===id)]=a;else d.accounts.push(a);d.activeAccountId=id;delete d.health[id];delete d.quota[id];if(!['success','already'].includes(d.checkins[id]?.status))delete d.checkins[id]})
     return{id,updated:Boolean(existing)}
   }

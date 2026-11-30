@@ -368,24 +368,29 @@ window.__ModuleLoader__.load({
       const [diagnostic, setDiagnostic] = useState(null)
       const mounted = useRef(true)
       const busyRef = useRef(false)
+      const loginRef = useRef(login)
+      loginRef.current = login
       const stateRevision = useRef(0)
       const quotaRevision = useRef(0)
       // Every state refresh must see edits made while its request was pending.
       const modelDraftDirty = useRef(false)
       const modelTestController = useRef(null)
       const accountImportInput = useRef(null)
+      const modalRef = useRef(null)
+      modalRef.current = modal
       const applyState = useCallback((data, replaceModels = false) => {
         const adoptModels = replaceModels || !modelDraftDirty.current
         setState(data)
         if (adoptModels) setModels(data.models.map((model) => ({ ...model })))
-        setLogin(data.login || { state: 'idle' })
+        loginRef.current = data.login || { state: 'idle' }
+        setLogin(loginRef.current)
       }, [])
       const initialLoad = useCallback(async (signal) => {
         const revision = stateRevision.current
-        try { const data = await request('/state', undefined, signal); if (!mounted.current || revision !== stateRevision.current) return false; applyState(data); setLoadError(''); return true }
-        catch (error) { if (error?.name !== 'AbortError' && mounted.current && revision === stateRevision.current) setLoadError(error.message); return false }
+        try { const data = await request('/state', undefined, signal); if (!mounted.current || signal?.aborted || revision !== stateRevision.current) return false; applyState(data); setLoadError(''); return true }
+        catch (error) { if (error?.name !== 'AbortError' && !signal?.aborted && mounted.current && revision === stateRevision.current) setLoadError(error.message); return false }
       }, [applyState])
-      useEffect(() => { mounted.current = true; const controller = new AbortController(); void initialLoad(controller.signal); return () => { mounted.current = false; controller.abort(); modelTestController.current?.abort() } }, [initialLoad])
+      useEffect(() => { mounted.current = true; const controller = new AbortController(); void initialLoad(controller.signal); return () => { mounted.current = false; controller.abort(); modelTestController.current?.abort(); modalRef.current = null } }, [initialLoad])
       useEffect(() => {
         let disposed = false, controller
         const listener = async () => {
@@ -442,20 +447,25 @@ window.__ModuleLoader__.load({
       }, [state?.activeAccountId])
       const dirty = state ? JSON.stringify(models) !== JSON.stringify(state.models) : false
       modelDraftDirty.current = dirty
-      const closeModal = useCallback(() => { if (!busyRef.current) setModal(null) }, [])
+      const closeModal = useCallback(() => { if (!busyRef.current) { modalRef.current = null; setModal(null) } }, [])
       const run = async (path, data, success, replaceModels = false) => {
-        if (busyRef.current) return null
+        if (busyRef.current || (path === '/login/start' && isLoggingIn(loginRef.current))) return null
         busyRef.current = true; stateRevision.current += 1; setBusy(path); setFlash(null)
         if (path.startsWith('/quota')) quotaRevision.current += 1
+        const reportSuccess = (result) => { if (success) { const feedback = typeof success === 'function' ? success(result) : success; setFlash(typeof feedback === 'string' ? { text: feedback, error: false } : feedback) } }
         try {
           const result = await request(path, data)
+          if (!mounted.current) return null
+          if (result.login) { loginRef.current = result.login; setLogin(result.login) }
           if (result.login?.state === 'error') throw new Error(result.login.message || '登录验证失败，请重新登录。')
+          // Confirmed transitions need no state read; polling loads the saved account.
+          if ((path === '/login/start' && isLoggingIn(result.login)) || (path === '/login/cancel' && result.login?.state === 'cancelled')) { reportSuccess(result); return result }
           const next = await request('/state')
           if (!mounted.current) return null
           applyState(next, replaceModels)
           if (path.startsWith('/accounts/') || path.startsWith('/quota')) accountsChanged()
           if (result.quota) { setQuota(result.quota); setQuotaError('') }
-          if (success) { const feedback = typeof success === 'function' ? success(result) : success; setFlash(typeof feedback === 'string' ? { text: feedback, error: false } : feedback) }
+          reportSuccess(result)
           return result
         } catch (error) { if (mounted.current) setFlash({ text: error.message, error: true }); return null }
         finally { busyRef.current = false; if (mounted.current) setBusy('') }
@@ -590,13 +600,13 @@ window.__ModuleLoader__.load({
       const accountPanel = () => h(React.Fragment, null,
         h('input', { ref: accountImportInput, type: 'file', hidden: true, accept: '.json,application/json', 'aria-label': '账号备份文件', disabled: !!busy || isLoggingIn(login), onChange: importAccounts }),
         isLoggingIn(login) || login.state === 'error' || login.state === 'cancelled' ? h('div', { className: `dbd-notice dbd-login-status ${login.state === 'error' ? 'dbd-notice-warning' : ''}`, role: 'status' }, h(Icon, { name: isLoggingIn(login) ? 'refresh' : 'info', size: 17, className: isLoggingIn(login) ? 'dbd-spinning' : '' }), h('div', { className: 'dbd-login-hint' }, h('strong', null, isLoggingIn(login) ? '在浏览器中完成豆包登录' : login.state === 'cancelled' ? '登录已取消' : '登录未完成'), h('p', null, login.message || '请在独立窗口扫码或使用手机号登录。'), isLoggingIn(login) ? h('p', null, '登录后切到「工作」模式；如提示缺少工作请求信息，请在该窗口手动发送一条消息。') : null), isLoggingIn(login) ? h(Button, { disabled: !!busy, onClick: () => run('/login/cancel', {}, '登录已取消。') }, '取消登录') : h(Button, { disabled: !!busy, onClick: startLogin }, '重新登录')) : null,
-        h('div', { className: 'dbd-section-head' }, h('div', null, h('h2', null, '工作账号'), h('p', { className: 'dbd-description' }, '添加并管理豆包账号，查看工作模式的可用额度。')), h('div', { className: 'dbd-actions' }, h(Button, { icon: 'refresh', disabled: !!busy || !state.accounts.length, busy: busy === '/accounts/check', title: '只读检查登录状态并尝试刷新额度，不发送模型对话', onClick: () => run('/accounts/check', {}, '只读检查已完成，请查看各账号状态。') }, '检查全部'), h(Button, { icon: 'upload', disabled: !!busy || isLoggingIn(login), busy: busy === '/accounts/import-file', 'aria-busy': busy === '/accounts/import-file', onClick: () => { if (!busyRef.current && !isLoggingIn(login)) accountImportInput.current?.click() } }, '导入账号'), h(Button, { icon: 'download', disabled: !!busy || !state.accounts.length, busy: busy === '/accounts/export' && !exportingAccountId, onClick: () => exportAccounts() }, '导出全部'), h(Button, { icon: 'plus', variant: 'primary', disabled: !!busy || isLoggingIn(login), busy: busy === '/login/start', onClick: startLogin }, '添加豆包账号'))),
+        h('div', { className: 'dbd-section-head' }, h('div', null, h('h2', null, '工作账号'), h('p', { className: 'dbd-description' }, '添加并管理豆包账号，查看工作模式的可用额度。')), h('div', { className: 'dbd-actions' }, h(Button, { icon: 'refresh', disabled: !!busy || !state.accounts.length, busy: busy === '/accounts/check', title: '只读检查登录状态并尝试刷新额度，不发送模型对话', onClick: () => run('/accounts/check', {}, '只读检查已完成，请查看各账号状态。') }, '检查全部'), h(Button, { icon: 'upload', disabled: !!busy || isLoggingIn(login), busy: busy === '/accounts/import-file', 'aria-busy': busy === '/accounts/import-file', onClick: () => { if (!busyRef.current && !modalRef.current && !isLoggingIn(login)) accountImportInput.current?.click() } }, '导入账号'), h(Button, { icon: 'download', disabled: !!busy || !state.accounts.length, busy: busy === '/accounts/export' && !exportingAccountId, onClick: () => exportAccounts() }, '导出全部'), h(Button, { icon: 'plus', variant: 'primary', disabled: !!busy || isLoggingIn(login), busy: busy === '/login/start', onClick: startLogin }, '添加豆包账号'))),
         state.accounts.length ? h('div', { className: 'dbd-quota' }, h('div', { className: 'dbd-quota-head' }, h('div', null, h('div', { className: 'dbd-quota-label' }, quota?.planName || '当前账号 · 工作额度'), h('div', { className: 'dbd-quota-value' }, Number.isFinite(quota?.available) ? quota.available.toLocaleString('zh-CN') : quotaLoading ? '正在读取…' : '暂未获取', Number.isFinite(quota?.available) ? h('small', null, '可用积分') : null)), h(Button, { icon: 'refresh', disabled: !!busy || quotaLoading, busy: busy === '/quota/refresh', onClick: refreshQuota }, '刷新额度')), quota?.windows?.length ? h('div', { className: 'dbd-quota-windows' }, quota.windows.map((window, index) => h('div', { className: 'dbd-quota-window', key: `${window.name}-${index}` }, window.name, h('strong', null, Number.isFinite(window.remaining) ? `剩余 ${window.remaining.toLocaleString('zh-CN')}${Number.isFinite(window.total) ? ` / ${window.total.toLocaleString('zh-CN')}` : ''} ${window.unit || ''}` : Number.isFinite(window.used) ? `已用 ${window.used.toLocaleString('zh-CN')}${Number.isFinite(window.total) ? ` / ${window.total.toLocaleString('zh-CN')}` : ''} ${window.unit || ''}` : '暂未获取数值'), window.resetAt ? h('span', null, ` · ${prettyTime(window.resetAt)} 重置`) : null))) : null, h('p', { className: 'dbd-description' }, quotaError || (quota?.updatedAt ? `更新于 ${prettyTime(quota.updatedAt)} · 以豆包「工作」页面显示为准` : '暂未获取额度，请点击「刷新额度」重试。'))) : null,
         state.accounts.length ? h('div', { className: 'dbd-account-list' }, state.accounts.map((account) => {
           const active = account.id === state.activeAccountId, health = account.health || { state: 'unknown' }
-          return h('article', { className: 'dbd-account', 'data-active': active, key: account.id }, h('div', { className: 'dbd-account-top' }, h('span', { className: 'dbd-account-name' }, account.label), active ? h('span', { className: 'dbd-badge dbd-badge-green' }, '当前账号') : null, h('span', { className: 'dbd-badge' }, account.source === 'manual' ? '导入会话' : '浏览器登录')),
+          return h('article', { className: 'dbd-account', 'data-active': active, key: account.id }, h('div', { className: 'dbd-account-top' }, h('span', { className: 'dbd-account-name' }, account.label), active ? h('span', { className: 'dbd-badge dbd-badge-green' }, '当前账号') : null, h('span', { className: 'dbd-badge' }, account.source === 'local' ? '本机读取' : account.source === 'manual' ? '导入会话' : '浏览器登录')),
             h('div', { className: 'dbd-account-body' }, h('div', null, h('div', { className: 'dbd-account-meta' }, h('span', { className: 'dbd-health', title: health.message || '' }, h('span', { className: `dbd-dot ${health.state === 'available' ? 'dbd-dot-good' : health.state === 'unknown' ? '' : 'dbd-dot-bad'}` }), healthNames[health.state] || '状态未知'), h('span', null, account.sessionHint || '登录会话已保存'), health.checkedAt ? h('span', null, prettyTime(health.checkedAt)) : null), h('div', { className: 'dbd-endpoint' }, account.identity?.nickname || '豆包工作账号', account.identity?.userId ? ` · ${account.identity.userId}` : '')),
-              h('div', { className: 'dbd-actions' }, h(Button, { disabled: !!busy, onClick: () => setModal({ type: 'account', account }) }, '重命名'), h(Button, { icon: 'download', disabled: !!busy, busy: busy === '/accounts/export' && exportingAccountId === account.id, 'aria-label': `导出账号 ${account.label}`, onClick: () => exportAccounts(account) }, '导出'), h(Button, { disabled: !!busy || active, onClick: () => run('/accounts/activate', { id: account.id }, '当前工作账号已切换，后续请求使用新账号。') }, active ? '使用中' : '切换'), h(Button, { variant: 'quiet', className: 'dbd-btn-danger', disabled: !!busy, 'aria-label': `移除账号 ${account.label}`, onClick: () => { if (window.confirm(`移除「${account.label}」及其本机登录会话？不会注销你的豆包账号。`)) void run('/accounts/remove', { id: account.id }, '本机账号与登录会话已移除。') } }, '移除'))))
+              h('div', { className: 'dbd-actions' }, h(Button, { disabled: !!busy, onClick: () => { if (!busyRef.current && !modalRef.current) setModal({ type: 'account', account }) } }, '重命名'), h(Button, { icon: 'download', disabled: !!busy, busy: busy === '/accounts/export' && exportingAccountId === account.id, 'aria-label': `导出账号 ${account.label}`, onClick: () => exportAccounts(account) }, '导出'), h(Button, { disabled: !!busy || active, onClick: () => run('/accounts/activate', { id: account.id }, '当前工作账号已切换，后续请求使用新账号。') }, active ? '使用中' : '切换'), h(Button, { variant: 'quiet', className: 'dbd-btn-danger', disabled: !!busy, 'aria-label': `移除账号 ${account.label}`, onClick: () => { if (window.confirm(`移除「${account.label}」及其本机登录会话？不会注销你的豆包账号。`)) void run('/accounts/remove', { id: account.id }, '本机账号与登录会话已移除。') } }, '移除'))))
         })) : h(Empty, { icon: 'accounts', title: '登录豆包，连接工作模式', text: '使用独立的 Chrome 或 Edge 窗口登录，连接后即可同步工作模型目录并查看额度。', action: h(Button, { icon: 'plus', variant: 'primary', onClick: startLogin, disabled: !!busy || isLoggingIn(login) }, '添加豆包账号') }),
         h('div', { className: 'dbd-footnote' }, h(Icon, { name: 'shield', size: 13 }), h('span', null, '登录会话保存在本机，账号备份含明文登录凭据，请妥善保管。检查账号和刷新额度不会发送模型对话；模型测试会发送实际请求，可能消耗工作额度。')))
       const modelsPanel = () => {

@@ -16,7 +16,7 @@ export function validateSession(value: unknown): DoubaoSessionSecret {
   if (!/(?:^|;\s*)(?:sessionid|sessionid_ss|sid_guard|sid_tt)=/.test(cookie)) throw new InputError('会话中未找到豆包登录 Cookie，请重新登录')
   const userAgent=text(raw.userAgent,'User-Agent',1024)
   const result:DoubaoSessionSecret={cookie,userAgent,capturedAt:text(raw.capturedAt || new Date().toISOString(),'会话时间')}
-  if(raw.referer!==undefined){const referer=text(raw.referer,'Referer',2048);if(!referer.startsWith('https://www.doubao.com/'))throw new InputError('Referer 必须来自 www.doubao.com');result.referer=referer}
+  if(raw.referer!==undefined){const referer=text(raw.referer,'Referer',2048);if(referer!=='chrome://doubao-chat/'&&!referer.startsWith('https://www.doubao.com/'))throw new InputError('Referer 必须来自 www.doubao.com 或豆包客户端');result.referer=referer}
   if(raw.secChUa!==undefined)result.secChUa=text(raw.secChUa,'sec-ch-ua',1024)
   if(raw.query!==undefined){const query=object(raw.query);if(Object.keys(query).length>80)throw new InputError('请求身份参数过多');result.query={};for(const [key,value] of Object.entries(query)){if(!/^[\w-]{1,80}$/.test(key))throw new InputError('请求参数名称无效');result.query[key]=text(value,'请求身份参数',2048)}}
   return result

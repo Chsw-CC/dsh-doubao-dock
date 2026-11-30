@@ -909,6 +909,169 @@ test('login polling retries a failed terminal state refresh before reporting suc
   assert.equal(app.button('保存模型配置').props.disabled, true)
 })
 
+test('login start polls without an extra state read or allowing a duplicate start', async () => {
+  let state = workState()
+  const app = pageHarness(async (path) => {
+    if (path === '/state') return structuredClone(state)
+    if (path === '/login/start') { state.login = { state: 'waiting', startedAt: 'attempt-one' }; return { login: state.login } }
+    if (path === '/login/status') { state = { ...state, accounts: [{ id: 'a', label: '扫码恢复账号' }], activeAccountId: 'a', login: { state: 'success' } }; return { login: state.login } }
+    if (path === '/quota') return { accountId: 'a', quota: { windows: [] } }
+    throw new Error(path)
+  })
+  onTestFinished(() => app.unmount()); await app.flush()
+  const staleStart = app.button('添加豆包账号').props.onClick
+  await staleStart(); await app.flush()
+  assert.equal(app.button('添加豆包账号').props.disabled, true)
+  assert.ok(app.button('取消登录'))
+  await staleStart(); await app.flush()
+  assert.equal(app.requests.filter((call) => call.path === '/login/start').length, 1)
+  assert.equal(app.requests.filter((call) => call.path === '/state').length, 1, 'start must leave account refresh to terminal polling')
+  assert.equal([...app.timers.values()].filter((timer) => timer.ms === 2000).length, 1)
+  await app.tick()
+  assert.match(app.text, /扫码恢复账号/)
+  assert.equal([...app.timers.values()].filter((timer) => timer.ms === 2000).length, 0)
+})
+
+test('confirmed cancellation stops polling without an extra state read', async () => {
+  let state = { ...workState(), login: { state: 'waiting', startedAt: 'attempt-one' } }
+  const app = pageHarness(async (path) => {
+    if (path === '/state') return structuredClone(state)
+    if (path === '/login/cancel') { state.login = { state: 'cancelled', message: '已取消登录' }; return { login: state.login } }
+    throw new Error(path)
+  })
+  onTestFinished(() => app.unmount()); await app.flush()
+  await app.button('取消登录').props.onClick(); await app.flush()
+  assert.equal(app.button('取消登录'), undefined)
+  assert.ok(app.button('重新登录'))
+  assert.match(app.text, /登录已取消。/)
+  assert.equal(app.requests.filter((call) => call.path === '/state').length, 1)
+  assert.equal([...app.timers.values()].filter((timer) => timer.ms === 2000).length, 0)
+})
+
+test('a confirmed login start can be cancelled immediately without waiting for a full state refresh', async () => {
+  let state = workState(), releaseUnnecessaryRead
+  const app = pageHarness(async (path) => {
+    if (path === '/state') {
+      const result = structuredClone(state)
+      if (state.login.state === 'waiting') return new Promise((resolve) => { releaseUnnecessaryRead = () => resolve(result) })
+      return result
+    }
+    if (path === '/login/start') { state.login = { state: 'waiting', startedAt: 'attempt-one' }; return { login: state.login } }
+    if (path === '/login/cancel') { state.login = { state: 'cancelled', message: '已取消登录' }; return { login: state.login } }
+    throw new Error(path)
+  })
+  onTestFinished(() => { releaseUnnecessaryRead?.(); app.unmount() }); await app.flush()
+  const starting = app.button('添加豆包账号').props.onClick(); await app.flush()
+  assert.equal(app.button('取消登录').props.disabled, false)
+  await app.button('取消登录').props.onClick(); await app.flush(); await starting
+  assert.equal(app.requests.filter((call) => call.path === '/login/cancel').length, 1)
+  assert.equal(app.requests.filter((call) => call.path === '/state').length, 1)
+  assert.ok(app.button('重新登录'))
+})
+
+test('a slow state snapshot from starting login cannot overwrite the account loaded by successful polling', async () => {
+  let state = workState(), releaseOldState
+  const app = pageHarness(async (path) => {
+    if (path === '/state') {
+      const result = structuredClone(state)
+      if (state.login.state === 'waiting') return new Promise((resolve) => { releaseOldState = () => resolve(result) })
+      return result
+    }
+    if (path === '/login/start') { state.login = { state: 'waiting', startedAt: 'attempt-one' }; return { login: state.login } }
+    if (path === '/login/status') { state = { ...state, accounts: [{ id: 'a', label: '扫码成功的新账号' }], activeAccountId: 'a', login: { state: 'success' } }; return { login: state.login } }
+    if (path === '/quota') return { accountId: 'a', quota: { windows: [] } }
+    throw new Error(path)
+  })
+  onTestFinished(() => { releaseOldState?.(); app.unmount() }); await app.flush()
+  const starting = app.button('添加豆包账号').props.onClick(); await app.flush()
+  await app.tick()
+  assert.match(app.text, /扫码成功的新账号/)
+  releaseOldState?.(); await starting; await app.flush()
+  assert.match(app.text, /扫码成功的新账号/)
+  assert.equal(app.button('取消登录'), undefined)
+  assert.equal([...app.timers.values()].filter((timer) => timer.ms === 2000).length, 0)
+})
+
+test('cancelling a login that already completed still refreshes its newly saved account', async () => {
+  let state = { ...workState(), login: { state: 'waiting', startedAt: 'attempt-one' } }
+  const app = pageHarness(async (path) => {
+    if (path === '/state') return structuredClone(state)
+    if (path === '/login/cancel') { state = { ...state, accounts: [{ id: 'a', label: '取消前已完成的账号' }], activeAccountId: 'a', login: { state: 'success' } }; return { login: state.login } }
+    if (path === '/quota') return { accountId: 'a', quota: { windows: [] } }
+    throw new Error(path)
+  })
+  onTestFinished(() => app.unmount()); await app.flush()
+  await app.button('取消登录').props.onClick(); await app.flush()
+  assert.match(app.text, /取消前已完成的账号/)
+  assert.equal(app.requests.filter((call) => call.path === '/state').length, 2)
+  assert.equal([...app.timers.values()].filter((timer) => timer.ms === 2000).length, 0)
+})
+
+test('a late successful refresh from a cancelled login cannot overwrite a restarted attempt', async () => {
+  let state = { ...workState(), login: { state: 'waiting', startedAt: 'attempt-one' } }, finishOldRefresh, holdRefresh = false
+  const app = pageHarness(async (path) => {
+    if (path === '/state') {
+      const result = structuredClone(state)
+      if (holdRefresh) { holdRefresh = false; return new Promise((resolve) => { finishOldRefresh = () => resolve(result) }) }
+      return result
+    }
+    if (path === '/login/status') { state.login = { state: 'success' }; holdRefresh = true; return { login: state.login } }
+    if (path === '/login/cancel') { state.login = { state: 'cancelled', message: '已取消登录' }; return { login: state.login } }
+    if (path === '/login/start') { state.login = { state: 'waiting', startedAt: 'attempt-two', message: '第二次扫码登录' }; return { login: state.login } }
+    throw new Error(path)
+  })
+  onTestFinished(() => app.unmount()); await app.flush()
+  const polling = app.tick(); await app.flush()
+  assert.equal(typeof finishOldRefresh, 'function')
+  await app.button('取消登录').props.onClick(); await app.flush()
+  await app.button('重新登录').props.onClick(); await app.flush()
+  finishOldRefresh(); await polling
+  assert.match(app.text, /第二次扫码登录/)
+  assert.doesNotMatch(app.text, /豆包账号已连接/)
+  assert.equal([...app.timers.values()].filter((timer) => timer.ms === 2000).length, 1)
+})
+
+test('a status response arriving during cancellation cannot restore a confirmed cancelled login', async () => {
+  let state = { ...workState(), login: { state: 'waiting', startedAt: 'attempt-one' } }, finishStatus, finishCancel, finishRefresh, holdRefresh = false
+  const app = pageHarness(async (path) => {
+    if (path === '/state') {
+      const result = structuredClone(state)
+      if (holdRefresh) { holdRefresh = false; return new Promise((resolve) => { finishRefresh = () => resolve(result) }) }
+      return result
+    }
+    if (path === '/login/status') return new Promise((resolve) => { finishStatus = () => { state.login = { state: 'success' }; holdRefresh = true; resolve({ login: state.login }) } })
+    if (path === '/login/cancel') return new Promise((resolve) => { finishCancel = () => { state.login = { state: 'cancelled', message: '已取消登录' }; resolve({ login: state.login }) } })
+    throw new Error(path)
+  })
+  onTestFinished(() => app.unmount()); await app.flush()
+  const polling = app.tick(); await app.flush()
+  const cancelling = app.button('取消登录').props.onClick(); await app.flush()
+  finishStatus(); await app.flush()
+  assert.equal(typeof finishRefresh, 'function')
+  finishCancel(); await cancelling; await app.flush()
+  finishRefresh(); await polling
+  assert.ok(app.button('重新登录'))
+  assert.doesNotMatch(app.text, /豆包账号已连接/)
+})
+
+test('login polling recovers from a temporary status request failure', async () => {
+  let calls = 0
+  const state = { ...workState(), login: { state: 'waiting', startedAt: 'attempt-one' } }
+  const app = pageHarness(async (path) => {
+    if (path === '/state') return structuredClone(state)
+    if (path === '/login/status') { if (++calls === 1) throw new Error('temporary status failure'); state.login = { state: 'success' }; return { login: state.login } }
+    throw new Error(path)
+  })
+  onTestFinished(() => app.unmount()); await app.flush()
+  await app.tick()
+  assert.ok(app.button('取消登录'))
+  assert.equal([...app.timers.values()].filter((timer) => timer.ms === 2000).length, 1)
+  await app.tick()
+  assert.equal(calls, 2)
+  assert.match(app.text, /豆包账号已连接/)
+  assert.equal([...app.timers.values()].filter((timer) => timer.ms === 2000).length, 0)
+})
+
 test('login refresh preserves edits made while its state response is pending and discard restores the fresh catalog', async () => {
   let state = loggedInModels([{ ...model }]), releaseRefresh
   const app = pageHarness(async (path) => {
@@ -1419,4 +1582,41 @@ test('background state polling never resumes legacy auto check-in, preserves mod
   assert.equal(app.timers.size, 0)
   finish(structuredClone(state)); await pending
   assert.equal(app.requests.filter((call) => call.path.startsWith('/checkin')).length, 0)
+})
+
+test.each(['idle', 'starting', 'waiting'])('account pages omit native desktop reading and never request it while login is %s', async (loginState) => {
+  const app = modelPageHarness({ ...workState(), login: { state: loginState } })
+  onTestFinished(() => app.unmount()); await app.flush()
+  assert.equal(app.button('从豆包客户端读取'), undefined)
+  assert.equal(app.find((node) => node.props?.['aria-label'] === '本机豆包登录'), undefined)
+  assert.ok(app.button('添加豆包账号'))
+  assert.ok(app.button('导入账号'))
+  assert.ok(app.button('导出全部'))
+  for (const tab of ['模型', '活动记录', '诊断', '账号']) await app.clickTab(tab)
+  assert.equal(app.button('从豆包客户端读取'), undefined)
+  assert.equal(app.requests.some((call) => call.path.startsWith('/login/local/')), false)
+})
+test('historical locally sourced accounts remain visible and manageable after native reading is removed', async () => {
+  const account = { id: 'historical-local', label: '历史客户端账号', source: 'local', sessionHint: '已保存' }
+  const state = { ...workState(), accounts: [account, { id: 'browser', label: '浏览器账号', source: 'browser' }], activeAccountId: 'browser' }
+  const app = modelPageHarness(state, (path, options) => {
+    const data = JSON.parse(options.body)
+    if (path === '/accounts/activate') { assert.equal(data.id, account.id); state.activeAccountId = account.id; return { ok: true } }
+    if (path === '/accounts/remove') { assert.equal(data.id, account.id); state.accounts = state.accounts.filter((row) => row.id !== account.id); state.activeAccountId = 'browser'; return { ok: true } }
+    assert.fail(`unexpected ${path}`)
+  })
+  onTestFinished(() => app.unmount()); await app.flush()
+  assert.match(app.text, /历史客户端账号|本机读取/)
+  assert.equal(app.button('从豆包客户端读取'), undefined)
+  assert.ok(app.find((node) => node.props?.['aria-label'] === '导出账号 历史客户端账号'))
+  app.button('重命名').props.onClick(); await app.flush()
+  const form = app.find((node) => node.type?.name === 'AccountForm')
+  assert.equal(form.props.account.id, account.id)
+  form.props.onClose(); await app.flush()
+  await app.button('切换').props.onClick(); await app.flush()
+  assert.equal(state.activeAccountId, account.id)
+  await app.find((node) => node.props?.['aria-label'] === '移除账号 历史客户端账号').props.onClick(); await app.flush()
+  assert.equal(state.accounts.some((row) => row.id === account.id), false)
+  assert.doesNotMatch(app.text, /历史客户端账号/)
+  assert.equal(app.requests.some((call) => call.path.startsWith('/login/local/')), false)
 })

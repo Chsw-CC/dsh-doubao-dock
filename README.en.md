@@ -108,7 +108,7 @@ The settings interface uses Chinese labels.
 
 ### Accounts and backups
 
-Use **账号 (Accounts)** to add, rename, switch, or remove accounts, and check sign-in status and available allowance. Sign-in uses a separate Chrome / Edge profile without reading or modifying your existing browser or Doubao client profiles. Signing in to the same user again updates the existing session.
+Use **账号 (Accounts)** to add, rename, switch, or remove accounts, and check sign-in status and available allowance. Browser sign-in uses a separate Chrome / Edge profile without reading or modifying your existing browser or Doubao client profiles. Signing in to the same user again updates the existing session.
 
 Export one account or all accounts, or import a JSON backup created by this plugin. Imports verify identities through read-only requests, merge matching users, and report each result. Each file supports up to **2 MiB / 50 accounts**. Backups transfer accounts only, without model settings or quota data. If accounts already exist, imports preserve the current selection.
 
@@ -162,7 +162,7 @@ Check that the plugin is enabled, inspect Harness loading errors, and restart if
 <details>
 <summary>Do I need a Doubao API key? Can I sign in on a remote server?</summary>
 
-This plugin uses the browser session of a Doubao Work account, rather than a Volcengine Ark API key. Sign-in opens Chrome / Edge on the machine running the plugin, and you need to interact with that window. Accessing a remote Harness page does not open the sign-in window on the visitor's computer.
+This plugin uses a Doubao Work login session, rather than a Volcengine Ark API key. Browser sign-in opens Chrome / Edge on the machine running the plugin, and you need to interact with that window. Accessing a remote Harness page does not open the sign-in window on the visitor's computer.
 
 </details>
 
