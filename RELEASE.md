@@ -46,7 +46,7 @@ https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/main/market-index.j
 
 ## 给维护者
 
-`dsh-doubao-dock@0.2.2` 正在准备发布，优化模型列表中启用选项的选中状态样式。确认 npm 与 GitHub Release 均完成后再更新此处状态；插件索引在 npm 发布成功后单独更新。
+`dsh-doubao-dock@0.2.2` 已于 2026-11-30 发布，优化模型列表中启用选项的选中状态样式，并移除未使用的 `.env.example`。npm、GitHub Release 与插件索引均已更新。
 
 `dsh-doubao-dock@0.2.1` 已于 2026-11-30 发布，主要修复扫码登录与会话保存问题，并根据上游推理档位校准模型能力标识。
 
