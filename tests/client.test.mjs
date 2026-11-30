@@ -874,6 +874,41 @@ test('successful login polling reloads accounts before disposing its own request
   app.unmount()
 })
 
+test('login polling retries a failed terminal state refresh before reporting success', async () => {
+  let state = workState(), failRefresh = false
+  const app = pageHarness(async (path) => {
+    if (path === '/state') {
+      if (failRefresh) { failRefresh = false; throw new Error('temporary state read failure') }
+      return structuredClone(state)
+    }
+    if (path === '/login/start') { state.login = { state: 'waiting', startedAt: 'example' }; return { login: state.login } }
+    if (path === '/login/status') {
+      if (state.login.state !== 'success') {
+        state = { ...state, accounts: [{ id: 'a', label: '新登录账号' }], activeAccountId: 'a', models: [{ ...model }], login: { state: 'success' } }
+        failRefresh = true
+      }
+      return { login: state.login }
+    }
+    if (path === '/quota') return { accountId: 'a', quota: { windows: [] } }
+    throw new Error(path)
+  })
+  onTestFinished(() => app.unmount())
+  await app.flush()
+  await app.button('添加豆包账号').props.onClick(); await app.flush()
+  await app.tick()
+  assert.doesNotMatch(app.text, /豆包账号已连接/)
+  assert.ok(app.find((node) => node.type?.name === 'Empty' && node.props.title === '暂时无法读取插件状态'))
+  assert.equal([...app.timers.values()].filter((timer) => timer.ms === 2000).length, 1)
+  await app.tick()
+  assert.match(app.text, /豆包账号已连接/)
+  assert.match(app.text, /新登录账号/)
+  assert.equal(app.find((node) => node.type?.name === 'Empty' && node.props.title === '暂时无法读取插件状态'), undefined)
+  assert.equal([...app.timers.values()].filter((timer) => timer.ms === 2000).length, 0)
+  await app.clickTab('模型')
+  assert.ok(app.find((node) => node.props?.['aria-label'] === '启用 Example'))
+  assert.equal(app.button('保存模型配置').props.disabled, true)
+})
+
 test('login refresh preserves edits made while its state response is pending and discard restores the fresh catalog', async () => {
   let state = loggedInModels([{ ...model }]), releaseRefresh
   const app = pageHarness(async (path) => {
@@ -1258,6 +1293,102 @@ test('composer keeps quota refresh, account switching and settings while suppres
   assert.equal(openedSettings, 1)
   assert.equal(app.requests.filter((call) => call.path.startsWith('/checkin')).length, 0)
   app.unmount()
+})
+
+test.each(['quota refresh', 'account rename', 'account import', 'model test', 'activity refresh'].flatMap((action) => ['none', 'existing', 'pending'].map((draft) => ({ action, draft }))))('$action state refresh adopts remote models with $draft local draft', async ({ action, draft }) => {
+  const state = loggedInModels([{ ...model }, { ...model, id: 'second', name: 'Second' }])
+  let holdRefresh = false, finishRefresh
+  const response = () => ({ ...structuredClone(state), added: 1, updated: 0, failed: 0, results: [] })
+  const app = pageHarness(async (path) => {
+    if (path === '/state' || path === '/accounts/import-file') {
+      if (holdRefresh) return new Promise((resolve) => { finishRefresh = () => { holdRefresh = false; resolve(response()) } })
+      return response()
+    }
+    if (path === '/quota' || path === '/quota/refresh') return { accountId: 'a', quota: { windows: [] } }
+    if (path === '/accounts/save') return { ok: true }
+    if (path === '/models/test') return { ok: true, latencyMs: 5 }
+    throw new Error(path)
+  })
+  onTestFinished(() => app.unmount())
+  await app.flush(); await app.clickTab('模型')
+  const editDraft = () => app.find((node) => node.props?.['aria-label'] === '启用 Second').props.onChange({ target: { checked: false } })
+  if (draft === 'existing') { editDraft(); await app.flush() }
+  state.models = [{ ...model, enabled: false, contextWindow: 81920 }, { ...model, id: 'second', name: 'Second' }, { ...model, id: 'new', name: 'New model' }]
+  holdRefresh = true
+  const pending = (async () => {
+    if (action === 'model test') return modelTestButton(app, 'Example').props.onClick()
+    if (action === 'activity refresh') { await app.clickTab('活动记录'); return app.button('刷新').props.onClick() }
+    await app.clickTab('账号')
+    if (action === 'quota refresh') return app.button('刷新额度').props.onClick()
+    if (action === 'account rename') {
+      app.button('重命名').props.onClick(); await app.flush()
+      return app.find((node) => node.type?.name === 'AccountForm').props.onSave({ id: 'a', label: '新名称' }, assert.fail)
+    }
+    const target = { files: [accountBackupFile(accountBackupFixture())], value: 'fixture.json' }
+    return accountBackupInput(app).props.onChange({ target, currentTarget: target })
+  })()
+  await app.flush(); await app.flush(); await app.flush()
+  assert.equal(typeof finishRefresh, 'function', 'the state response must remain pending while local edits are considered')
+  if (draft === 'pending') { await app.clickTab('模型'); editDraft(); await app.flush() }
+  finishRefresh(); await pending; await app.flush(); await app.clickTab('模型')
+  const assertCatalog = () => {
+    assert.equal(app.find((node) => node.props?.['aria-label'] === '启用 Example').props.checked, draft !== 'none')
+    assert.equal(app.find((node) => node.props?.['aria-label'] === '启用 Second').props.checked, draft === 'none')
+    assert.equal(!!app.find((node) => node.props?.['aria-label'] === '启用 New model'), draft === 'none')
+    assert.equal(app.button('保存模型配置').props.disabled, draft === 'none')
+  }
+  assertCatalog()
+  const poll = [...app.timers.values()].find((timer) => timer.ms === 60_000)
+  await poll.fn(); await app.flush(); assertCatalog()
+  if (draft !== 'none') {
+    app.button('放弃修改').props.onClick(); await app.flush()
+    assert.equal(app.find((node) => node.props?.['aria-label'] === '启用 Example').props.checked, false)
+    assert.ok(app.find((node) => node.props?.['aria-label'] === '启用 New model'))
+    assert.equal(app.button('保存模型配置').props.disabled, true)
+  }
+})
+
+test('background state polling adopts updated models when there is no local draft', async () => {
+  const state = { ...workState(), models: [{ ...model }] }
+  const app = pageHarness(async (path) => {
+    assert.equal(path, '/state')
+    return structuredClone(state)
+  })
+  onTestFinished(() => app.unmount())
+  await app.flush(); await app.clickTab('模型')
+  assert.equal(app.button('保存模型配置').props.disabled, true)
+  state.models = [{ ...model, enabled: false, maxTokens: 4096 }, { ...model, id: 'new', name: 'New model' }]
+  const poll = [...app.timers.values()].find((timer) => timer.ms === 60_000)
+  await poll.fn(); await app.flush()
+  assert.equal(app.find((node) => node.props?.['aria-label'] === '启用 Example').props.checked, false)
+  assert.ok(app.find((node) => node.props?.['aria-label'] === '启用 New model'))
+  assert.equal(app.button('保存模型配置').props.disabled, true)
+  assert.equal(app.button('放弃修改').props.disabled, true)
+})
+
+test('background state polling preserves a draft edited while its response is pending', async () => {
+  const state = { ...workState(), models: [{ ...model }] }
+  let resolveRefresh, stalled = false
+  const app = pageHarness(async (path) => {
+    assert.equal(path, '/state')
+    if (stalled) return new Promise((resolve) => { resolveRefresh = resolve })
+    return structuredClone(state)
+  })
+  onTestFinished(() => app.unmount())
+  await app.flush(); await app.clickTab('模型')
+  stalled = true
+  const poll = [...app.timers.values()].find((timer) => timer.ms === 60_000)
+  const pending = poll.fn(); await app.flush()
+  app.find((node) => node.props?.['aria-label'] === '启用 Example').props.onChange({ target: { checked: false } }); await app.flush()
+  state.models = [{ ...model, maxTokens: 4096 }, { ...model, id: 'new', name: 'New model' }]
+  resolveRefresh(structuredClone(state)); await pending; await app.flush()
+  assert.equal(app.find((node) => node.props?.['aria-label'] === '启用 Example').props.checked, false)
+  assert.equal(app.find((node) => node.props?.['aria-label'] === '启用 New model'), undefined)
+  assert.equal(app.button('保存模型配置').props.disabled, false)
+  app.button('放弃修改').props.onClick(); await app.flush()
+  assert.equal(app.find((node) => node.props?.['aria-label'] === '启用 Example').props.checked, true)
+  assert.ok(app.find((node) => node.props?.['aria-label'] === '启用 New model'))
+  assert.equal(app.button('保存模型配置').props.disabled, true)
 })
 
 test('background state polling never resumes legacy auto check-in, preserves model drafts and aborts reads on unmount', async () => {

@@ -7,7 +7,7 @@ import { createServer } from 'node:http'
 import { DockStore } from '../src/store.js'
 import { DockService, HttpError, ROUTE_PREFIX } from '../src/service.js'
 import { handleHttp } from '../src/http.js'
-import { DoubaoError, type DoubaoClient } from '../src/doubao/client.js'
+import { DoubaoError, DoubaoClient } from '../src/doubao/client.js'
 import { ACCOUNT_BACKUP_FORMAT, ACCOUNT_IMPORT_MAX_BYTES } from '../src/validation.js'
 import type { BrowserLoginManager, BrowserLoginOptions, LoginStatus } from '../src/auth.js'
 import type { Account, AccountBackup, DoubaoSessionSecret, SessionIdentity, VerifiedAccountImport } from '../src/types.js'
@@ -102,6 +102,18 @@ test('imports reject unverified identities without creating state or trusting fi
   const result = await service.dispatch('POST', '/accounts/import-file', { backup: incoming }) as unknown as ImportReply
   assert.deepEqual([result.added, result.updated, result.failed], [0, 0, 1]); assert.equal(result.results[0].code, 'IDENTITY_UNCONFIRMED')
   assert.equal(store.snapshot().accounts.length, 0); assert.equal(existsSync(store.file), false)
+})
+
+test('numeric upstream user IDs merge imported sessions and survive later account checks', async t => {
+  const { store, service } = fixture(t, account => new DoubaoClient({ session: account.session, fetch: async () => Response.json({ code: 0, data: { name: '在线昵称', user_id: 123 } }) }).getIdentity())
+  const existing = store.saveSession(session('old'), { userId: '123' }, '已有账号', 'browser')
+  const result = await service.dispatch('POST', '/accounts/import-file', { backup: backup(['renewed']) }) as unknown as ImportReply
+  assert.deepEqual([result.added, result.updated, result.failed], [0, 1, 0])
+  assert.equal(store.snapshot().accounts.length, 1)
+  assert.equal(store.account()?.id, existing.id)
+  assert.equal(store.account()?.session.cookie, session('renewed').cookie)
+  await service.dispatch('POST', '/accounts/check', { id: existing.id })
+  assert.deepEqual(store.account()?.identity, { userId: '123', nickname: '在线昵称' })
 })
 
 test('duplicate verified users create one account and imports do not auto-select an existing inactive store', async t => {

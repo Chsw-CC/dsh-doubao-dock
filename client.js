@@ -370,15 +370,21 @@ window.__ModuleLoader__.load({
       const busyRef = useRef(false)
       const stateRevision = useRef(0)
       const quotaRevision = useRef(0)
-      // Login refreshes must see edits made while their state request was pending.
+      // Every state refresh must see edits made while its request was pending.
       const modelDraftDirty = useRef(false)
       const modelTestController = useRef(null)
       const accountImportInput = useRef(null)
+      const applyState = useCallback((data, replaceModels = false) => {
+        const adoptModels = replaceModels || !modelDraftDirty.current
+        setState(data)
+        if (adoptModels) setModels(data.models.map((model) => ({ ...model })))
+        setLogin(data.login || { state: 'idle' })
+      }, [])
       const initialLoad = useCallback(async (signal) => {
         const revision = stateRevision.current
-        try { const data = await request('/state', undefined, signal); if (!mounted.current || revision !== stateRevision.current) return; setState(data); if (!modelDraftDirty.current) setModels(data.models.map((m) => ({ ...m }))); setLogin(data.login || { state: 'idle' }); setLoadError('') }
-        catch (error) { if (error?.name !== 'AbortError' && mounted.current) setLoadError(error.message) }
-      }, [])
+        try { const data = await request('/state', undefined, signal); if (!mounted.current || revision !== stateRevision.current) return false; applyState(data); setLoadError(''); return true }
+        catch (error) { if (error?.name !== 'AbortError' && mounted.current && revision === stateRevision.current) setLoadError(error.message); return false }
+      }, [applyState])
       useEffect(() => { mounted.current = true; const controller = new AbortController(); void initialLoad(controller.signal); return () => { mounted.current = false; controller.abort(); modelTestController.current?.abort() } }, [initialLoad])
       useEffect(() => {
         let disposed = false, controller
@@ -390,14 +396,14 @@ window.__ModuleLoader__.load({
           try {
             const next = await request('/state', undefined, current.signal)
             if (disposed || !mounted.current || current.signal.aborted || revision !== stateRevision.current) return
-            setState(next); setLogin(next.login || { state: 'idle' })
+            applyState(next); setLoadError('')
             setQuota(next.accounts.find((account) => account.id === next.activeAccountId)?.quota || null)
           } catch { /* The next explicit settings action can retry a failed read. */ }
         }
         accountListeners.add(listener)
         const interval = setInterval(listener, 60 * 1000)
         return () => { disposed = true; clearInterval(interval); controller?.abort(); accountListeners.delete(listener) }
-      }, [])
+      }, [applyState])
       useEffect(() => {
         if (!isLoggingIn(login)) return
         let disposed = false, timer
@@ -409,9 +415,15 @@ window.__ModuleLoader__.load({
             const next = response.login || response
             // Reload before publishing the terminal state: changing login.state first
             // would dispose this polling effect and abort its own state refresh.
-            if (next.state === 'success') { await initialLoad(controller.signal); if (!disposed) { setFlash({ text: '豆包账号已连接，可前往「模型」页查看或同步模型目录。', error: false }); accountsChanged() }; return }
-            setLogin(next)
-            if (!isLoggingIn(next)) return
+            if (next.state === 'success') {
+              const refreshed = await initialLoad(controller.signal)
+              if (!mounted.current) return
+              if (refreshed) { setFlash({ text: '豆包账号已连接，可前往「模型」页查看或同步模型目录。', error: false }); accountsChanged(); return }
+              if (disposed) return
+            } else {
+              setLogin(next)
+              if (!isLoggingIn(next)) return
+            }
           } catch (error) { if (disposed || error?.name === 'AbortError') return }
           if (!disposed) timer = setTimeout(poll, 2000)
         }
@@ -440,10 +452,9 @@ window.__ModuleLoader__.load({
           if (result.login?.state === 'error') throw new Error(result.login.message || '登录验证失败，请重新登录。')
           const next = await request('/state')
           if (!mounted.current) return null
-          setState(next); setLogin(next.login || { state: 'idle' })
+          applyState(next, replaceModels)
           if (path.startsWith('/accounts/') || path.startsWith('/quota')) accountsChanged()
           if (result.quota) { setQuota(result.quota); setQuotaError('') }
-          if (replaceModels) setModels(next.models.map((m) => ({ ...m })))
           if (success) { const feedback = typeof success === 'function' ? success(result) : success; setFlash(typeof feedback === 'string' ? { text: feedback, error: false } : feedback) }
           return result
         } catch (error) { if (mounted.current) setFlash({ text: error.message, error: true }); return null }
@@ -466,7 +477,7 @@ window.__ModuleLoader__.load({
           const result = await request('/accounts/import-file', { backup })
           if (!mounted.current) return null
           if (!Array.isArray(result.accounts) || !Array.isArray(result.models)) throw new Error('导入结果无法识别，请刷新账号列表确认导入结果。')
-          setState(result); setLogin(result.login || { state: 'idle' })
+          applyState(result)
           setQuota(result.accounts.find((account) => account.id === result.activeAccountId)?.quota || null); setQuotaError('')
           setFlash(accountImportFeedback(result)); accountsChanged()
           return result
@@ -510,7 +521,7 @@ window.__ModuleLoader__.load({
           setModelSaveStatus({ state: 'saving', text: '配置已保存，正在刷新列表…' })
           const next = await request('/state')
           if (!mounted.current) return
-          setState(next); setLogin(next.login || { state: 'idle' }); setModels(next.models.map((m) => ({ ...m })))
+          applyState(next, true)
           setModelSaveStatus({ state: 'success', text: '工作模型配置已保存，已通知 Harness 更新列表。' })
         } catch (error) {
           if (mounted.current) setModelSaveStatus({ state: saved ? 'warning' : 'error', text: saved ? `配置已保存，但页面状态刷新失败。请重新加载页面确认。${error.message}` : `保存失败：${error.message}` })
@@ -553,7 +564,7 @@ window.__ModuleLoader__.load({
           try {
             const next = await request('/state', undefined, controller.signal)
             if (!mounted.current || controller.signal.aborted) return
-            setState(next); setLogin(next.login || { state: 'idle' })
+            applyState(next)
           } catch (error) {
             if (error?.name === 'AbortError' || controller.signal.aborted || !mounted.current) return
             refreshError = `测试结果已保留，但刷新状态失败：${error.message}`
@@ -626,7 +637,7 @@ window.__ModuleLoader__.load({
       const activitiesPanel = () => {
         const records = state.activities.filter((record) => activityFilter === 'all' || record.status === activityFilter)
         return h(React.Fragment, null,
-          h('div', { className: 'dbd-section-head' }, h('div', null, h('h2', null, '活动记录'), h('p', { className: 'dbd-description' }, '记录本机操作结果，不记录 Cookie、设备参数或对话内容。')), h('div', { className: 'dbd-actions' }, h(Button, { icon: 'refresh', disabled: !!busy, onClick: async () => { if (busyRef.current) return; busyRef.current = true; setBusy('refresh'); try { const next = await request('/state'); if (mounted.current) setState(next) } catch (e) { if (mounted.current) setFlash({ text: e.message, error: true }) } finally { busyRef.current = false; if (mounted.current) setBusy('') } } }, '刷新'), h(Button, { disabled: !!busy || !state.activities.length, onClick: () => { if (window.confirm('清空本机全部活动记录？此操作无法撤销。')) void run('/activities/clear', {}, '活动记录已清空。') } }, '清空记录'))),
+          h('div', { className: 'dbd-section-head' }, h('div', null, h('h2', null, '活动记录'), h('p', { className: 'dbd-description' }, '记录本机操作结果，不记录 Cookie、设备参数或对话内容。')), h('div', { className: 'dbd-actions' }, h(Button, { icon: 'refresh', disabled: !!busy, onClick: async () => { if (busyRef.current) return; busyRef.current = true; setBusy('refresh'); try { const next = await request('/state'); if (mounted.current) applyState(next) } catch (e) { if (mounted.current) setFlash({ text: e.message, error: true }) } finally { busyRef.current = false; if (mounted.current) setBusy('') } } }, '刷新'), h(Button, { disabled: !!busy || !state.activities.length, onClick: () => { if (window.confirm('清空本机全部活动记录？此操作无法撤销。')) void run('/activities/clear', {}, '活动记录已清空。') } }, '清空记录'))),
           h('div', { className: 'dbd-toolbar' }, h('span', { className: 'dbd-description' }, `共 ${state.activities.length} 条记录`), h('select', { 'aria-label': '筛选活动结果', value: activityFilter, onChange: (e) => setActivityFilter(e.target.value) }, h('option', { value: 'all' }, '全部结果'), h('option', { value: 'success' }, '成功'), h('option', { value: 'error' }, '异常'))),
           records.length ? h('div', { className: 'dbd-records' }, records.map((record) => h('div', { className: 'dbd-record', key: record.id }, h('span', { className: 'dbd-record-icon', 'data-status': record.status }, h(Icon, { name: record.status === 'success' ? 'check' : 'info', size: 13 })), h('div', null, h('div', { className: 'dbd-record-title' }, actionNames[record.action] || record.action), record.detail ? h('div', { className: 'dbd-record-detail' }, typeof record.detail === 'string' ? record.detail : JSON.stringify(record.detail)) : null), h('span', { className: 'dbd-record-time' }, prettyTime(record.time))))) : h(Empty, { icon: 'activity', title: '这里会记录你的操作', text: activityFilter === 'all' ? '账号登录、模型配置和连接检查完成后会显示在这里。' : '当前筛选条件下没有记录。' }))
       }

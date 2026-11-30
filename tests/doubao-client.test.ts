@@ -17,6 +17,24 @@ const path = (url: string | URL | Request): string => new URL(String(url)).pathn
 const checkinDetail = (checkedInToday: boolean, extra: Record<string, unknown> = {}): unknown => ({ code: 0, data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [{ campaign_code: 'daily_signin', campaign_group_code: DAILY_CHECKIN_GROUP, daily_checkin: { checked_in_today: checkedInToday, ...extra } }] } })
 const checkinSession: DoubaoSessionSecret = { ...session, query: { ...session.query, runtime_version: 'own-runtime' } }
 
+test('identity lookups preserve string user IDs and normalize safe numeric account IDs', async () => {
+  for (const field of ['user_id_str', 'user_id', 'uid']) {
+    for (const id of ['12345678901234567890', '000123', 'user-'.repeat(30), 0, 123, Number.MAX_SAFE_INTEGER]) {
+      const client = new DoubaoClient({ session, fetch: async () => Response.json({ code: 0, data: { name: '测试账号', [field]: id } }) })
+      assert.deepEqual(await client.getIdentity(), { nickname: '测试账号', userId: String(id) })
+    }
+  }
+})
+
+test('identity lookups never use fractional or unsafe numbers as stable user IDs', async () => {
+  for (const field of ['user_id_str', 'user_id', 'uid']) {
+    for (const id of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      const client = new DoubaoClient({ session, fetch: async () => Response.json({ code: 0, data: { name: '测试账号', [field]: id } }) })
+      assert.deepEqual(await client.getIdentity(), { nickname: '测试账号' })
+    }
+  }
+})
+
 test('check-in discovers the account daily task, claims its confirmed scene and verifies today again', async () => {
   const seen: Array<{ path: string; body: unknown }> = []
   let reads = 0

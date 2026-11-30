@@ -69,6 +69,54 @@ try{
  assert.equal(await page.locator('.dbd-account[data-active=true] .dbd-account-name').textContent(),'日常开发')
  checks.push('account switch uses server-confirmed state')
 
+ const syncPage=await context.newPage()
+ syncPage.on('pageerror',error=>errors.push(error.message))
+ try{
+  const syncState=await page.request.get(url+'/plugins/dsh-doubao-dock/state').then(response=>response.json())
+  const remoteModels=structuredClone(syncState.models)
+  const remoteModel=remoteModels.find(model=>model.reasoning)
+  assert.ok(remoteModel)
+  const initialEnabled=remoteModel.enabled,initialContext=remoteModel.contextWindow
+  await syncPage.route('**/plugins/dsh-doubao-dock/state',async route=>{
+   const response=await route.fetch(),state=await response.json()
+   await route.fulfill({response,json:{...state,models:structuredClone(remoteModels)}})
+  })
+  await syncPage.goto(url)
+  const refresh=syncPage.getByRole('button',{name:'刷新额度',exact:true})
+  await refresh.waitFor()
+  remoteModel.enabled=!initialEnabled
+  await refresh.click()
+  await syncPage.getByRole('status').filter({hasText:'工作额度已刷新'}).waitFor()
+  await syncPage.getByRole('tab',{name:/^模型/}).click()
+  const enabled=syncPage.getByRole('checkbox',{name:`启用 ${remoteModel.name}`,exact:true})
+  const contextLength=syncPage.getByRole('combobox',{name:`上下文长度 — ${remoteModel.name}`,exact:true})
+  assert.equal(await enabled.isChecked(),remoteModel.enabled,'an explicit refresh must adopt remote models without manufacturing a draft')
+  assert.equal(await syncPage.getByRole('button',{name:'保存模型配置',exact:true}).isDisabled(),true)
+  checks.push('explicit quota refresh adopts remote model changes without manufacturing a local draft')
+  await enabled.setChecked(initialEnabled)
+  remoteModel.contextWindow=initialContext===81920?102400:81920
+  await syncPage.getByRole('tab',{name:/^账号/}).click()
+  await refresh.click()
+  await syncPage.getByRole('status').filter({hasText:'工作额度已刷新'}).waitFor()
+  await syncPage.getByRole('tab',{name:/^模型/}).click()
+  assert.equal(await enabled.isChecked(),initialEnabled,'an explicit refresh must preserve an actual model draft')
+  assert.equal(await contextLength.inputValue(),String(initialContext))
+  assert.equal(await syncPage.getByRole('button',{name:'保存模型配置',exact:true}).isEnabled(),true)
+  await syncPage.getByRole('button',{name:'放弃修改',exact:true}).click()
+  assert.equal(await enabled.isChecked(),remoteModel.enabled)
+  assert.equal(await contextLength.inputValue(),String(remoteModel.contextWindow),'discard must restore the latest remote catalog')
+  checks.push('explicit refresh preserves real model drafts and discard restores the newest remote catalog')
+  remoteModel.enabled=initialEnabled
+  await syncPage.getByRole('tab',{name:'活动记录',exact:true}).click()
+  const activityRefresh=syncPage.getByRole('button',{name:'刷新',exact:true})
+  await activityRefresh.click()
+  await syncPage.waitForFunction(()=>Array.from(document.querySelectorAll('button')).some(button=>button.textContent.trim()==='刷新'&&!button.disabled))
+  await syncPage.getByRole('tab',{name:/^模型/}).click()
+  assert.equal(await enabled.isChecked(),remoteModel.enabled,'activity refresh must also synchronize a clean model list')
+  assert.equal(await syncPage.getByRole('button',{name:'保存模型配置',exact:true}).isDisabled(),true)
+  checks.push('activity refresh synchronizes clean model configuration without creating a draft')
+ }finally{await syncPage.close()}
+
  const accountStateBefore=await page.request.get(url+'/plugins/dsh-doubao-dock/state').then(response=>response.json())
  const activeAccountBefore=accountStateBefore.accounts.find(account=>account.id===accountStateBefore.activeAccountId)
  const exportRoute='**/plugins/dsh-doubao-dock/accounts/export'

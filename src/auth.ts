@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:f
 import { homedir } from 'node:os'
 import { isAbsolute, join, win32 } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { parseUserId } from './identity.js'
 import type { DoubaoSessionSecret, SessionIdentity } from './types.js'
 
 export const DOUBAO_LOGIN_URL = 'https://www.doubao.com/chat/'
@@ -92,9 +93,9 @@ export async function verifySession(secret: DoubaoSessionSecret, options: { fetc
   } catch { throw new AuthError('豆包账号服务返回了无法识别的结果，请稍后重试；若持续失败，可能需要更新插件。', 'INVALID_RESPONSE', 502) }
   const data = payload?.data as Record<string, unknown> | undefined
   if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.name !== 'string' || !data.name.trim() || (data.error_code !== undefined && Number(data.error_code) !== 0)) throw new AuthError('豆包登录未完成或已失效，请在浏览器中重新登录。', 'SESSION_EXPIRED', 401)
-  const id = data.user_id_str ?? data.user_id ?? data.uid
+  const userId = parseUserId(data.user_id_str ?? data.user_id ?? data.uid)
   const avatar = data.avatar_url ?? data.avatar
-  return { nickname: data.name.slice(0, 100), ...(typeof id === 'string' || typeof id === 'number' ? { userId: String(id).slice(0, 100) } : {}), ...(typeof avatar === 'string' && /^https:\/\//.test(avatar) ? { avatarUrl: avatar.slice(0, 2048) } : {}) }
+  return { nickname: data.name.slice(0, 100), ...(userId ? { userId } : {}), ...(typeof avatar === 'string' && /^https:\/\//.test(avatar) ? { avatarUrl: avatar.slice(0, 2048) } : {}) }
 }
 
 /** Start is user-triggered; public state contains no credential or browser-debug address. */

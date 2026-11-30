@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { AuthError, BrowserLoginManager, DOUBAO_ACCOUNT_URL, browserCandidates, parseCookieHeader, sanitizeIdentityQuery, verifySession, type LoginBrowser } from '../src/auth.js'
+import { DockStore } from '../src/store.js'
 import type { DoubaoSessionSecret, SessionIdentity } from '../src/types.js'
 
 const secret: DoubaoSessionSecret = {
@@ -62,6 +63,42 @@ test('session verification uses the fixed account URL, own UA and Cookie without
   assert.equal(calls, 1)
   assert.deepEqual(identity, { nickname: '测试账号', userId: 'fixture-user' })
   assert.ok(!JSON.stringify(identity).includes('sessionid'))
+})
+
+test('session verification preserves string IDs and normalizes nonnegative safe integer IDs', async () => {
+  for (const field of ['user_id_str', 'user_id', 'uid']) {
+    for (const id of ['12345678901234567890', '000123', 'user-'.repeat(30), 0, 123, Number.MAX_SAFE_INTEGER]) {
+      const identity = await verifySession(secret, { fetch: async () => Response.json({ data: { name: '测试账号', [field]: id } }) })
+      assert.deepEqual(identity, { nickname: '测试账号', userId: String(id) })
+    }
+  }
+})
+
+test('session verification excludes negative, fractional and unsafe numeric IDs', async () => {
+  for (const field of ['user_id_str', 'user_id', 'uid']) {
+    for (const id of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      const identity = await verifySession(secret, { fetch: async () => Response.json({ data: { name: '测试账号', [field]: id } }) })
+      assert.deepEqual(identity, { nickname: '测试账号' })
+    }
+  }
+})
+
+test('distinct unsafe IDs in raw login JSON never overwrite an existing account session', async () => {
+  const f = fixture()
+  try {
+    const store = new DockStore(f.directory)
+    const existing = store.saveSession(secret, { userId: '9007199254740992' }, '已有账号', 'browser')
+    const saved = []
+    for (const id of ['9007199254740992', '9007199254740993']) {
+      const incoming = { ...secret, cookie: `sessionid=unsafe-numeric-${id}` }
+      const identity = await verifySession(incoming, { fetch: async () => new Response(`{"data":{"name":"测试账号","user_id":${id}}}`) })
+      saved.push(store.saveSession(incoming, identity, '新登录账号', 'browser'))
+    }
+    assert.equal(store.account(existing.id)?.session.cookie, secret.cookie)
+    assert.deepEqual(saved.map(account => account.updated), [false, false])
+    assert.equal(new Set([existing.id, ...saved.map(account => account.id)]).size, 3)
+    assert.equal(store.snapshot().accounts.length, 3)
+  } finally { f.cleanup() }
 })
 
 test('HTTP-success invalid sessions and upstream credential errors are never accepted', async () => {

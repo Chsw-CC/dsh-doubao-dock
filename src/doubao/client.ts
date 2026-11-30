@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { parseUserId } from '../identity.js'
 import type { DoubaoSessionSecret, ModelConfig, QuotaSummary, SessionIdentity } from '../types.js'
 import { blockState, buildWorkBody, collectText, DAILY_CHECKIN_GROUP, DEFAULT_BOT_ID, DOUBAO_ORIGIN, number, parseCheckinResult, parseDailyCheckin, parseFrames, parseModels, parseQuota, PATHS, record, string, type CheckinResult, type DailyCheckinTask, type DoubaoFrame } from './protocol.js'
 import { taskWorkspaceOperationsToDshCalls, type EmulatedToolCall, type InboundTool } from './tools.js'
@@ -184,7 +185,7 @@ export class DoubaoClient {
       const payload = await this.json(PATHS.identity, undefined, signal)
       const data = record(payload.data)
       const nickname = string(data?.name ?? data?.nickname ?? data?.screen_name)
-      const userId = string(data?.user_id_str ?? data?.user_id ?? data?.uid)
+      const userId = parseUserId(data?.user_id_str ?? data?.user_id ?? data?.uid)
       if (!nickname && !userId) throw new DoubaoError('豆包未认可当前登录会话，请重新登录。', 'AUTH', 401)
       const avatar = string(data?.avatar_url ?? data?.avatar)
       return { ...(nickname ? { nickname } : {}), ...(userId ? { userId } : {}), ...(avatar?.startsWith('https://') ? { avatarUrl: avatar } : {}) }
