@@ -3,7 +3,6 @@ dist/
 *.tgz
 .env
 .env.*
-!.env.example
 .preview-data/
 test-results/
 playwright-report/

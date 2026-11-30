@@ -30,7 +30,7 @@ pnpm check
 
 ```bash
 pnpm pack
-node scripts/check-archive.mjs dsh-doubao-dock-0.2.1.tgz
+node scripts/check-archive.mjs dsh-doubao-dock-0.2.2.tgz
 ```
 
 归档检查覆盖必需文件、包名版本、临时文件路径及常见文本凭据模式；截图中的真实账号或私人信息仍需人工逐张核对。
@@ -39,21 +39,21 @@ node scripts/check-archive.mjs dsh-doubao-dock-0.2.1.tgz
 
 ## 版本与发布提交
 
-本次版本为 `0.2.1`：集中修复扫码登录、会话保存和状态恢复，并加强请求鉴权与回归验证。它不表示已验证所有真实豆包账号、模型或平台兼容性。
+本次版本为 `0.2.2`：优化模型列表中启用选项的选中状态样式。它不表示已验证所有真实豆包账号、模型或平台兼容性。
 
-发布准备使用 `node scripts/release.mjs 0.2.1`，同步各处版本后维护 [CHANGELOG.md](CHANGELOG.md)。标准提交和带注释的标签为：
+发布准备使用 `node scripts/release.mjs 0.2.2`，同步各处版本后维护 [CHANGELOG.md](CHANGELOG.md)。标准提交和带注释的标签为：
 
 ```bash
-git commit -m "chore: release v0.2.1"
-git tag -a v0.2.1 -m "v0.2.1"
+git commit -m "chore: release v0.2.2"
+git tag -a v0.2.2 -m "v0.2.2"
 ```
 
-推送标签会启动发布，完整操作顺序见 [RELEASE.md](RELEASE.md)。标签必须指向已检查的发布提交，名称等于 `v` 加 `package.json` 的版本，不移动、删除重建或强推已有发布标签。此前失败的 `v0.1.1` 保留记录；本次使用新的 `v0.2.1`。
+推送标签会启动发布，完整操作顺序见 [RELEASE.md](RELEASE.md)。标签必须指向已检查的发布提交，名称等于 `v` 加 `package.json` 的版本，不移动、删除重建或强推已有发布标签。此前发布的 `v0.2.1` 与失败的 `v0.1.1` 均保留记录；本次使用新的 `v0.2.2`。
 
 npm 发布成功后，用 `node scripts/release.mjs --repin` 更新索引，再单独提交：
 
 ```bash
-git commit -m "chore: repin index for v0.2.1"
+git commit -m "chore: repin index for v0.2.2"
 ```
 
 发布提交、Git 标签、npm 版本与发布后索引提交按此顺序推进。更新索引不需要重新发布同一 npm 版本，也不需要移动已发布标签。
