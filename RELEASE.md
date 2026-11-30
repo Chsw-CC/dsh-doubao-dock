@@ -46,9 +46,11 @@ https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/main/market-index.j
 
 ## 给维护者
 
+`dsh-doubao-dock@0.2.1` 正在准备发布，主要修复扫码登录与会话保存。确认 npm 与 GitHub Release 均完成后再更新此处状态；插件索引在 npm 发布成功后单独更新。
+
 `dsh-doubao-dock@0.2.0` 已于 2026-11-29 发布，发布提交为 `chore: release v0.2.0`，Git 标签为 `v0.2.0`。npm、GitHub Release 和插件索引各有独立状态；只有 npm registry 已返回该版本，才算 npm 发布成功。
 
-`0.1.0` 已于 2026-11-28 发布。此前 `v0.1.1` 的发布尝试失败，`0.1.1` 从未发布到 npm；保留已有提交、标签和失败记录，本次使用新的 `v0.2.0`，不移动或覆盖旧标签。
+`0.1.0` 已于 2026-11-28 发布。此前 `v0.1.1` 的发布尝试失败，`0.1.1` 从未发布到 npm；保留已有提交、标签和失败记录，随后使用 `v0.2.0` 完成发布，不移动或覆盖旧标签。
 
 ### 一次性的首次配置与认证
 
@@ -98,10 +100,10 @@ npm trust github dsh-doubao-dock --file release.yml --allow-publish --dry-run --
 
 ### 版本号与准备提交
 
-普通提交不修改版本号，也不发布 npm；推送 `main` 只运行 CI。准备新发行时才运行版本脚本，版本号必须高于当前 `package.json`。当前工作区已经是 `0.2.0`，不需要重复升到相同版本；下面是从更早版本准备本次发行的示例，后续发行替换为新的版本号：
+普通提交不修改版本号，也不发布 npm；推送 `main` 只运行 CI。准备新发行时才运行版本脚本，版本号必须高于当前 `package.json`。当前工作区已经是 `0.2.1`，不需要重复升到相同版本；下面是从更早版本准备本次发行的示例，后续发行替换为新的版本号：
 
 ```bash
-node scripts/release.mjs 0.2.0
+node scripts/release.mjs 0.2.1
 ```
 
 脚本同步 `package.json`、服务端 `VERSION`、宿主请求 User-Agent、浏览器入口的备用显示版本，以及中英文 README 的安装包文件名。随后人工更新 [CHANGELOG.md](CHANGELOG.md)，核对描述、截图与实际功能。准备脚本不替代发布，也不提前把未发布版本写入插件索引。
@@ -112,7 +114,7 @@ pnpm install --frozen-lockfile
 pnpm check
 pnpm test:ui
 pnpm pack
-node scripts/check-archive.mjs dsh-doubao-dock-0.2.0.tgz
+node scripts/check-archive.mjs dsh-doubao-dock-0.2.1.tgz
 ```
 
 `pnpm check` 包含发布一致性检查 `pnpm check:release`；`pnpm pack` 的 `prepack` 也会执行该检查。界面测试使用模拟数据；需要首次安装浏览器时先运行 `pnpm exec playwright install chrome`。若本机没有 `corepack`，先运行 `npm install --global corepack`。
@@ -122,7 +124,7 @@ node scripts/check-archive.mjs dsh-doubao-dock-0.2.0.tgz
 审查 `git diff`，只暂存本次已经核对的文件，再检查 `git diff --cached`。提交和标签约定见 [COMMITS.md](COMMITS.md)：
 
 ```bash
-git commit -m "chore: release v0.2.0"
+git commit -m "chore: release v0.2.1"
 git push
 ```
 
@@ -133,8 +135,8 @@ git push
 在已经审核、检查通过的发布提交上创建新标签，再推送该标签：
 
 ```bash
-git tag -a v0.2.0 -m "v0.2.0"
-git push origin v0.2.0
+git tag -a v0.2.1 -m "v0.2.1"
+git push origin v0.2.1
 ```
 
 推送 `v*` 标签会触发正式发布。手动运行时，只有显式设置 `dry_run=false` 并选择已存在的版本标签才允许发布；所选标签必须与该提交的 `package.json` 版本一致。分支上的手动验证应保持默认 dry-run。
@@ -146,7 +148,7 @@ git push origin v0.2.0
 ```bash
 gh run list --workflow=release.yml --limit 5
 gh run view RUN_ID --log-failed
-npm view dsh-doubao-dock@0.2.0 version dist.tarball --registry=https://registry.npmjs.org/
+npm view dsh-doubao-dock@0.2.1 version dist.tarball --registry=https://registry.npmjs.org/
 npm view dsh-doubao-dock dist-tags --json --registry=https://registry.npmjs.org/
 ```
 
@@ -156,7 +158,7 @@ npm view dsh-doubao-dock dist-tags --json --registry=https://registry.npmjs.org/
 
 `market-index.json` 是本项目维护的第三方插件索引，不表示 DeepSeek 官方审核、推荐或市场已收录。添加该索引源与从 npm/GitHub 安装插件是不同操作，具体入口取决于宿主支持的索引功能。
 
-准备新版本期间，索引继续指向已经发布的版本；例如准备 `0.2.0` 时可以保留已发布的 `0.1.0`，不提前写入 `0.2.0`。
+准备新版本期间，索引继续指向已经发布的版本；例如准备 `0.2.1` 时保留已发布的 `0.2.0`，不提前写入 `0.2.1`。
 
 确认目标版本已能从官方 npm registry 读取后，执行：
 
@@ -170,7 +172,7 @@ git diff -- market-index.json
 
 ```bash
 git add market-index.json
-git commit -m "chore: repin index for v0.2.0"
+git commit -m "chore: repin index for v0.2.1"
 git push
 ```
 
