@@ -26,7 +26,7 @@ pnpm dev --demo
 
 演示模式使用临时数据，不消耗真实额度，也不会开启真实登录浏览器或发送真实推理请求。
 
-普通 `pnpm dev` 使用独立的 `.preview-data/`，不会读取已安装插件的账号；其中的登录和模型测试会访问豆包服务，测试可能消耗工作额度。
+普通 `pnpm dev` 使用独立的 `.preview-data/`，不会读取已安装插件的账号；其中的登录、签到和模型测试会访问豆包服务，模型测试可能消耗工作额度。
 
 ## 自动化检查
 
@@ -50,10 +50,11 @@ pnpm test:ui
 更新正式文档截图时运行：
 
 ```sh
-pnpm test:ui --screenshots
+pnpm test:ui --screenshots  # 基础账号与模型界面
+pnpm screenshots:market    # 市场展示图、账号池、签到结果及暗色/窄屏截图
 ```
 
-截图来自演示账号。更新后逐张检查内容与可读性，将正式图片和 `screenshots.json` 一并核对；文本隐私扫描不会识别图片中的真实账号或登录凭据。
+截图来自当前 `client.js` 和演示账号。截图脚本等待打开设置后的自动检查完成，再实际操作账号池、模型筛选与测试，以及一键签到；演示签到每账号领取 20 积分，不会访问真实上游。更新后逐张检查内容与可读性，核对中英文 README 引用及 `screenshots.json` 中的四张市场展示图；文本隐私扫描不会识别图片中的真实账号或登录凭据。
 
 离线测试和模拟 UI 检查不能代替真实账号、所有模型或所有平台的兼容性验证。更详细的协议与隔离说明见[实现说明](IMPLEMENTATION.md)。
 
@@ -79,6 +80,8 @@ pnpm pack
 | `scripts/`、`tests/` | 开发与检查脚本、自动化测试。 |
 | `icons/` | 插件图标。 |
 | `docs/assets/` | 文档正式引用的演示截图，登记在 `screenshots.json`。 |
+| `docs/prototype/` | 离线设置页原型、维护约定及历史验证截图，不进入 npm 发布包。 |
+| `docs/CHECKIN-VERIFICATION.md` | 签到真实验证记录与尚待完成的验收边界。 |
 | `test-results/ui/` | 临时预览和 UI 检查截图，由 Git 忽略，CI 从这里收集失败截图。 |
 | `dist/` | 构建产物，由 Git 忽略，不手动提交。 |
 | `.preview-data/` | 普通预览的独立本机数据，可能包含登录凭据，由 Git 忽略。 |
@@ -87,4 +90,4 @@ pnpm pack
 
 分支推送和 Pull Request 会在 Node.js 22/24 上运行 `pnpm check`、打包和归档检查，另有 Chrome UI 检查与 Harness 插件安装检查。安装检查使用 `bowenliang123/dsh-plugin-checker`，目标 Harness 为 `0.2.2-rc.5`。检查通过的 `.tgz` 与 `SHA256SUMS` 保存为工作流产物。
 
-普通提交不升级版本，也不发布 npm。正式发行由维护者显式准备版本、推送匹配标签，工作流通过 npm Trusted Publishing（OIDC）发布；npm 发布成功后再重钉插件索引。维护者步骤以[发布与插件索引](../RELEASE.md)为准，提交要求见[提交与版本约定](../COMMITS.md)。
+普通提交不升级版本，也不发布 npm。正式发行由维护者显式准备版本、推送匹配标签，工作流通过 npm Trusted Publishing（OIDC）发布；npm 发布成功后再重钉插件索引。维护者步骤以[发布与插件索引](../RELEASE.md)为准。

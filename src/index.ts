@@ -26,7 +26,7 @@ interface WebContext {
 export function apply(ctx:HostContext,config:{enabled?:boolean}={}) {
   if(config.enabled===false)return
   const service=new DockService({onModelsUpdated:()=>{ctx.emit('llm/models-updated','doubao')}})
-  const adapter=createDoubaoAdapter({getAccount:service.getAccount,getModels:service.getModels,attachments:()=>ctx.get('attachments') as ReturnType<NonNullable<AdapterDeps['attachments']>>,onError:()=>{try{service.store.activity('models.request','error')}catch{/* Never replace a generation error with a logging error. */}}})
+  const adapter=createDoubaoAdapter({getAccount:service.getAccount,getModels:service.getModels,bindAccountPool:service.bindAccountPool,attachments:()=>ctx.get('attachments') as ReturnType<NonNullable<AdapterDeps['attachments']>>,onError:()=>{try{service.store.activity('models.request','error')}catch{/* Never replace a generation error with a logging error. */}}})
   const settingsNs=ctx.fiber?.entry?.options?.id || name
   ctx.effect(()=>ctx.llm.registerAdapter(['doubao'],adapter),'doubao: native adapter')
   ctx.effect(()=>ctx.llm.registerConfigurableProviders([{provider:'doubao',displayName:'豆包工作 · Doubao Work',settingsNs,settingsPath:[],declared:false}]),'doubao: provider directory')

@@ -7,7 +7,7 @@ const archive=process.argv[2]
 assert.ok(archive&&process.argv.length===3,'Usage: node scripts/check-archive.mjs PACKAGE.tgz')
 const target=resolve(archive),pkg=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8'))
 const entries=execFileSync('tar',['-tzf',target],{encoding:'utf8'}).trim().split('\n').filter(Boolean)
-const required=['package.json','dist/index.js','dist/index.d.ts','client.js','cordis.patch.yml','README.md','README.en.md','RELEASE.md','COMMITS.md','CHANGELOG.md','market-index.json','SECURITY.md','THIRD_PARTY_NOTICES.md','LICENSE','screenshots.json',pkg.icon,...JSON.parse(readFileSync(new URL('../screenshots.json',import.meta.url),'utf8'))]
+const required=['package.json','dist/index.js','dist/index.d.ts','client.js','cordis.patch.yml','README.md','README.en.md','RELEASE.md','CHANGELOG.md','market-index.json','SECURITY.md','THIRD_PARTY_NOTICES.md','LICENSE','screenshots.json',pkg.icon,...JSON.parse(readFileSync(new URL('../screenshots.json',import.meta.url),'utf8'))]
 for(const path of required)assert.ok(entries.includes('package/'+path),`Missing archive entry: ${path}`)
 for(const path of entries){
  assert.ok(path.startsWith('package/')&&!path.split('/').includes('..'),`Unsafe archive path: ${path}`)

@@ -6,7 +6,7 @@
 
 **上游需要提供**：按当前账号和模型返回实际上下文长度、最大输出、输入/输出模态、推理档位、工具调用支持及模型可用状态。字段应有稳定定义，并能区分“不支持”和“服务未返回”。
 
-**满足条件后**：用目录值生成 Harness 模型能力声明和设置项；未知值保持未知，不以固定值冒充上游限制。当前模型目录解析位置见 [`src/doubao/protocol.ts`](../src/doubao/protocol.ts)，Harness 能力声明见 [`src/adapter.ts`](../src/adapter.ts)。
+**满足条件后**：用目录值生成 Harness 模型能力声明和设置项；未知值保持未知，不以固定值冒充上游限制。当前模型目录解析位置见 [`src/doubao/protocol.ts`](https://github.com/Jensen0925/dsh-doubao-dock/blob/main/src/doubao/protocol.ts)，Harness 能力声明见 [`src/adapter.ts`](https://github.com/Jensen0925/dsh-doubao-dock/blob/main/src/adapter.ts)。
 
 **已有部分**：推理档位已从目录读取；现在只有上游返回推理档位时，插件才声明模型支持推理。真实上下文长度、最大输出和其他能力字段仍待上游提供。
 

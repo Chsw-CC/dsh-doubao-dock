@@ -29,6 +29,8 @@ export interface WorkChatOptions {
   reasoningEffort?: string
   declaredTools?: readonly InboundTool[]
   signal?: AbortSignal
+  /** Internal replay barrier: upstream accepted the task or began a local command. */
+  onProgress?: () => void
 }
 export interface WorkStreamEvent {
   text?: string
@@ -43,6 +45,15 @@ interface ClientOptions { session: DoubaoSessionSecret; fetch?: typeof globalThi
 interface Lifecycle { signal: AbortSignal; timeout: () => boolean; stop: () => void }
 interface Handoff { calls: EmulatedToolCall[]; rejected?: string }
 const PUBLIC_QUERY = { aid: '497858', device_platform: 'web', web_platform: 'browser', samantha_web: '1' }
+
+/** Message evidence must identify account credits or account-scoped throttling. */
+function accountFailureCode(message?: string): 'QUOTA_EXHAUSTED' | 'ACCOUNT_RATE_LIMITED' | undefined {
+  const value = message ?? ''
+  if (!value || /可能|是否|并非|不是|maybe|might|possibly|not\s+(?:insufficient|exhausted)|模型|model|上下文|context|token.?limit|繁忙|busy|overload|风控|人机|验证|captcha|risk|challeng|verif|权限|鉴权|permission|forbidden|unauthor|内容审核|涉嫌违反|使用规范|content.{0,12}(?:policy|moderation|refus)/i.test(value)) return undefined
+  if (/余额不足|积分不足|额度不足|(?:积分|余额|额度).{0,8}(?:已耗尽|已用尽)|(?:账号|账户|用户|套餐|工作).{0,16}(?:额度|积分|余额).{0,10}(?:不足|耗尽|用尽|超限)|(?:insufficient|exhausted).{0,15}(?:credits?|balance)|(?:account|user|tenant|subscription).{0,24}(?:quota|credits?|balance).{0,12}(?:exceed|exhaust|insufficient)/i.test(value)) return 'QUOTA_EXHAUSTED'
+  if (/(?:账号|账户|用户).{0,16}(?:限流|请求频率.{0,8}(?:过高|超限)|并发.{0,8}(?:超限|上限))|(?:account|user|tenant).{0,20}(?:rate.{0,4}limit|throttl)/i.test(value)) return 'ACCOUNT_RATE_LIMITED'
+  return undefined
+}
 
 export class DoubaoClient {
   private readonly session: DoubaoSessionSecret
@@ -102,6 +113,9 @@ export class DoubaoClient {
     if (code === 710012001) return new DoubaoError('豆包登录态已失效，请重新登录。', 'AUTH', 401, code)
     if (code === 710010702) return new DoubaoError('豆包工作服务未能完成本轮操作，请稍后重试；若持续失败，可能需要更新插件。', 'TASK_RUNTIME_UNAVAILABLE', 502, code)
     if (/涉嫌违反|内容审核|使用规范/.test(message ?? '')) return new DoubaoError('豆包内容审核拦截了本轮请求。', 'CONTENT_REFUSED', 422, code)
+    const accountFailure = accountFailureCode(message)
+    if (accountFailure === 'QUOTA_EXHAUSTED') return new DoubaoError('豆包工作账号额度不足，请检查该账号积分。', accountFailure, 429, code)
+    if (accountFailure === 'ACCOUNT_RATE_LIMITED') return new DoubaoError('豆包工作账号请求频率受限，请稍后重试。', accountFailure, 429, code)
     return new DoubaoError(`豆包拒绝了本轮请求（${code}）。${message ? ` ${this.safe(message)}` : ''}`, 'UPSTREAM_ERROR', 502, code)
   }
 
@@ -128,6 +142,25 @@ export class DoubaoClient {
     if (token && !/[\r\n;]/.test(token)) this.cookies.set('msToken', token)
   }
 
+  /** Read only a small JSON error envelope; HTML and arbitrary upstream text stay private. */
+  private async errorEnvelope(response: Response): Promise<Record<string, unknown> | undefined> {
+    if (!/application\/(?:[a-z0-9.+-]*\+)?json(?:;|$)/i.test(response.headers.get('content-type') ?? '') || !response.body) return undefined
+    const reader = response.body.getReader()
+    const chunks: Uint8Array[] = []
+    let bytes = 0
+    try {
+      for (;;) {
+        const next = await reader.read()
+        if (next.done) break
+        bytes += next.value.byteLength
+        if (bytes > 16_384) return undefined
+        chunks.push(next.value)
+      }
+      return record(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+    } catch { return undefined }
+    finally { try { await reader.cancel() } catch { /* Preserve HTTP failure. */ }; reader.releaseLock() }
+  }
+
   private async request(path: string, body: unknown, signal: AbortSignal): Promise<Response> {
     signal.throwIfAborted()
     if (this.blocked) throw new DoubaoError('此会话已触发豆包人机验证，请重新登录后再试。', 'RISK_CHALLENGE', 429)
@@ -146,8 +179,22 @@ export class DoubaoClient {
     })
     this.absorb(response.headers)
     if (!response.ok) {
+      if (response.status === 429) {
+        const envelope = await this.errorEnvelope(response)
+        const upstreamCode = number(envelope?.code ?? envelope?.error_code)
+        const message = string(envelope?.msg ?? envelope?.message ?? envelope?.error_msg)
+        // Only a known business response or explicit account-level wording can
+        // distinguish account exhaustion from model/global throttling or risk.
+        if (upstreamCode !== undefined && upstreamCode !== 0) {
+          const error = this.upstream(upstreamCode, message)
+          if (['AUTH', 'RISK_CHALLENGE', 'CONTENT_REFUSED', 'TASK_RUNTIME_UNAVAILABLE', 'QUOTA_EXHAUSTED', 'ACCOUNT_RATE_LIMITED'].includes(error.code)) throw error
+        } else {
+          const accountFailure = accountFailureCode(message)
+          if (accountFailure) throw new DoubaoError(accountFailure === 'QUOTA_EXHAUSTED' ? '豆包工作账号额度不足，请检查该账号积分。' : '豆包工作账号请求频率受限，请稍后重试。', accountFailure, 429)
+        }
+      }
       await response.body?.cancel().catch(() => {})
-      const code = response.status === 401 || response.status === 403 ? 'AUTH' : response.status === 429 ? 'QUOTA' : response.status >= 500 ? 'SERVER' : 'INVALID_REQUEST'
+      const code = response.status === 401 || response.status === 403 ? 'AUTH' : response.status === 429 ? 'RATE_LIMITED' : response.status >= 500 ? 'SERVER' : 'INVALID_REQUEST'
       throw new DoubaoError(`豆包请求失败（HTTP ${response.status}）。${code === 'AUTH' ? '请重新登录。' : ''}`, code, response.status)
     }
     return response
@@ -168,7 +215,7 @@ export class DoubaoClient {
     } catch (error) {
       if (!checkinPhase) throw error
       const failure = error instanceof DoubaoError ? error : new DoubaoError('签到请求无法连接豆包。', 'TRANSPORT', 502)
-      const httpStatus = response?.status ?? (['AUTH', 'QUOTA', 'SERVER', 'INVALID_REQUEST'].includes(failure.code) ? failure.status : undefined)
+      const httpStatus = response?.status ?? (['AUTH', 'RATE_LIMITED', 'QUOTA_EXHAUSTED', 'ACCOUNT_RATE_LIMITED', 'RISK_CHALLENGE', 'SERVER', 'INVALID_REQUEST'].includes(failure.code) ? failure.status : undefined)
       throw new CheckinRequestError(failure, checkinPhase, httpStatus)
     }
   }
@@ -273,7 +320,7 @@ export class DoubaoClient {
     return true
   }
 
-  private async localResponder(uniqueKey: string, runtimeRoot: string, done: () => boolean, signal: AbortSignal, tools: readonly InboundTool[], handoff: Handoff, onHandoff: () => void): Promise<void> {
+  private async localResponder(uniqueKey: string, runtimeRoot: string, done: () => boolean, signal: AbortSignal, tools: readonly InboundTool[], handoff: Handoff, onHandoff: () => void, onProgress?: () => void): Promise<void> {
     const deviceId = this.session.query?.device_id ?? ''
     const aid = this.session.query?.aid ?? ''
     let seq = 0
@@ -288,6 +335,7 @@ export class DoubaoClient {
       if (body?.agent_finished !== undefined) return
       const call = record(body?.cmd_call)
       if (call) {
+        onProgress?.()
         let input: Record<string, unknown> | undefined
         try { input = typeof call.input === 'string' ? record(JSON.parse(call.input)) : record(call.input) } catch { /* Explicit rejection below. */ }
         input ??= {}
@@ -348,8 +396,8 @@ export class DoubaoClient {
       if (!response.body) throw new DoubaoError('豆包未返回响应流。', 'EMPTY_RESPONSE', 502)
       reader = response.body.getReader()
       const uniqueKey = String(record(body.option)?.unique_key)
-      responder = this.localResponder(uniqueKey, runtimeRoot, () => streamDone, life.signal, options.declaredTools ?? [], handoff, () => wake({ kind: 'handoff' }))
-        .catch(error => { responderError = error; wake({ kind: 'responder-error', error }) })
+      responder = this.localResponder(uniqueKey, runtimeRoot, () => streamDone, life.signal, options.declaredTools ?? [], handoff, () => wake({ kind: 'handoff' }), options.onProgress)
+        .catch(error => { if (!life.signal.aborted) options.onProgress?.(); responderError = error; wake({ kind: 'responder-error', error }) })
       const decoder = new TextDecoder()
       const state = blockState()
       let buffer = ''
@@ -363,11 +411,13 @@ export class DoubaoClient {
         const value = record(payload)
         if (frame.event === 'STREAM_ERROR') throw this.upstream(number(value?.error_code) ?? -1, string(value?.error_msg))
         if (frame.event === 'SSE_ACK') {
+          options.onProgress?.()
           const id = string(record(value?.ack_client_meta)?.conversation_id)
           return id ? { conversationId: id } : undefined
         }
-        if (frame.event === 'SSE_REPLY_END') { ended = true; return undefined }
+        if (frame.event === 'SSE_REPLY_END') { options.onProgress?.(); ended = true; return undefined }
         if (frame.event === 'STREAM_MSG_NOTIFY') {
+          options.onProgress?.()
           const content = record(value?.content)
           const ext = record(content?.ext ?? record(value?.message)?.ext ?? value?.ext)
           if (string(ext?.expose_reason)?.includes('agent_err_real_answer')) throw new DoubaoError('豆包工作运行时未能完成本轮任务。', 'TASK_RUNTIME_UNAVAILABLE', 502)
@@ -377,6 +427,7 @@ export class DoubaoClient {
           return collected.text || collected.reasoning ? collected : undefined
         }
         if (frame.event === 'STREAM_CHUNK' || frame.event === 'CHUNK_DELTA') {
+          options.onProgress?.()
           const collected = collectText(payload, state)
           chunkText += collected.text
           // Some servers replay the notify prefix cumulatively; suppress that prefix once.

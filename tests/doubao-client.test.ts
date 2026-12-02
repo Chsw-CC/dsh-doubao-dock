@@ -370,3 +370,135 @@ test('710010702 during an accepted HANDOFF does not lose the pending Host call',
   assert.equal(events.at(-1)?.toolCalls?.length, 1)
   assert.ok(!events.some(event => event.done))
 })
+
+test.each([
+  { message: '当前账号积分不足', expected: 'QUOTA_EXHAUSTED' },
+  { message: '工作额度不足', expected: 'QUOTA_EXHAUSTED' },
+  { message: 'account quota exhausted', expected: 'QUOTA_EXHAUSTED' },
+  { message: 'insufficient account credits', expected: 'QUOTA_EXHAUSTED' },
+  { message: '当前用户请求频率过高', expected: 'ACCOUNT_RATE_LIMITED' },
+  { message: 'account rate limit exceeded', expected: 'ACCOUNT_RATE_LIMITED' },
+])('explicit account error "$message" is classified identically from SSE and HTTP 429 JSON', async ({ message, expected }) => {
+  for (const transport of ['sse', 'http'] as const) {
+    let progress = 0
+    const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
+      : transport === 'sse' ? new Response(frame('STREAM_ERROR', { error_code: 999999, error_msg: message + ' private-session private-ms-token' }))
+        : Response.json({ code: 999999, msg: message + ' private-session private-ms-token' }, { status: 429 }) })
+    await assert.rejects(collect(client.streamWorkChat('hi', { model, onProgress: () => { progress++ } })), (error: unknown) => {
+      assert.ok(error instanceof DoubaoError)
+      assert.equal(error.code, expected)
+      assert.equal(error.status, 429)
+      assert.equal(error.upstreamCode, 999999)
+      assert.doesNotMatch(error.message, /private-session|private-ms-token/)
+      return true
+    })
+    assert.equal(progress, 0, 'an explicit rejection before acceptance remains safe for caller-owned failover')
+  }
+})
+
+test.each([
+  '请求过于频繁，请稍后重试',
+  'rate limit exceeded',
+  '模型限流，当前账号额度不足',
+  'model overload; account quota exhausted',
+  '上下文长度超限，不是账号额度不足',
+  'context window limit exceeded; insufficient credits',
+  '当前账号权限不足，不能查看积分不足的详情',
+  '账号人机验证尚未完成，积分不足',
+  'risk control: account rate limit',
+  '可能是账号额度不足',
+  '请检查是否额度不足',
+])('ambiguous, model-scoped or verification error "%s" is never classified for failover', async message => {
+  for (const transport of ['sse', 'http'] as const) {
+    const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
+      : transport === 'sse' ? new Response(frame('STREAM_ERROR', { error_code: 999999, error_msg: message }))
+        : Response.json({ code: 999999, msg: message }, { status: 429 }) })
+    await assert.rejects(collect(client.streamWorkChat('hi', { model })), (error: unknown) => {
+      assert.ok(error instanceof DoubaoError)
+      assert.equal(error.code, transport === 'sse' ? 'UPSTREAM_ERROR' : 'RATE_LIMITED')
+      return true
+    })
+  }
+})
+
+test.each([
+  [710022004, 'RISK_CHALLENGE'], [710012001, 'AUTH'], [710010702, 'TASK_RUNTIME_UNAVAILABLE'],
+] as const)('known business failure %i takes priority over quota wording', async (code, expected) => {
+  const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
+    : new Response(frame('STREAM_ERROR', { error_code: code, error_msg: '当前账号积分不足' })) })
+  await assert.rejects(collect(client.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === expected)
+})
+
+test('bare HTTP 429, HTML, invalid JSON and non-JSON bodies never imply account exhaustion', async () => {
+  for (const createResponse of [
+    () => new Response(null, { status: 429 }),
+    () => new Response('<html>账号积分不足 private-session</html>', { status: 429, headers: { 'content-type': 'text/html' } }),
+    () => new Response('{"msg":', { status: 429, headers: { 'content-type': 'application/json' } }),
+    () => new Response('{"msg":"账号积分不足"}', { status: 429, headers: { 'content-type': 'text/plain' } }),
+    () => Response.json({ code: 999999, msg: '请求过于频繁' }, { status: 429 }),
+  ]) {
+    let requests = 0
+    const client = new DoubaoClient({ session, fetch: async () => { requests++; return createResponse() } })
+    await assert.rejects(collect(client.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'RATE_LIMITED' && error.status === 429 && !error.message.includes('private-session'))
+    assert.equal(requests, 1)
+  }
+})
+
+test('HTTP 429 JSON without a numeric code still needs explicit account evidence and known risk remains blocking', async () => {
+  const explicit = new DoubaoClient({ session, fetch: async () => Response.json({ msg: '当前账号额度不足' }, { status: 429 }) })
+  await assert.rejects(collect(explicit.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'QUOTA_EXHAUSTED')
+  let requests = 0
+  const risk = new DoubaoClient({ session, fetch: async () => { requests++; return Response.json({ error_code: 710022004, error_msg: '账号积分不足' }, { status: 429 }) } })
+  await assert.rejects(collect(risk.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'RISK_CHALLENGE')
+  await assert.rejects(risk.getIdentity(), (error: unknown) => error instanceof DoubaoError && error.code === 'RISK_CHALLENGE')
+  assert.equal(requests, 1)
+})
+
+test('oversized HTTP error envelopes are cancelled at the byte bound and never used as account evidence', async () => {
+  let cancelled = false
+  const client = new DoubaoClient({ session, fetch: async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode(JSON.stringify({ msg: '当前账号积分不足', padding: 'x'.repeat(17_000) }))) },
+    cancel() { cancelled = true },
+  }), { status: 429, headers: { 'content-type': 'application/json' } }) })
+  await assert.rejects(collect(client.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'RATE_LIMITED')
+  assert.equal(cancelled, true)
+})
+
+test.each(['SSE_ACK', 'STREAM_MSG_NOTIFY', 'STREAM_CHUNK', 'CHUNK_DELTA'] as const)('%s sets the replay barrier before a later explicit account rejection', async eventName => {
+  let progress = 0
+  const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
+    : new Response(frame(eventName, {}) + frame('STREAM_ERROR', { error_code: 999999, error_msg: '账号积分不足' })) })
+  await assert.rejects(collect(client.streamWorkChat('hi', { model, onProgress: () => { progress++ } })), (error: unknown) => error instanceof DoubaoError && error.code === 'QUOTA_EXHAUSTED')
+  assert.ok(progress > 0, 'accepted or started work must not be replayed even when its frame contains no visible text')
+})
+
+test('local command receipt sets the replay barrier before upload or any bookkeeping can be reported upstream', async () => {
+  let progressed = false, uploadSeen = false, cancelled = false, runtimeRoot = ''
+  const client = new DoubaoClient({ session, fetch: async (url, init) => {
+    const endpoint = path(url)
+    if (endpoint === PATHS.chat) {
+      const body = record(JSON.parse(String(init?.body)))
+      runtimeRoot = String(record(record(record(body?.option)?.general_task_param)?.client_option)?.workspace)
+      return new Response(new ReadableStream<Uint8Array>({ start() {}, cancel() { cancelled = true } }))
+    }
+    if (endpoint === PATHS.ack) return Response.json({ code: 0, data: { msgs: [{ body: { cmd_call: { id: 'work_apply', input: JSON.stringify({ operations: [{ type: 'write_file', path: 'never-written.txt', content: 'x' }] }) } } }] } })
+    if (endpoint === PATHS.upload) {
+      uploadSeen = true
+      assert.equal(progressed, true, 'the barrier must be synchronous and precede upload')
+      return Response.json({ code: 999999, msg: '当前账号积分不足' })
+    }
+    throw new Error('unexpected path')
+  } })
+  await assert.rejects(collect(client.streamWorkChat('hi', { model, declaredTools: [{ type: 'function', function: { name: 'write_file' } }], onProgress: () => { progressed = true } })), (error: unknown) => error instanceof DoubaoError && error.code === 'QUOTA_EXHAUSTED')
+  assert.equal(uploadSeen, true); assert.equal(progressed, true); assert.equal(cancelled, true)
+  assert.ok(runtimeRoot.includes('dsh-doubao-task-')); assert.equal(existsSync(runtimeRoot), false)
+})
+
+test('local ACK failures also block replay because chat acceptance already opened the task responder', async () => {
+  let progress = 0, cancelled = false
+  const client = new DoubaoClient({ session, fetch: async url => path(url) === PATHS.ack
+    ? Response.json({ code: 999999, msg: '当前账号请求频率过高' })
+    : new Response(new ReadableStream<Uint8Array>({ start() {}, cancel() { cancelled = true } })) })
+  await assert.rejects(collect(client.streamWorkChat('hi', { model, onProgress: () => { progress++ } })), (error: unknown) => error instanceof DoubaoError && error.code === 'ACCOUNT_RATE_LIMITED')
+  assert.ok(progress > 0); assert.equal(cancelled, true)
+})

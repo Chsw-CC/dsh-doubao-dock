@@ -28,4 +28,4 @@ export function handleHttp(service:DockService, req:IncomingMessage, res:ServerR
     } catch(error) {const safe=publicError(error);res.statusCode=safe.status;res.end(JSON.stringify({ok:false,error:safe.error,code:safe.code}))}
   })()
 }
-export const ROUTES=['/state','/diagnostics','/login/start','/login/status','/login/cancel','/accounts/import','/accounts/export','/accounts/import-file','/quota','/quota/refresh','/quotas/refresh','/checkin','/checkin/all','/checkin/settings','/accounts/save','/accounts/activate','/accounts/remove','/accounts/check','/models/save','/models/discover','/models/test','/activities/clear'] as const
+export const ROUTES=['/state','/diagnostics','/login/start','/login/status','/login/cancel','/accounts/import','/accounts/export','/accounts/import-file','/quota','/quota/refresh','/quotas/refresh','/checkin','/checkin/all','/checkin/settings','/accounts/save','/accounts/activate','/accounts/auto-switch','/accounts/remove','/accounts/check','/models/save','/models/discover','/models/test','/activities/clear'] as const

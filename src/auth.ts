@@ -272,7 +272,7 @@ export function browserCandidates(platform: NodeJS.Platform = process.platform, 
 }
 
 interface CdpFrame { id?: number; result?: Record<string, unknown>; error?: unknown; method?: string; sessionId?: string; params?: Record<string, unknown> }
-class CdpConnection {
+export class CdpConnection {
   private next = 0
   private pending = new Map<number, { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>()
   readonly socket: WebSocket
@@ -445,7 +445,7 @@ export async function launchLoginBrowser(options: { directory: string; signal: A
     }
   } catch (error) { options.signal.removeEventListener('abort', abort); await close(); throw error }
 }
-async function terminateBrowser(child: ChildProcess): Promise<void> {
+export async function terminateBrowser(child: ChildProcess): Promise<void> {
   if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
   if (process.platform === 'win32') {
     await new Promise<void>(resolve => { execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, () => resolve()) })

@@ -50,7 +50,7 @@ jobs:
           pnpm pack --pack-destination "$RUNNER_TEMP/package"
           node scripts/check-archive.mjs "$RUNNER_TEMP/package/"*.tgz
           tar -tzf "$RUNNER_TEMP/package/"*.tgz > "$RUNNER_TEMP/package-contents.txt"
-          for entry in package.json dist/index.js dist/index.d.ts client.js cordis.patch.yml locale/en.json locale/zh.json icons/dsh-doubao-dock-128.png README.md RELEASE.md COMMITS.md CHANGELOG.md market-index.json LICENSE THIRD_PARTY_NOTICES.md; do
+          for entry in package.json dist/index.js dist/index.d.ts client.js cordis.patch.yml locale/en.json locale/zh.json icons/dsh-doubao-dock-128.png README.md RELEASE.md CHANGELOG.md market-index.json LICENSE THIRD_PARTY_NOTICES.md; do
             grep -Fx "package/$entry" "$RUNNER_TEMP/package-contents.txt"
           done
           cd "$RUNNER_TEMP/package"

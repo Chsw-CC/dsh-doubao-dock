@@ -52,7 +52,7 @@ export function checkRelease({ root = ROOT } = {}) {
   const screenshots = readJson(root, 'screenshots.json')
   assert.ok(Array.isArray(screenshots) && screenshots.length, 'screenshots.json must list screenshots')
   for (const path of screenshots) localFile(root, path, 'screenshot')
-  for (const name of ['README.md', 'README.en.md', 'CHANGELOG.md', 'RELEASE.md', 'COMMITS.md', 'SECURITY.md', 'THIRD_PARTY_NOTICES.md', 'docs/DETAIL.md', 'docs/DETAIL.zh.md', 'docs/IMPLEMENTATION.md']) {
+  for (const name of ['README.md', 'README.en.md', 'CHANGELOG.md', 'RELEASE.md', 'SECURITY.md', 'THIRD_PARTY_NOTICES.md', 'docs/DETAIL.md', 'docs/DETAIL.zh.md', 'docs/IMPLEMENTATION.md']) {
     const content = readFileSync(localFile(root, name, 'documentation'), 'utf8')
     for (const match of content.matchAll(/\]\(([^\s)]+)(?:\s+"[^"]*")?\)/g)) {
       const path = match[1].split('#')[0]

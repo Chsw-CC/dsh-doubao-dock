@@ -7,7 +7,7 @@
     "access": "public"
   },
   "displayName": "Doubao Dock · 豆包驿站",
-  "description": "将豆包「工作」模式接入 DeepSeek Harness，支持浏览器登录、多账号管理、模型目录与额度查询，并将工具调用交由 Harness 执行。",
+  "description": "把豆包「工作」模型带进 DeepSeek Harness。浏览器登录，无需单独部署代理；账号、模型与积分一处管理，支持流式回复、可见思考与工具调用。",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Jensen0925/dsh-doubao-dock.git"
@@ -36,7 +36,6 @@
     "README.md",
     "README.en.md",
     "RELEASE.md",
-    "COMMITS.md",
     "CHANGELOG.md",
     "market-index.json",
     "screenshots.json",
@@ -72,7 +71,8 @@
     "check:archive": "node scripts/check-archive.mjs",
     "check": "pnpm typecheck && pnpm test && pnpm build && pnpm check:release && pnpm check:package",
     "prepack": "npm run build && npm run check:release && npm run check:package",
-    "test:ui": "node scripts/smoke-ui.mjs"
+    "test:ui": "node scripts/smoke-ui.mjs",
+    "screenshots:market": "node scripts/capture-market.mjs"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "3.19.0"

@@ -20,9 +20,19 @@ export type HostChunk =
   | { type: 'tool-call-delta'; index: number; id: string; name?: string; argumentsDelta: string }
   | { type: 'block-end'; index: number; block: Block }
   | { type: 'finish'; reason: { kind: string; failure?: { message: string; code: string; status?: number } } }
+export interface AccountPoolBinding {
+  resolve: () => Account | undefined
+  /** Record the failed account and select an untried member from this request's snapshot. */
+  next: (error: unknown) => Account | undefined
+  recordFailure?: (error: unknown) => void
+}
 export interface AdapterDeps {
   getAccount: () => Account | undefined
   getModels: () => ModelConfig[]
+  bindAccountPool?: (signal?: AbortSignal) => AccountPoolBinding
+  getSelectionRevision?: () => number
+  /** Select a different account only for an explicit failure before upstream progress. */
+  switchAccount?: (failed: Account, attemptedIds: ReadonlySet<string>, error: unknown, expectedRevision?: number) => Account | undefined
   attachments?: () => unknown
   onError?: (error: unknown) => void
   createClient?: (account: Account) => DoubaoClient
@@ -74,7 +84,7 @@ export class DoubaoAdapter extends LlmAdapterBase {
   private readonly clients = new Map<string, DoubaoClient>()
   constructor(private readonly deps: AdapterDeps) { super() }
   providerInfo(provider: string): object { return { id: provider, name: PROVIDER_NAME } }
-  /** Work requests can consume quota or hand off tools; never automatically repeat them. */
+  /** The adapter owns narrowly guarded account failover; the Host must never replay work. */
   providerRetryPolicy(): object {
     return { mode: 'normal', maxRetries: 0, retryableCodes: ['TRANSPORT', 'SERVER'], initialDelayMs: 1000, maxDelayMs: 15000, jitterRatio: 0.2 }
   }
@@ -114,7 +124,67 @@ export class DoubaoAdapter extends LlmAdapterBase {
     this.clients.set(signature, client)
     return client
   }
+  private reportFailure(error: unknown, signal?: AbortSignal): void {
+    if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) return
+    try { void Promise.resolve(this.deps.onError?.(error)).catch(() => {}) } catch { /* Diagnostics are best effort. */ }
+  }
+  private failureChunk(error: unknown, signal?: AbortSignal): HostChunk {
+    const aborted = signal?.aborted || (error instanceof Error && error.name === 'AbortError')
+    return { type: 'finish', reason: { kind: aborted ? 'aborted' : 'error', failure: {
+      message: aborted ? '请求已取消。' : error instanceof Error ? error.message : '豆包工作请求失败。',
+      code: aborted ? 'ABORTED' : error instanceof DoubaoError ? error.code : 'UNKNOWN',
+      ...(!aborted && error instanceof DoubaoError && error.status ? { status: error.status } : {}),
+    } } }
+  }
   private async *run(options: GenerateOptions, model?: ModelConfig): AsyncGenerator<HostChunk> {
+    let current: Account | undefined
+    let binding: AccountPoolBinding | undefined
+    let selectionRevision: number | undefined
+    try {
+      options.signal?.throwIfAborted()
+      binding = this.deps.bindAccountPool?.(options.signal)
+      const selected = binding ? binding.resolve() : this.deps.getAccount()
+      current = selected ? structuredClone(selected) : undefined
+      selectionRevision = binding ? undefined : this.deps.getSelectionRevision?.()
+    } catch (error) {
+      this.reportFailure(error, options.signal)
+      yield this.failureChunk(error, options.signal)
+      return
+    }
+    const attemptedIds = new Set<string>()
+    for (;;) {
+      if (current) attemptedIds.add(current.id)
+      let failure: unknown
+      let terminal: HostChunk | undefined
+      let progressed = false
+      const progress = (): void => { progressed = true }
+      // A failed attempt fully settles its reader, task responder and temp directory
+      // before the callback can bind another account.
+      for await (const chunk of this.runAttempt(options, model, current, progress, error => { failure = error })) {
+        if (chunk.type === 'finish' && chunk.reason.kind === 'error') terminal = chunk
+        else { progress(); yield chunk }
+      }
+      if (!terminal) return
+      const accountFailure = failure instanceof DoubaoError && ['QUOTA_EXHAUSTED', 'ACCOUNT_RATE_LIMITED'].includes(failure.code) && (failure.status === undefined || failure.status === 402 || failure.status === 429)
+      let nextCalled = false
+      if (!progressed && accountFailure && current && !options.signal?.aborted && attemptedIds.size < 50) {
+        try {
+          nextCalled = Boolean(binding)
+          const selected = binding ? binding.next(failure) : this.deps.switchAccount?.(structuredClone(current), new Set(attemptedIds), failure, selectionRevision)
+          if (selected && !attemptedIds.has(selected.id) && !options.signal?.aborted) {
+            const next = structuredClone(selected)
+            const revision = binding ? undefined : this.deps.getSelectionRevision?.()
+            if (!options.signal?.aborted) { current = next; selectionRevision = revision; continue }
+          }
+        } catch { /* An optional routing failure must preserve the original upstream error. */ }
+      }
+      if (!nextCalled && !options.signal?.aborted) { try { binding?.recordFailure?.(failure) } catch { /* Pool diagnostics must not replace generation errors. */ } }
+      this.reportFailure(failure, options.signal)
+      yield options.signal?.aborted ? this.failureChunk(new DOMException('请求已取消。', 'AbortError'), options.signal) : terminal
+      return
+    }
+  }
+  private async *runAttempt(options: GenerateOptions, model: ModelConfig | undefined, current: Account | undefined, progress: () => void, onFailure: (error: unknown) => void): AsyncGenerator<HostChunk> {
     let nextIndex = 0
     let textBlock: { index: number; text: string } | undefined
     let reasoningBlock: { index: number; text: string } | undefined
@@ -130,7 +200,6 @@ export class DoubaoAdapter extends LlmAdapterBase {
     }
     try {
       options.signal?.throwIfAborted()
-      const current = this.deps.getAccount()
       if (!current) throw new DoubaoError('请先在豆包驿站登录豆包账号。', 'MISSING_CREDENTIAL', 401)
       if (!model || model.mode !== 'work') throw new DoubaoError('请选择已配置的豆包工作模型。', 'UNKNOWN_MODEL', 422)
       const client = this.client(structuredClone(current))
@@ -142,8 +211,9 @@ export class DoubaoAdapter extends LlmAdapterBase {
       let fenceSeen = false
       let ended = false
       let localCalls: EmulatedToolCall[] = []
-      for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort: options.reasoningEffort ?? model.defaultReasoningEffort, declaredTools: tools, signal: options.signal })) {
+      for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort: options.reasoningEffort ?? model.defaultReasoningEffort, declaredTools: tools, signal: options.signal, onProgress: progress })) {
         options.signal?.throwIfAborted()
+        if (event.text || event.reasoning || event.conversationId || event.toolCalls?.length || event.handoff || event.done) progress()
         if (event.reasoning) {
           if (!reasoningBlock) { reasoningBlock = { index: nextIndex++, text: '' }; yield { type: 'block-start', index: reasoningBlock.index, blockType: 'reasoning' } }
           reasoningBlock.text += event.reasoning
@@ -179,14 +249,9 @@ export class DoubaoAdapter extends LlmAdapterBase {
       }
       yield { type: 'finish', reason: { kind: calls.length ? 'tool-calls' : 'stop' } }
     } catch (error) {
-      const aborted = options.signal?.aborted || (error instanceof Error && error.name === 'AbortError')
-      if (!aborted) { try { void Promise.resolve(this.deps.onError?.(error)).catch(() => {}) } catch { /* Diagnostics are best effort. */ } }
+      onFailure(error)
       yield* closeText()
-      yield { type: 'finish', reason: { kind: aborted ? 'aborted' : 'error', failure: {
-        message: aborted ? '请求已取消。' : error instanceof Error ? error.message : '豆包工作请求失败。',
-        code: aborted ? 'ABORTED' : error instanceof DoubaoError ? error.code : 'UNKNOWN',
-        ...(error instanceof DoubaoError && error.status ? { status: error.status } : {}),
-      } } }
+      yield this.failureChunk(error, options.signal)
     }
   }
 }

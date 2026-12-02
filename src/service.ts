@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { DockStore } from './store.js'
+import { createAccountPool } from './account-pool.js'
 import { BrowserLoginManager, AuthError, type BrowserLoginOptions } from './auth.js'
 import { CheckinRequestError, DoubaoClient } from './doubao/client.js'
+import { checkinWithBrowser } from './doubao/browser-checkin.js'
 import { ACCOUNT_BACKUP_FORMAT, ACCOUNT_IMPORT_MAX_BYTES, InputError, object, text, validateAccountBackup, validateModels } from './validation.js'
 import type { Account, AccountBackup, CheckinStatus, Health, ModelConfig, QuotaSummary, VerifiedAccountImport } from './types.js'
 export const VERSION='0.2.2'
@@ -16,7 +18,7 @@ export function publicError(error:unknown):{status:number;error:string;code:stri
   const e=error as {status?:number;code?:string|number;name?:string}
   if(e?.status===401||(e?.status===403&&e?.code==='AUTH')||['SESSION_EXPIRED','NOT_LOGGED_IN','UNAUTHORIZED','AUTH_EXPIRED'].includes(String(e?.code)))return{status:401,error:'豆包未接受当前登录会话，请重新登录并完成页面验证。',code:'SESSION_EXPIRED'}
   if(['RISK_CONTROL','RISK_CHALLENGE','710022004'].includes(String(e?.code)))return{status:429,error:'豆包要求验证或暂时限制了请求。请重新登录，并在豆包页面手动完成验证后再试。',code:'RISK_CONTROL'}
-  if(e?.status===429||['RATE_LIMITED','QUOTA_EXHAUSTED','QUOTA_EXCEEDED'].includes(String(e?.code)))return{status:429,error:'豆包工作额度不足或请求受限，请在豆包官方页面查看额度，或稍后重试。',code:'RATE_LIMITED'}
+  if(e?.status===429||['RATE_LIMITED','ACCOUNT_RATE_LIMITED','QUOTA_EXHAUSTED','QUOTA_EXCEEDED'].includes(String(e?.code)))return{status:429,error:'豆包工作额度不足或请求受限，请在豆包官方页面查看额度，或稍后重试。',code:'RATE_LIMITED'}
   if(e?.code==='IDENTITY_INCOMPLETE')return{status:400,error:'会话缺少同次登录的工作请求参数。请重新登录，在打开的豆包窗口切到「工作」并手动发送一条消息。',code:'IDENTITY_INCOMPLETE'}
   if(e?.code==='CHECKIN_REWARD_FAILED')return{status:502,error:'豆包已记录今日签到，但奖励发放失败，请在豆包官方页面查看。',code:'CHECKIN_REWARD_FAILED'}
   if(e?.code==='CHECKIN_UNCONFIRMED')return{status:502,error:'豆包尚未确认签到及奖励结果，请在豆包官方页面检查后重试。',code:'CHECKIN_UNCONFIRMED'}
@@ -39,34 +41,40 @@ export interface ServiceOptions {
   createClient?:(account:Account)=>DoubaoClient
   createLogin?:(options:BrowserLoginOptions)=>BrowserLoginManager
   preview?:boolean
-  /** @internal Exercise dormant flows with an injected client; never read from host config. */
+  /** @internal Browser transport injection for deterministic offline tests. */
+  checkinBrowser?:typeof checkinWithBrowser
+  /** @internal Exercise dormant check-in flows with an injected client; never read from host config. */
   checkinForTests?:boolean
 }
 export class DockService {
   readonly store:DockStore
   readonly login:BrowserLoginManager
   private disposed=false
+  private readonly accountPool=createAccountPool({snapshot:()=>this.store.snapshot(),onSwitch:()=>{this.record('account.autoswitch','success');this.notify()}})
   private pendingLabel:string|undefined
   private sessionSource:Account['source']='browser'
   private accountImportPending=false
   private readonly checkinPending=new Map<string,{session:string;operation:Promise<CheckinStatus>;controller:AbortController}>()
   private readonly checkinEnabled:boolean
+  private readonly checkinAutomationForTests:boolean
   private readonly checkinTimer:ReturnType<typeof setInterval>|undefined
   private autoCheckinRun:Promise<void>|undefined
   constructor(private readonly options:ServiceOptions={}){
     this.store=options.store??new DockStore()
-    this.checkinEnabled=options.checkinForTests===true&&typeof options.createClient==='function'
-    if(!this.checkinEnabled&&this.store.snapshot().autoCheckin)this.store.mutate(d=>{d.autoCheckin=false})
+    this.checkinAutomationForTests=options.checkinForTests===true&&typeof options.createClient==='function'
+    this.checkinEnabled=true
+    if(!this.checkinAutomationForTests&&this.store.snapshot().autoCheckin)this.store.mutate(d=>{d.autoCheckin=false})
     const authOptions:BrowserLoginOptions={directory:this.store.directory,onSession:(secret,identity)=>{
       if(this.disposed)throw new HttpError(409,'插件已停用，请重新启用后登录。','DISPOSED')
       if(this.accountImportPending)throw new HttpError(409,'账号导入进行中，请稍后再登录。','IMPORT_BUSY')
       this.store.saveSession(secret,identity,this.pendingLabel,this.sessionSource)
+      this.accountPool.clear()
       this.record('account.login','success');this.notify()
       void this.refreshModels().catch(()=>{this.record('models.discover','error')})
-      if(this.checkinEnabled)void this.runAutoCheckin().catch(()=>{this.record('checkin.auto','error')})
+      if(this.checkinAutomationForTests)void this.runAutoCheckin().catch(()=>{this.record('checkin.auto','error')})
     }}
     this.login=options.createLogin?.(authOptions)??new BrowserLoginManager(authOptions)
-    if(this.checkinEnabled){
+    if(this.checkinAutomationForTests){
       this.checkinTimer=setInterval(()=>{void this.runAutoCheckin().catch(()=>{this.record('checkin.auto','error')})},60_000)
       this.checkinTimer.unref?.()
       void this.runAutoCheckin().catch(()=>{this.record('checkin.auto','error')})
@@ -74,13 +82,14 @@ export class DockService {
   }
   getAccount=():Account|undefined=>this.store.account()
   getModels=():ModelConfig[]=>this.store.snapshot().models
+  bindAccountPool=(signal?:AbortSignal)=>this.accountPool.bind(signal)
   private client(account:Account):DoubaoClient{return this.options.createClient?.(account)??new DoubaoClient({session:account.session})}
   private requireAccount():Account{const account=this.getAccount();if(!account)throw new HttpError(400,'请先登录豆包工作账号。','NO_ACCOUNT');return account}
   private record(action:string,status:'success'|'error'){if(this.disposed)return;try{this.store.activity(action,status)}catch{/* Never replace a completed operation with a logging failure. */}}
   private assertLoginIdle(){if(this.disposed)throw new HttpError(409,'插件已停用，请重新启用后登录。','DISPOSED');if(this.accountImportPending)throw new HttpError(409,'账号导入进行中，请稍后再试。','IMPORT_BUSY');if(['starting','waiting'].includes(this.login.status().state))throw new HttpError(409,'请先完成或取消当前登录。','LOGIN_BUSY')}
   private notify(){if(this.disposed)return;try{this.options.onModelsUpdated?.()}catch{/* The persisted catalog remains authoritative. */}}
-  state(){const s=this.store.snapshot();return{ok:true,version:VERSION,provider:'doubao',accounts:this.store.publicAccounts(),activeAccountId:s.activeAccountId,models:s.models,activities:s.activities,quotas:s.quota,checkinEnabled:this.checkinEnabled,autoCheckin:this.checkinEnabled&&s.autoCheckin,checkinTimezone:CHECKIN_TIMEZONE,configDir:this.store.directory,login:this.login.status(),...(this.options.preview?{preview:true}:{})}}
-  diagnostics(){const s=this.store.snapshot();return{ok:true,report:{plugin:'dsh-doubao-dock',version:VERSION,provider:'doubao',connection:'doubao-work-session',runtime:process.version,platform:process.platform,accountCount:s.accounts.length,credentialSource:this.getAccount()?'local-session':'none',modelCount:s.models.length,enabledModelCount:s.models.filter(m=>m.enabled).length,catalogSource:[...new Set(s.models.map(m=>m.source))],loginState:this.login.status().state,storage:'local-owner-only-file-not-encrypted',toolExecution:'harness-declared-tools-only',preview:Boolean(this.options.preview)}}}
+  state(){const s=this.store.snapshot();return{ok:true,version:VERSION,provider:'doubao',accounts:this.store.publicAccounts(),activeAccountId:s.activeAccountId,autoSwitch:s.autoSwitch,accountPoolIds:s.accountPoolIds,lastAccountSwitch:this.accountPool.lastSwitch,models:s.models,activities:s.activities,quotas:s.quota,checkinEnabled:this.checkinEnabled,autoCheckin:this.checkinAutomationForTests&&s.autoCheckin,checkinTimezone:CHECKIN_TIMEZONE,configDir:this.store.directory,login:this.login.status(),...(this.options.preview?{preview:true}:{})}}
+  diagnostics(){const s=this.store.snapshot();return{ok:true,report:{plugin:'dsh-doubao-dock',version:VERSION,provider:'doubao',connection:'doubao-work-session',runtime:process.version,platform:process.platform,accountCount:s.accounts.length,autoSwitch:s.autoSwitch,accountPoolCount:s.accountPoolIds.length,credentialSource:this.getAccount()?'local-session':'none',modelCount:s.models.length,enabledModelCount:s.models.filter(m=>m.enabled).length,catalogSource:[...new Set(s.models.map(m=>m.source))],loginState:this.login.status().state,storage:'local-owner-only-file-not-encrypted',toolExecution:'harness-declared-tools-only',preview:Boolean(this.options.preview)}}}
   private exportAccounts(id:unknown):{ok:true;backup:AccountBackup}{
     if(this.disposed)throw new HttpError(409,'插件已停用。','DISPOSED')
     const snapshot=this.store.snapshot(),accountId=id===undefined?undefined:text(id,'账号 ID')
@@ -120,7 +129,7 @@ export class DockService {
       if(['starting','waiting'].includes(this.login.status().state))throw new HttpError(409,'登录状态已变化，未导入账号，请完成或取消登录后重试。','LOGIN_BUSY')
       const committed=this.store.importAccounts(verified.filter((entry):entry is VerifiedAccountImport=>Boolean(entry)))
       for(const id of committed.changedSessionIds)this.checkinPending.get(id)?.controller.abort()
-      if(committed.added||committed.updated)this.notify()
+      if(committed.added||committed.updated){this.accountPool.clear();this.notify()}
       return{...this.state(),added:committed.added,updated:committed.updated,failed:results.filter(result=>!result.ok).length,results}
     }finally{this.accountImportPending=false}
   }
@@ -164,9 +173,11 @@ export class DockService {
     if(this.disposed)throw new HttpError(409,'插件已停用。','DISPOSED')
     if(!this.sameSession(account))throw new HttpError(409,'账号已移除或会话已更新，请重试。','ACCOUNT_CHANGED')
   }
-  private assertCheckinEnabled():void{if(!this.checkinEnabled)throw new HttpError(403,'签到功能暂时停用，自动签到和手动签到均不可用。请前往豆包官方客户端查看可用签到活动。','CHECKIN_DISABLED')}
+  private assertCheckinEnabled():void{if(!this.checkinEnabled)throw new HttpError(403,'签到功能尚未完成真实账号验证，暂时停用。','CHECKIN_DISABLED')}
+  private assertCheckinAutomationEnabled():void{if(!this.checkinAutomationForTests)throw new HttpError(403,'自动签到和定时签到暂时停用。','CHECKIN_DISABLED')}
   private async checkinAccount(account:Account,source:'manual'|'auto'):Promise<CheckinStatus>{
     this.assertCheckinEnabled()
+    if(source==='auto')this.assertCheckinAutomationEnabled()
     this.assertCheckinSession(account)
     const pending=this.checkinPending.get(account.id),session=JSON.stringify(account.session)
     if(pending){
@@ -192,11 +203,12 @@ export class DockService {
   private async performCheckin(account:Account,source:'manual'|'auto',date:string,previous:CheckinStatus|undefined,signal:AbortSignal):Promise<CheckinStatus>{
     const attempts=previous?.date===date?(previous.attempts??1)+1:1
     try{
-      const result=await this.client(account).checkin(signal)
+      const simulated=this.checkinAutomationForTests||(this.options.preview===true&&typeof this.options.createClient==='function')
+      const result=simulated?await this.client(account).checkin(signal):await(this.options.checkinBrowser??checkinWithBrowser)({session:account.session,expectedUserId:account.identity?.userId,directory:this.store.directory,signal})
       signal.throwIfAborted()
       this.assertCheckinSession(account)
       const checkin:CheckinStatus={date,checkedAt:new Date().toISOString(),status:result.status,attempts,
-        message:result.status==='unavailable'?'当前账号暂无可领取的签到活动。':result.status==='already'?'今日已签到。':'签到成功。',
+        message:result.message??(result.status==='unavailable'?'当前账号暂无可领取的签到活动。':result.status==='already'?'今日已签到。':'签到成功。'),
         ...(result.reward!==undefined?{reward:result.reward}:{})}
       // Claim confirmation and the optional balance refresh have independent outcomes.
       this.store.mutate(d=>{d.checkins[account.id]=checkin})
@@ -222,7 +234,13 @@ export class DockService {
   private async checkinBatch(accounts:Account[],source:'manual'|'auto'):Promise<CheckinResult[]>{
     const results:CheckinResult[]=new Array(accounts.length)
     let cursor=0
-    const workers=Array.from({length:Math.min(4,accounts.length)},async()=>{
+    // Real manual claims start only after one explicit click. Run them
+    // sequentially so each account owns its isolated browser without opening a
+    // burst of windows or overlapping upstream claims; offline simulations
+    // and the existing bounded test-only automation keep their worker pool.
+    const simulated=this.checkinAutomationForTests||(this.options.preview===true&&typeof this.options.createClient==='function')
+    const concurrency=source==='manual'&&!simulated?1:4
+    const workers=Array.from({length:Math.min(concurrency,accounts.length)},async()=>{
       while(true){
         const index=cursor++;if(index>=accounts.length)return
         const account=accounts[index]
@@ -236,7 +254,7 @@ export class DockService {
   }
   /** Run at startup, after login/enabling, and once per minute while the plugin lives. */
   async runAutoCheckin():Promise<void>{
-    if(!this.checkinEnabled||this.disposed||!this.store.snapshot().autoCheckin)return
+    if(!this.checkinAutomationForTests||this.disposed||!this.store.snapshot().autoCheckin)return
     if(this.autoCheckinRun)return this.autoCheckinRun
     const run=async()=>{
       const snapshot=this.store.snapshot(),today=checkinDate(),now=Date.now()
@@ -275,7 +293,8 @@ export class DockService {
     if(method==='GET'&&path==='/login/status')return{ok:true,...this.login.status(),login:this.login.status()}
     if(method==='GET'&&path==='/quota')return this.currentQuota()
     if(method!=='POST')throw new HttpError(405,'请求方法不受支持。','METHOD_NOT_ALLOWED')
-    if(path==='/checkin'||path==='/checkin/all')this.assertCheckinEnabled()
+    if(path==='/checkin')this.assertCheckinEnabled()
+    if(path==='/checkin/all')this.assertCheckinEnabled()
     const value=object(body)
     switch(path){
       case'/login/start':{this.assertLoginIdle();this.pendingLabel=value.label?text(value.label,'账号名称',80):undefined;this.sessionSource='browser';const login=this.login.start();return{ok:true,...login,login}}
@@ -289,14 +308,30 @@ export class DockService {
       case'/accounts/export':return this.exportAccounts(value.id)
       case'/accounts/import-file':return this.importAccounts(value.backup)
       case'/accounts/save':{this.store.rename(text(value.id,'账号 ID'),value.label);this.record('account.rename','success');return{ok:true}}
-      case'/accounts/activate':{const id=text(value.id,'账号 ID');if(!this.store.account(id))throw new InputError('账号不存在');this.store.mutate(d=>{d.activeAccountId=id});this.record('account.activate','success');this.notify();return{ok:true}}
-      case'/accounts/remove':{const id=text(value.id,'账号 ID');if(!this.store.account(id))throw new InputError('账号不存在');this.store.mutate(d=>{d.accounts=d.accounts.filter(a=>a.id!==id);delete d.health[id];delete d.quota[id];delete d.checkins[id];if(d.activeAccountId===id)d.activeAccountId=d.accounts[0]?.id??null});this.checkinPending.get(id)?.controller.abort();this.record('account.remove','success');this.notify();return{ok:true}}
+      case'/accounts/auto-switch':{
+        if(this.disposed)throw new HttpError(409,'插件已停用。','DISPOSED')
+        if(value.enabled===undefined&&value.accountIds===undefined)throw new InputError('请提供自动切换开关或入池账号')
+        if(value.enabled!==undefined&&typeof value.enabled!=='boolean')throw new InputError('账号自动切换开关必须为布尔值')
+        const snapshot=this.store.snapshot(),enabled=value.enabled===undefined?snapshot.autoSwitch:value.enabled as boolean
+        if(value.accountIds!==undefined&&(!Array.isArray(value.accountIds)||value.accountIds.length>50||value.accountIds.some(id=>typeof id!=='string'||!snapshot.accounts.some(a=>a.id===id))))throw new InputError('账号池包含无效或不存在的账号，请刷新后重试')
+        const ids=value.accountIds===undefined?[...snapshot.accountPoolIds]:[...new Set(value.accountIds as string[])]
+        if(enabled&&!ids.length){
+          if(value.enabled!==true||snapshot.autoSwitch)throw new InputError('自动切换开启时至少保留一个入池账号')
+          const initial=snapshot.accounts.find(a=>a.id===snapshot.activeAccountId)??snapshot.accounts[0]
+          if(!initial)throw new InputError('请先添加账号，再开启自动切换')
+          ids.push(initial.id)
+        }
+        this.store.mutate(d=>{d.autoSwitch=enabled;d.accountPoolIds=ids});this.accountPool.clear()
+        this.record('account.switchsettings','success');return this.state()
+      }
+      case'/accounts/activate':{const id=text(value.id,'账号 ID');if(!this.store.account(id))throw new InputError('账号不存在');this.store.mutate(d=>{d.activeAccountId=id});this.accountPool.clear(id);this.record('account.activate','success');this.notify();return{ok:true}}
+      case'/accounts/remove':{const id=text(value.id,'账号 ID');if(!this.store.account(id))throw new InputError('账号不存在');this.store.mutate(d=>{d.accounts=d.accounts.filter(a=>a.id!==id);delete d.health[id];delete d.quota[id];delete d.checkins[id];d.accountPoolIds=d.accountPoolIds.filter(member=>member!==id);if(!d.accountPoolIds.length)d.autoSwitch=false;if(d.activeAccountId===id)d.activeAccountId=d.accounts[0]?.id??null});this.accountPool.clear(id);this.checkinPending.get(id)?.controller.abort();this.record('account.remove','success');this.notify();return{ok:true}}
       case'/accounts/check':{if(value.id!==undefined){const id=text(value.id,'账号 ID'),a=this.store.account(id);if(!a)throw new InputError('账号不存在');return{ok:true,id,health:await this.checkAccount(a)}}const accounts=this.store.snapshot().accounts;if(!accounts.length)throw new InputError('请先登录豆包账号');const checks=[];for(const a of accounts)checks.push({id:a.id,health:await this.checkAccount(a)});return{ok:true,checks}}
       case'/quota/refresh':{try{const result=await this.currentQuota(true);this.record('quota.refresh','success');return result}catch(error){this.record('quota.refresh','error');throw error}}
       case'/quotas/refresh':return this.refreshAllQuotas()
       case'/checkin':{const account=value.id===undefined?this.requireAccount():this.store.account(text(value.id,'账号 ID'));if(!account)throw new InputError('账号不存在');const checkin=await this.checkinAccount(account,'manual');return{...this.state(),checkin}}
       case'/checkin/all':return this.checkinAll()
-      case'/checkin/settings':{if(typeof value.enabled!=='boolean')throw new InputError('自动签到开关必须为布尔值');if(this.disposed)throw new HttpError(409,'插件已停用。','DISPOSED');if(value.enabled)this.assertCheckinEnabled();this.store.mutate(d=>{d.autoCheckin=value.enabled as boolean});if(!value.enabled)for(const pending of this.checkinPending.values())pending.controller.abort();this.record('checkin.settings','success');if(value.enabled)void this.runAutoCheckin().catch(()=>{this.record('checkin.auto','error')});return this.state()}
+      case'/checkin/settings':{if(typeof value.enabled!=='boolean')throw new InputError('自动签到开关必须为布尔值');if(this.disposed)throw new HttpError(409,'插件已停用。','DISPOSED');if(value.enabled)this.assertCheckinAutomationEnabled();this.store.mutate(d=>{d.autoCheckin=value.enabled as boolean});if(!value.enabled&&this.checkinAutomationForTests)for(const pending of this.checkinPending.values())pending.controller.abort();this.record('checkin.settings','success');if(value.enabled)void this.runAutoCheckin().catch(()=>{this.record('checkin.auto','error')});return this.state()}
       case'/models/save':{const models=validateModels(value.models);this.store.mutate(d=>{d.models=models});this.record('models.save','success');this.notify();return{ok:true}}
       case'/models/discover':{try{return await this.refreshModels()}catch(error){this.record('models.discover','error');throw error}}
       case'/models/test':{const id=text(value.id,'模型 ID',256),model=this.getModels().find(m=>m.id===id);if(!model)throw new InputError('请先保存该模型配置，再测试');try{const result=await this.client(this.requireAccount()).testModel(model);this.record('models.test','success');return{ok:true,...result}}catch(error){this.record('models.test','error');throw error}}

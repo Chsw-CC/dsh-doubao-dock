@@ -66,6 +66,10 @@ export interface DockState {
   version: 2
   accounts: Account[]
   activeAccountId: string | null
+  /** Opt-in account failover; never enables generic host retries or check-in. */
+  autoSwitch: boolean
+  /** Only explicitly selected accounts participate; new accounts stay out. */
+  accountPoolIds: string[]
   models: ModelConfig[]
   activities: Activity[]
   health: Record<string, Health>

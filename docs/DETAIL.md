@@ -1,15 +1,37 @@
 # Doubao Dock
 
-Bring Doubao **Work** to DeepSeek Harness. Sign in through a separate browser window to manage accounts, discover models, check quota, and hand model tool requests to Harness for execution.
+**Bring Doubao Work to Harness. Keep accounts, models, and credits in one place.**
 
-Add, rename, switch, or remove accounts, and export or import account backups. Backups contain plain-text login credentials, including cookies, and must be kept private. A credits panel beside the message input lets you check balances, refresh credits, switch accounts, or open settings. Unavailable balances appear as `—`.
+Use your own Doubao Work account to choose models, receive streamed replies and reasoning, and hand tool requests to DeepSeek Harness for execution. No separate proxy service is needed.
 
-Choose models and review their credit multipliers on the Models tab. Set the default reasoning level, thinking setting, and context length, then save to apply your changes. Models and reasoning levels come from the Doubao Work service; availability depends on your account's permissions. The context budget and default output length are plugin settings rather than the model's actual limits. Model tests send real requests and may consume Work allowance.
+- **Keep accounts organized:** review status and credits together, switch manually, configure an account pool, and import or export backups.
+- **Choose models with confidence:** sync the online catalog, enable and configure what you need, and test models individually or in a batch.
+- **Take fewer detours:** check credits and switch accounts beside the message input; start check-in for all saved accounts from settings.
 
-Sign-in requires Chrome or Edge on your computer and uses a separate browser profile without reading or modifying existing browser or Doubao client profiles. If Work request identity information is still missing after sign-in, the plugin prompts you to switch to **Work** in that window and send one message yourself. This version supports text, visible reasoning, and Harness tool handoff. Image input, image generation, Doubao client CUA, and cloud computers are not currently supported.
+> Screenshots show the current source preview with demo data. Some features are not yet released; availability depends on your installed version. A valid Doubao Work account with the required permissions is needed.
 
-Automatic, batch, and individual check-in are temporarily disabled. Open the official Doubao client to check for available check-in rewards.
+## Start in three steps
 
-Copy diagnostics without login credentials from the Diagnostics tab. Login sessions are stored in plain text on your computer. Account permissions, verification requirements, and quota limits remain under Doubao's control. This is an unofficial plugin with no affiliation with Doubao, ByteDance, or DeepSeek.
+1. **Sign in:** install and enable the plugin, open Settings → Doubao → Accounts, and add an account through the separate browser window.
+2. **Enable models:** sync the catalog on the Models tab, select the models you want, adjust their settings, and save.
+3. **Start a conversation:** choose a model under **豆包工作 · Doubao Work** in the Harness model selector.
+
+Chrome or Edge must be installed **on the machine running the plugin**. Sign-in uses a separate browser profile without reading or modifying existing browser or Doubao client profiles. If Work request identity information is missing, switch that window to **Work**, send one message yourself, then return to the plugin.
+
+## Accounts, credits, and check-in
+
+Add, rename, switch, or remove accounts; expand credit balances for allowance details, or import a backup and export all accounts from the bottom toolbar. The credits panel beside the message input can refresh all accounts, switch manually, or open settings. **Balances are query snapshots, not real-time bills.** Unavailable balances appear as `—`.
+
+**Automatic account switching is off by default.** Enable it and select pool members; the manual account takes priority when included, while new accounts stay outside the pool until selected. Another member is tried only after an explicit account quota or account-level rate-limit error before any upstream processing progress is observed, at most once per account per request. Started responses, expired sessions, verification, and network errors do not trigger switching and resending. Automatic routing preserves your manual selection; checks and check-in still cover all saved accounts.
+
+**Check in all is triggered by your click.** It processes accounts sequentially in isolated headless Chrome / Edge processes without opening windows. Completed accounts are skipped, and one failure does not block the rest. Automatic and scheduled check-in are disabled. Eligibility and rewards depend on Doubao. If a result is unconfirmed, check the official page before retrying. See the [verification record (Chinese)](CHECKIN-VERIFICATION.md).
+
+## Model settings and scope
+
+Search models, filter enabled ones, review credit multipliers, and configure thinking, reasoning level, and context budget. **Save to apply changes.** Models and reasoning levels come from Doubao Work; availability depends on account permissions. Context budgets and default output lengths are plugin settings rather than actual model limits. Model tests start real requests immediately and **may consume Work allowance**.
+
+Supports text, streaming, visible reasoning, and Harness tool handoff. Harness handles tool execution and approval. Image input, image generation, Doubao client CUA, and cloud computers are not currently supported.
+
+**Sessions are stored locally in plain text; backups contain credentials including cookies. Keep them private.** The Diagnostics tab provides redacted information without login credentials. Doubao controls permissions, verification, and quota; upstream changes may affect functionality. This is an unofficial third-party project with no affiliation with Doubao, ByteDance, or DeepSeek.
 
 See the [README](../README.en.md) for installation and development, [Security](../SECURITY.md) for data handling, and [Third-party notices](../THIRD_PARTY_NOTICES.md) for reference projects and licenses.

@@ -6,7 +6,7 @@
 
 **Bring Doubao Work models to DeepSeek Harness.**
 
-Browser sign-in · Multiple accounts · Model settings and tests · Credits in chat
+Browser sign-in · Account pool and automatic switching · Model settings and tests · Credits and manual check-in
 
 [![npm version](https://img.shields.io/npm/v/dsh-doubao-dock?logo=npm)](https://www.npmjs.com/package/dsh-doubao-dock)
 [![npm downloads](https://img.shields.io/npm/dt/dsh-doubao-dock?logo=npm)](https://www.npmjs.com/package/dsh-doubao-dock)
@@ -20,17 +20,25 @@ Browser sign-in · Multiple accounts · Model settings and tests · Credits in c
 
 </div>
 
-Use your own Doubao Work account to select models in Harness, receive streaming replies and visible reasoning, and hand tool calls to Harness for execution. The plugin connects directly to the host's model picker without a separate proxy service.
+Sign in through your browser and use your own Doubao Work account directly in Harness, without deploying a separate proxy. Keep accounts, models, and credits in one place. Pick a model to start chatting with streaming replies, visible reasoning, and tool calls handled by Harness.
+
+This README describes the current source tree. See the [changelog](CHANGELOG.md#尚未发布) for unreleased changes; npm and offline packages contain released versions.
 
 > An unofficial third-party plugin with no affiliation with Doubao, ByteDance, or the operators of DeepSeek / DeepSeek Harness. A valid account with Work access is required. Model calls and tests may consume Work allowance. See [Security](SECURITY.md).
 
 ## Screenshots
 
-| Accounts and credits | Model settings and tests |
+| Browser sign-in, quick setup | Multiple accounts, one panel |
 | :---: | :---: |
-| [![Multiple accounts, balances, and backups](docs/assets/accounts-demo.png)](docs/assets/accounts-demo.png) | [![Live model catalog, reasoning settings, and tests](docs/assets/models-demo.png)](docs/assets/models-demo.png) |
+| [![Bring Doubao Work to Harness and start in three steps](docs/assets/market-overview.png)](docs/assets/market-overview.png) | [![Account status, credits, manual check-in, and opt-in account pooling](docs/assets/market-accounts.png)](docs/assets/market-accounts.png) |
+| **Choose models and test them in one place** | **Check credits while you chat** |
+| [![Model catalog, reasoning settings, and availability tests](docs/assets/market-models.png)](docs/assets/market-models.png) | [![Check balances, refresh credits, and switch accounts beside the input](docs/assets/market-credits.png)](docs/assets/market-credits.png) |
+| **New: account pool and member selection** | **New: check-in results at a glance** |
+| [![Accounts checked when settings open, with automatic switching enabled and pool members selected](docs/assets/account-pool-demo.png)](docs/assets/account-pool-demo.png) | [![Two demo accounts checked in, showing the result summary, completion badges, and updated credits](docs/assets/checkin-demo.png)](docs/assets/checkin-demo.png) |
 
-Screenshots show the standalone development preview with demo data; click to view full size. Actual models, multipliers, balances, and availability depend on what Doubao returns for your account.
+Screenshots use demo data from the current source preview. Some features are unreleased; availability depends on the installed version. The account-pool image shows manually enabled switching and selected members; automatic switching is off by default. The message input is a development mockup. Click to view full size. Actual models, multipliers, balances, and availability depend on Doubao's response; credits are query snapshots.
+
+The check-in screenshot shows **20 demo credits** claimed per account without contacting the real check-in service. It does not represent the reward amount of an actual activity.
 
 <details>
 <summary>Show dark theme and narrow layout</summary>
@@ -47,7 +55,7 @@ Before installing, you need:
 
 - **DeepSeek Harness** with third-party bundle support. Host interfaces were checked against `0.2.2-rc.5`; see the [compatibility notes (Chinese)](docs/DEVELOPMENT.md#环境准备).
 - A Doubao account with access to **Work mode**.
-- **Chrome or Edge on the computer running the plugin**, to open the separate sign-in window.
+- **Chrome or Edge on the computer running the plugin**, for sign-in in a separate window and manual check-in in headless mode.
 
 ### Install in Harness
 
@@ -102,21 +110,33 @@ The settings interface uses Chinese labels.
 2. **Choose models:** Open **模型 (Models)** and review the catalog synced after sign-in. If it has not loaded, choose **同步在线目录 (Sync live catalog)**. Enable the models you want, adjust their settings, and select **保存模型配置 (Save model settings)**.
 3. **Start chatting:** Return to your conversation and select a model under **豆包工作 · Doubao Work** in the model picker.
 
+For fallback across accounts, turn on **自动切换 (Automatic switching)** under **账号池 (Account pool)** on the Accounts tab, then select its members. The first activation adds only the current account; newly added or imported accounts must be selected separately.
+
 > **Still waiting after sign-in?** If the plugin reports a missing Work request identity, switch to Doubao **Work mode** in the browser window it opened, **send one message yourself**, and return to the plugin to wait for verification. The sign-in flow does not send that message for you.
 
 ## Features
 
-### Accounts and backups
+### Account pool and automatic switching
 
 Use **账号 (Accounts)** to add, rename, switch, or remove accounts, and check sign-in status and available allowance. Browser sign-in uses a separate Chrome / Edge profile without reading or modifying your existing browser or Doubao client profiles. Signing in to the same user again updates the existing session.
 
-Export one account or all accounts, or import a JSON backup created by this plugin. Imports verify identities through read-only requests, merge matching users, and report each result. Each file supports up to **2 MiB / 50 accounts**. Backups transfer accounts only, without model settings or quota data. If accounts already exist, imports preserve the current selection.
+Each time you open plugin settings, if accounts are saved and no sign-in is in progress, the plugin runs one read-only check across all accounts to update sign-in status and attempt to refresh balances. Switching tabs or refreshing state in the background does not repeat the check. You can also choose **检查全部账号 (Check all accounts)** to check manually. Account checks do not trigger check-in or send model conversations.
+
+**Automatic switching is off by default.** While off, requests use the manually selected current account. While on, new conversation requests use only selected pool members: the current account takes priority if it is a member; otherwise, the plugin chooses an available member in account-list order. Keep at least one member selected. Newly added or imported accounts stay outside the pool until selected.
+
+The plugin tries another member only before any upstream progress is observed and when the service explicitly reports **insufficient account allowance** or **an account-level rate limit**. Each account is tried at most once per request; accounts with either error are skipped for 60 seconds. Expired sessions, verification challenges, network errors, generic rate limits, and responses already in progress do not trigger fallback. If no member is available, the request returns an error.
+
+Automatic selection preserves your manually selected current account. Running requests retain the pool configuration from their start. Account checks, credit refreshes, and check-in still cover all saved accounts; model tests in settings use the manually selected current account.
+
+### Account backups and migration
+
+Account rows show credits and check-in results; click a balance to expand its allowance details. Use **导出全部 (Export all)** in the bottom toolbar to back up accounts, or import a JSON backup created by this plugin. Imports verify identities through read-only requests, merge matching users, and report each result. Each file supports up to **2 MiB / 50 accounts**. Backups transfer accounts only, without model settings or quota data. If accounts already exist, imports preserve the current selection.
 
 **Backups contain unencrypted login credentials, including cookies. Do not share or upload them.** Expired sessions require signing in again.
 
 ### Model settings and tests
 
-Use **模型 (Models)** to search by name or key, filter enabled or reasoning models, and review the credit multipliers returned by the catalog.
+Use **模型 (Models)** to search by name or key, use the **仅显示已启用 (Enabled only)** switch to show all or only enabled models, and review the credit multipliers returned by the catalog.
 
 | Setting | What it does |
 | --- | --- |
@@ -127,13 +147,23 @@ Use **模型 (Models)** to search by name or key, filter enabled or reasoning mo
 
 Changes remain drafts until you choose **保存模型配置 (Save model settings)**. Context budgets and default output lengths are plugin settings, rather than guarantees of the upstream model's actual limits.
 
-After saving, use **测试模型 (Test model)** to check one model, or **测试启用模型 (Test enabled models)** to test enabled models in sequence and view each result and duration. **Model tests send real requests and may consume Work allowance.** Account checks and credit refreshes use read-only endpoints without sending model conversations.
+After saving, use **测试模型 (Test model)** to check one model, or **测试启用模型 (Test enabled models)** to test enabled models in sequence and view each result and duration. Both test actions start immediately without a confirmation dialog. **Model tests send real requests and may consume Work allowance.** Account checks and credit refreshes use read-only endpoints without sending model conversations.
 
 ### Credits in a conversation
 
 The entry to the right of the message input shows the current account's credits. Open it to view balances across accounts, refresh all accounts, switch manually, or open settings. Promotional credits explicitly reported as expiring within the next **seven days** are shown separately. Unavailable balances appear as `—`.
 
-You choose the account manually. The plugin does not switch accounts when allowance runs out or a request fails, and it does not automatically resend failed requests.
+This balance belongs to your manually selected current account. With automatic switching enabled, a conversation may use a different pool member without changing that manual selection.
+
+### Manual check-in
+
+The Accounts tab offers **一键签到 (Check in all)**. Clicking it processes all saved accounts in order, skips accounts already checked in today, and continues after an individual failure. Each account needing a check uses a disposable headless Chrome or Edge process without opening browser windows; Chrome or Edge must still be installed locally. The official Doubao activity page generates its signed request. The plugin checks account identity before and after the claim and confirms the activity state; its temporary browser profile is removed when the run ends. Expired sessions or verification requirements prompt you to sign in again without opening another window automatically.
+
+“Today” follows Beijing time (`Asia/Shanghai`, UTC+8). When check-in finishes, the result summarizes how many accounts claimed a new reward, were already checked in, had no available activity, or failed. Failure reasons also appear in the result message and the corresponding account row.
+
+Check-in runs only when you click the button. Automatic and scheduled check-in remain disabled. If a result is uncertain, check the official page before retrying.
+
+As of December 2, 2026, two accounts have completed new 200-credit claims through the plugin's production check-in flow and passed the balance readback. The headless browser preserves matching User-Agent and Client Hints and uses native browser pointer events for the official page button. See the [verification record (Chinese)](docs/CHECKIN-VERIFICATION.md).
 
 ### Activity and diagnostics
 
@@ -145,7 +175,8 @@ You choose the account manually. The plugin does not switch accounts when allowa
 
 - **Supported:** Text workflows, streaming replies, visible reasoning, and Harness tool handoff. Harness handles tool execution and approval; the plugin passes requests and results for tools declared in the current turn.
 - **Unavailable:** Image input, image generation, Doubao client CUA, and cloud computers.
-- **Check-in is temporarily disabled:** Automatic, batch, and individual check-in are unavailable. Check the official Doubao client for activities.
+- **Account pool:** Automatic switching requires opting in. It tries another selected account only for explicit account allowance or rate-limit errors before any upstream progress is observed.
+- **Check-in:** Multi-account manual claims are available; automatic and scheduled check-in remain disabled. Check the official page before retrying an unconfirmed result.
 - **Locally stored sessions:** Session files and account backups are unencrypted. See [Security](SECURITY.md) for permissions and data handling boundaries.
 
 The Doubao Work protocol is not a stable public API. Upstream changes may affect sign-in or model calls. A listed model does not guarantee account access, and balances and multipliers are not a live bill. Use accounts you own or are authorized to access.
@@ -169,7 +200,7 @@ This plugin uses a Doubao Work login session, rather than a Volcengine Ark API k
 <details>
 <summary>What if a session expires, allowance runs out, or a model request fails?</summary>
 
-First check sign-in status, Work permissions, and allowance on the Accounts page. If the session expires or verification is required, add the account again and complete sign-in or verification in the separate browser. If allowance runs out, manually switch to an account with available allowance. If the problem persists, check Diagnostics and include redacted information in your report.
+First check sign-in status, Work permissions, and allowance on the Accounts tab. If the session expires or verification is required, add the account again and complete sign-in or verification in the separate browser. If allowance runs out, switch manually, or enable automatic switching and select accounts with available allowance. Automatic switching does not replay responses already in progress or handle expired sessions and network errors. If the problem persists, check Diagnostics and include redacted information in your report.
 
 </details>
 
@@ -196,7 +227,8 @@ The demo preview uses simulated accounts and a mock upstream service without con
 | --- | --- |
 | [Development guide (Chinese)](docs/DEVELOPMENT.md) | Setup, preview, automated checks, and directory conventions. |
 | [Implementation notes](docs/IMPLEMENTATION.md) | Protocol adaptation, tool handoff, and verification boundaries. |
-| [Commit and version rules](COMMITS.md) | Commit messages, generated artifacts, and versioning. |
+| [Check-in verification record (Chinese)](docs/CHECKIN-VERIFICATION.md) | Live claim results, browser corrections, and remaining verification. |
+| [Upstream support requirements (Chinese)](docs/UPSTREAM-SUPPORT.zh.md) | Future integrations and their acceptance criteria. |
 | [Publishing and plugin indexes](RELEASE.md) | npm publishing, release checks, and index maintenance. |
 | [Changelog](CHANGELOG.md) | Changes in each version. |
 
