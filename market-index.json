@@ -28,7 +28,7 @@
       "repository": {
         "url": "https://github.com/Jensen0925/dsh-doubao-dock"
       },
-      "icon": "https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/47551962c79c618c921ddfa1eded1cb979be1970/icons/dsh-doubao-dock-128.png",
+      "icon": "https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/a94ce320428dd79b2e8e97157c1e115c8949456e/icons/dsh-doubao-dock-128.png",
       "metadata": {
         "category": "models",
         "keywords": [
@@ -41,8 +41,8 @@
       },
       "versions": [
         {
-          "version": "0.3.0",
-          "publishTimestamp": 1796178348,
+          "version": "0.3.1",
+          "publishTimestamp": 1796197928,
           "source": {
             "type": "npm",
             "registry": "https://registry.npmjs.org/"
