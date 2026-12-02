@@ -46,6 +46,8 @@ https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/main/market-index.j
 
 ## 给维护者
 
+`dsh-doubao-dock@0.3.0` 准备于 2026-12-02 发布，新增可选账号池自动切换和多账号手动一键签到，并同步设置页、截图及文档。发布成功后更新本段状态与下方当前版本和索引说明。
+
 `dsh-doubao-dock@0.2.2` 已于 2026-11-30 发布，优化模型列表中启用选项的选中状态样式，并移除未使用的 `.env.example`。npm、GitHub Release 与插件索引均已更新。
 
 `dsh-doubao-dock@0.2.1` 已于 2026-11-30 发布，主要修复扫码登录与会话保存问题，并根据上游推理档位校准模型能力标识。
@@ -102,7 +104,7 @@ npm trust github dsh-doubao-dock --file release.yml --allow-publish --dry-run --
 
 ### 版本号与准备提交
 
-普通提交不修改版本号，也不发布 npm；推送 `main` 只运行 CI。当前 `0.2.2` 已发布，后续改动先记录在 [CHANGELOG.md](CHANGELOG.md) 的「尚未发布」中。准备新发行时才运行版本脚本，版本号必须高于当前 `package.json`，并且尚未发布到 npm。
+普通提交不修改版本号，也不发布 npm；推送 `main` 只运行 CI。当前准备发布 `0.3.0`（上一个已发布版本为 `0.2.2`）；后续改动先记录在 [CHANGELOG.md](CHANGELOG.md) 的下一版本草稿中。准备新发行时才运行版本脚本，版本号必须高于当前 `package.json`，并且尚未发布到 npm。
 
 以下命令中的 `NEXT_VERSION` 统一替换为本次确定的新版本号（不含 `v` 前缀），不要重复使用已发布的版本：
 
@@ -162,7 +164,7 @@ npm view dsh-doubao-dock dist-tags --json --registry=https://registry.npmjs.org/
 
 `market-index.json` 是本项目维护的第三方插件索引，不表示 DeepSeek 官方审核、推荐或市场已收录。添加该索引源与从 npm/GitHub 安装插件是不同操作，具体入口取决于宿主支持的索引功能。
 
-准备新版本期间，索引继续指向已经发布的版本；当前索引为 `0.2.2`，在下一版本发布成功前保留该值。
+准备新版本期间，索引继续指向已经发布的版本；当前索引为 `0.2.2`，在 `0.3.0` 发布成功前保留该值。
 
 确认目标版本已能从官方 npm registry 读取后，执行：
 

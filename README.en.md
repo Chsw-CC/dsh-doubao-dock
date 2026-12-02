@@ -22,7 +22,7 @@ Browser sign-in · Account pool and automatic switching · Model settings and te
 
 Sign in through your browser and use your own Doubao Work account directly in Harness, without deploying a separate proxy. Keep accounts, models, and credits in one place. Pick a model to start chatting with streaming replies, visible reasoning, and tool calls handled by Harness.
 
-This README describes the current source tree. See the [changelog](CHANGELOG.md#尚未发布) for unreleased changes; npm and offline packages contain released versions.
+This README describes the current source tree. See the [changelog](CHANGELOG.md) for release status and changes; npm and offline packages contain released versions.
 
 > An unofficial third-party plugin with no affiliation with Doubao, ByteDance, or the operators of DeepSeek / DeepSeek Harness. A valid account with Work access is required. Model calls and tests may consume Work allowance. See [Security](SECURITY.md).
 
@@ -36,7 +36,7 @@ This README describes the current source tree. See the [changelog](CHANGELOG.md#
 | **New: account pool and member selection** | **New: check-in results at a glance** |
 | [![Accounts checked when settings open, with automatic switching enabled and pool members selected](docs/assets/account-pool-demo.png)](docs/assets/account-pool-demo.png) | [![Two demo accounts checked in, showing the result summary, completion badges, and updated credits](docs/assets/checkin-demo.png)](docs/assets/checkin-demo.png) |
 
-Screenshots use demo data from the current source preview. Some features are unreleased; availability depends on the installed version. The account-pool image shows manually enabled switching and selected members; automatic switching is off by default. The message input is a development mockup. Click to view full size. Actual models, multipliers, balances, and availability depend on Doubao's response; credits are query snapshots.
+Screenshots use demo data from the current source preview. The account-pool image shows manually enabled switching and selected members; automatic switching is off by default. The message input is a development mockup. Click to view full size. Actual models, multipliers, balances, and availability depend on Doubao's response; credits are query snapshots.
 
 The check-in screenshot shows **20 demo credits** claimed per account without contacting the real check-in service. It does not represent the reward amount of an actual activity.
 
@@ -88,7 +88,7 @@ https://github.com/Jensen0925/dsh-doubao-dock.git
 
 Git installations compile locally. If the host asks you to allow build scripts, allow them in the relevant profile and retry.
 
-**Offline package:** Download `dsh-doubao-dock-0.2.2.tgz` from [GitHub Releases](https://github.com/Jensen0925/dsh-doubao-dock/releases), verify it against `SHA256SUMS` from the same release, and install it through the host's local package installation entry.
+**Offline package:** Download `dsh-doubao-dock-0.3.0.tgz` from [GitHub Releases](https://github.com/Jensen0925/dsh-doubao-dock/releases), verify it against `SHA256SUMS` from the same release, and install it through the host's local package installation entry.
 
 **Custom index:** Harness versions supporting format 1 custom plugin indexes can add this project's index under **插件 → 发现 (Plugins → Discover)**:
 
