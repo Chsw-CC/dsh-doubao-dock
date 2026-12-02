@@ -4,7 +4,7 @@
 
 ## [0.3.0] - 2026-12-02
 
-准备发布；待 npm 与 GitHub Release 完成后更新状态。
+已于 2026-12-02 发布到 npm 与 GitHub Releases。
 
 ### 新增
 
