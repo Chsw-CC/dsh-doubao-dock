@@ -205,6 +205,13 @@ First check sign-in status, Work permissions, and allowance on the Accounts tab.
 </details>
 
 <details>
+<summary>What if switching to a Doubao model fails during context compaction?</summary>
+
+Run the Harness `/compact` command or start a new conversation before switching. The configured context length is a budget advertised to Harness; you can raise it when appropriate, but this does not change Doubao's actual context capability. Harness controls compaction policy and thresholds, which this plugin cannot adjust.
+
+</details>
+
+<details>
 <summary>Where is local data stored? How do I migrate accounts?</summary>
 
 The default location is `~/.config/dsh-doubao-dock/state.json`. If `APPDATA` or `XDG_CONFIG_HOME` is set, the corresponding configuration directory is used; `DOUBAO_DOCK_HOME` can specify a separate directory. Use account export and import to migrate accounts. Backups contain unencrypted login credentials, the destination machine still needs access to Doubao, and expired sessions require signing in again.

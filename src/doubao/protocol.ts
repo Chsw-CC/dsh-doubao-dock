@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
 import type { ModelConfig, QuotaSummary } from '../types.js'
+import { DEFAULT_CONTEXT_WINDOW } from '../model-context.js'
 
 export const DOUBAO_ORIGIN = 'https://www.doubao.com'
 export const DEFAULT_BOT_ID = '7338286299411103781'
@@ -92,7 +93,7 @@ export function parseModels(payload: unknown): ModelConfig[] {
       rows.push({
         id, modelItemKey: id, name, enabled: false, mode: 'work', source: 'remote',
         // Only claim reasoning when the live menu provides its supported effort ladder.
-        contextWindow: 128000, maxTokens: 8192, images: false, reasoning: levels.length > 0, tools: true, thinking: levels.length > 0 ? 'enabled' : 'disabled',
+        contextWindow: DEFAULT_CONTEXT_WINDOW, maxTokens: 8192, images: false, reasoning: levels.length > 0, tools: true, thinking: levels.length > 0 ? 'enabled' : 'disabled',
         ...(tags.length ? { badge: tags.join(' · ') } : {}),
         ...(levels.length ? { reasoningLevels: levels.filter((level, index) => levels.findIndex(l => l.level === level.level) === index) } : {}),
       })

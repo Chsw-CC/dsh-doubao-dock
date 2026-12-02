@@ -1,6 +1,7 @@
 import { test } from 'vitest'
 import assert from 'node:assert/strict'
 import { blockState, buildWorkBody, collectText, DAILY_CHECKIN_GROUP, parseCheckinResult, parseDailyCheckin, parseFrames, parseModels, parseQuota, record } from '../src/doubao/protocol.js'
+import { DEFAULT_CONTEXT_WINDOW } from '../src/model-context.js'
 import type { ModelConfig } from '../src/types.js'
 const model: ModelConfig = { id: 'auto', modelItemKey: '9', name: '自动', mode: 'work', source: 'manual', enabled: true, contextWindow: 128000, maxTokens: 8192, images: false, reasoning: true, tools: true, thinking: 'enabled', reasoningLevels: [{ id: '3', name: '低', level: 3 }, { id: '8', name: '中', level: 8 }, { id: '5', name: '高', level: 5 }] }
 
@@ -78,6 +79,7 @@ test('model discovery exposes only work entries, literal keys and menu-order eff
   assert.equal(models[1].thinking, 'disabled')
   assert.equal(models[0].enabled, false)
   assert.equal(models[0].badge, '0.01x')
+  assert.equal(models[0].contextWindow, DEFAULT_CONTEXT_WINDOW)
 })
 
 test('model menu preserves current campaign labels and multipliers without inventing missing tags', () => {

@@ -1,4 +1,5 @@
 import type { AccountBackup, ModelConfig, DoubaoSessionSecret } from './types.js'
+import { MAX_CONTEXT_WINDOW, MIN_CONTEXT_WINDOW } from './model-context.js'
 export const ACCOUNT_IMPORT_MAX_BYTES = 2 * 1024 * 1024
 export const ACCOUNT_BACKUP_FORMAT = 'dsh-doubao-dock.accounts'
 export class InputError extends Error { readonly status = 400; readonly code = 'INVALID_INPUT' }
@@ -44,7 +45,7 @@ export function validateModels(value: unknown): ModelConfig[] {
     const item=object(raw),id=text(item.id,'模型 ID',256),modelItemKey=text(item.modelItemKey,'工作模型 Key',256)
     if(!/^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$/.test(id)||!/^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$/.test(modelItemKey))throw new InputError('模型 ID 和 Key 只能包含字母、数字及 . _ : / -')
     if(ids.has(id))throw new InputError('模型 ID 不能重复');ids.add(id)
-    const contextWindow=integer(item.contextWindow,'上下文长度',81920,128000),maxTokens=integer(item.maxTokens,'输出上限',1,8192)
+    const contextWindow=integer(item.contextWindow,'上下文长度',MIN_CONTEXT_WINDOW,MAX_CONTEXT_WINDOW),maxTokens=integer(item.maxTokens,'输出上限',1,8192)
     if(maxTokens>=contextWindow)throw new InputError('输出上限必须小于上下文长度')
     for(const key of ['enabled','images','reasoning','tools'])if(typeof item[key]!=='boolean')throw new InputError(`${key} 必须为布尔值`)
     if(!['auto','enabled','disabled'].includes(item.thinking as string))throw new InputError('思考模式无效')

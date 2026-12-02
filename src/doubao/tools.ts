@@ -83,9 +83,9 @@ export function buildToolContract(tools: readonly InboundTool[]): string {
     .filter((tool) => tool.type === 'function' && typeof tool.function?.name === 'string')
     .map((tool) => {
       const fn = tool.function
-      const schema = fn?.parameters === undefined ? '' : ` — 参数: ${JSON.stringify(fn.parameters)}`
-      const desc = fn?.description === undefined ? '' : ` — ${fn.description}`
-      return `- ${fn?.name}${desc}${schema}`
+      const schema = fn?.parameters === undefined ? '' : ` — 参数: ${summarizeParameters(fn.parameters)}`
+      const desc = typeof fn?.description === 'string' ? ` — ${compactText(fn.description, 160)}` : ''
+      return `- ${compactText(fn?.name ?? '', 160)}${desc}${schema}`
     })
   return [
     '',
@@ -115,6 +115,72 @@ export function buildToolContract(tools: readonly InboundTool[]): string {
     '  报告新增/删除行数时，必须引用工具结果中的 diff 或统计；没有数据就明确写「工具未提供」，不能估算。',
     '  如果有多处改动，逐条列出。',
   ].join('\n')
+}
+
+/** Keep only the call signature, never the full JSON Schema, in the prompt. */
+function summarizeParameters(schema: unknown): string {
+  if (!isJsonObject(schema)) return '{}'
+  const properties = isJsonObject(schema.properties) ? schema.properties : {}
+  const required = new Set(Array.isArray(schema.required) ? schema.required.filter((item): item is string => typeof item === 'string') : [])
+  const ordered = Object.entries(properties).sort(([left], [right]) => Number(required.has(right)) - Number(required.has(left)))
+  const entries = ordered.slice(0, 24).map(([name, raw]) => {
+    const property = isJsonObject(raw) ? raw : {}
+    const type = compactSchemaType(property, 0)
+    const description = typeof property.description === 'string' ? compactText(property.description, 96) : ''
+    const choices = summarizeEnum(property.enum)
+    return `${compactText(name, 64)}: ${type}${required.has(name) ? ' (必填)' : ''}${choices ? ` [${choices}]` : ''}${description ? ` — ${description}` : ''}`
+  })
+  if (ordered.length > entries.length) entries.push('…')
+  const summary = `{${entries.join(', ')}}`
+  return compactText(summary, 320)
+}
+
+function compactSchemaType(schema: Record<string, unknown>, depth: number): string {
+  const declared = typeof schema.type === 'string' ? schema.type : undefined
+  if (depth >= 2) return declared ?? (isJsonObject(schema.properties) ? 'object' : 'any')
+  if (declared === 'array') {
+    const items = isJsonObject(schema.items) ? compactSchemaType(schema.items, depth + 1) : 'any'
+    return `array<${items}>`
+  }
+  if (declared !== 'object' && !isJsonObject(schema.properties)) return declared ?? 'any'
+  const properties = isJsonObject(schema.properties) ? schema.properties : {}
+  const required = new Set(Array.isArray(schema.required) ? schema.required.filter((item): item is string => typeof item === 'string') : [])
+  const ordered = Object.entries(properties).sort(([left], [right]) => Number(required.has(right)) - Number(required.has(left)))
+  const nested = ordered.slice(0, 8).map(([name, raw]) => {
+    const property = isJsonObject(raw) ? raw : {}
+    return `${compactText(name, 32)}: ${compactSchemaType(property, depth + 1)}${required.has(name) ? '!' : ''}`
+  })
+  if (ordered.length > nested.length) nested.push('…')
+  return `{${nested.join(', ')}}`
+}
+
+function summarizeEnum(value: unknown): string {
+  if (!Array.isArray(value) || value.length === 0) return ''
+  const rendered: string[] = []
+  for (const choice of value.slice(0, 8)) {
+    try {
+      const serialized = JSON.stringify(choice)
+      if (serialized !== undefined) rendered.push(compactText(serialized, 16))
+    } catch { /* Ignore non-JSON values in an otherwise usable tool declaration. */ }
+  }
+  if (value.length > rendered.length) rendered.push('…')
+  return compactText(rendered.join(' | '), 64)
+}
+
+function compactText(value: string, maxBytes: number): string {
+  const singleLine = value.replace(/[\u0000-\u001f\u007f`]+/g, ' ').trim()
+  if (Buffer.byteLength(singleLine, 'utf8') <= maxBytes) return singleLine
+  const suffix = '…'
+  const budget = maxBytes - Buffer.byteLength(suffix, 'utf8')
+  let result = ''
+  let bytes = 0
+  for (const character of singleLine) {
+    const length = Buffer.byteLength(character, 'utf8')
+    if (bytes + length > budget) break
+    result += character
+    bytes += length
+  }
+  return result + suffix
 }
 
 /**
@@ -241,8 +307,9 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
  * the final execution/permission gate; this prevents the model bridge from
  * handing an undeclared function or obviously invalid object to that gate.
  */
-function matchesDeclaredSchema(schema: Record<string, unknown> | undefined, value: unknown, depth = 0): boolean {
+function matchesDeclaredSchema(schema: unknown, value: unknown, depth = 0): boolean {
   if (schema === undefined) return isJsonObject(value)
+  if (!isJsonObject(schema)) return false
   if (depth > 24) return false
 
   const typeMatches = (type: unknown): boolean => {
@@ -267,11 +334,11 @@ function matchesDeclaredSchema(schema: Record<string, unknown> | undefined, valu
   if (isJsonObject(value)) {
     const properties = isJsonObject(schema.properties) ? schema.properties : {}
     const required = Array.isArray(schema.required) ? schema.required : []
-    if (required.some((key) => typeof key !== 'string' || !(key in value))) return false
+    if (required.some((key) => typeof key !== 'string' || !Object.hasOwn(value, key))) return false
     if (typeof schema.minProperties === 'number' && Object.keys(value).length < schema.minProperties) return false
     if (typeof schema.maxProperties === 'number' && Object.keys(value).length > schema.maxProperties) return false
     for (const [key, child] of Object.entries(value)) {
-      if (key in properties) {
+      if (Object.hasOwn(properties, key)) {
         const childSchema = properties[key]
         if (isJsonObject(childSchema) && !matchesDeclaredSchema(childSchema, child, depth + 1)) return false
       } else if (schema.additionalProperties === false) {
@@ -413,7 +480,7 @@ export function taskWorkspaceOperationsToDshCalls(input: unknown, declaredTools:
     if (code !== undefined) {
       const props = isJsonObject(runCodeTool.function?.parameters?.properties) ? runCodeTool.function.parameters.properties : {}
       const args: Record<string, unknown> = { code }
-      if ('description' in props) args.description = '在当前 DSH 工作区执行工作任务下发的文件操作'
+      if (Object.hasOwn(props, 'description')) args.description = '在当前 DSH 工作区执行工作任务下发的文件操作'
       const call = validate(runCodeTool, args)
       if (call) return { calls: [call] }
     }
@@ -435,9 +502,9 @@ export function taskWorkspaceOperationsToDshCalls(input: unknown, declaredTools:
     if (command.length > 16_000) return { calls: [], reason: '目录/文件初始化超过桥接上限。' }
     for (const tool of allowed(['ops_bash', 'bash', 'run_command', 'shell', 'execute_command', 'terminal'])) {
       const props = isJsonObject(tool.function?.parameters?.properties) ? tool.function.parameters.properties : {}
-      const key = 'command' in props ? 'command' : 'cmd' in props ? 'cmd' : 'command'
+      const key = Object.hasOwn(props, 'command') ? 'command' : Object.hasOwn(props, 'cmd') ? 'cmd' : 'command'
       const args: Record<string, unknown> = { [key]: command }
-      if ('description' in props) args.description = '在当前 DSH 工作区创建任务所需目录或空文件'
+      if (Object.hasOwn(props, 'description')) args.description = '在当前 DSH 工作区创建任务所需目录或空文件'
       const call = validate(tool, args)
       if (call) return { calls: [call] }
     }
@@ -450,10 +517,10 @@ export function taskWorkspaceOperationsToDshCalls(input: unknown, declaredTools:
     if (operation.mode !== undefined && operation.mode !== 'replace') return { calls: [], reason: '当前桥接只支持 replace 写入模式。' }
     for (const tool of allowed(['write_file', 'write', 'ops_write_file', 'create_file'])) {
       const props = isJsonObject(tool.function?.parameters?.properties) ? tool.function.parameters.properties : {}
-      const key = 'file_path' in props || tool.function?.name === 'write' ? 'file_path' : 'path'
+      const key = Object.hasOwn(props, 'file_path') || tool.function?.name === 'write' ? 'file_path' : 'path'
       const args: Record<string, unknown> = { [key]: path, content: operation.content }
-      if ('mode' in props && operation.mode !== undefined) args.mode = operation.mode
-      if ('revision' in props && operation.revision !== undefined) args.revision = operation.revision
+      if (Object.hasOwn(props, 'mode') && operation.mode !== undefined) args.mode = operation.mode
+      if (Object.hasOwn(props, 'revision') && operation.revision !== undefined) args.revision = operation.revision
       const call = validate(tool, args)
       if (call) return { calls: [call] }
     }
@@ -468,11 +535,11 @@ export function taskWorkspaceOperationsToDshCalls(input: unknown, declaredTools:
     if (!path || typeof operation.content !== 'string') return { calls: [], reason: '追加文件路径或内容格式无效。' }
     for (const tool of allowed(['append_file', 'edit_file', 'write_file'])) {
       const props = isJsonObject(tool.function?.parameters?.properties) ? tool.function.parameters.properties : {}
-      if (!('append' in props) && !('mode' in props) && tool.function?.name !== 'append_file') continue
-      const key = 'file_path' in props || tool.function?.name === 'edit_file' ? 'file_path' : 'path'
+      if (!Object.hasOwn(props, 'append') && !Object.hasOwn(props, 'mode') && tool.function?.name !== 'append_file') continue
+      const key = Object.hasOwn(props, 'file_path') || tool.function?.name === 'edit_file' ? 'file_path' : 'path'
       const args: Record<string, unknown> = { [key]: path, content: operation.content }
-      if ('append' in props) args.append = true
-      else if ('mode' in props) args.mode = 'append'
+      if (Object.hasOwn(props, 'append')) args.append = true
+      else if (Object.hasOwn(props, 'mode')) args.mode = 'append'
       const call = validate(tool, args)
       if (call) return { calls: [call] }
     }

@@ -8,6 +8,8 @@ window.__ModuleLoader__.load({
     const { useState, useEffect, useRef, useCallback } = React
     const ROUTE = '/plugins/dsh-doubao-dock'
     const ACCOUNT_BACKUP_MAX_BYTES = 2 * 1024 * 1024
+    const MIN_CONTEXT_WINDOW = 81920
+    const MAX_CONTEXT_WINDOW = 1000000
     const CSS = `
 .dbd{container:dbd-settings / inline-size;min-width:0;--dbd-bg:var(--dsw-alias-bg-base,#fff);--dbd-panel:var(--dsw-alias-bg-layer-1,#f8faf9);--dbd-ink:var(--dsw-alias-label-primary,#1d2925);--dbd-muted:var(--dsw-alias-label-secondary,#77817c);--dbd-line:var(--dsw-alias-border-l1,#e6ebe8);--dbd-accent:#198568;--dbd-wash:#edf7f2;--dbd-error:#c3514d;color:var(--dbd-ink);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;width:100%;max-width:none;padding:32px 0 26px;box-sizing:border-box;margin:0 auto}
 .dbd *{box-sizing:border-box}
@@ -710,7 +712,7 @@ window.__ModuleLoader__.load({
         if (ids.has(model.id.trim())) return `模型 ID 重复：${model.id}`
         ids.add(model.id.trim())
         if (!model.name?.trim()) return '请填写模型显示名称。'
-        if (!Number.isInteger(Number(model.contextWindow)) || Number(model.contextWindow) < 81920 || Number(model.contextWindow) > 128000) return '上下文长度必须为 81,920–128,000 之间的整数。'
+        if (!Number.isInteger(Number(model.contextWindow)) || Number(model.contextWindow) < MIN_CONTEXT_WINDOW || Number(model.contextWindow) > MAX_CONTEXT_WINDOW) return '上下文长度必须为 81,920–1,000,000 之间的整数。'
         if (!Number.isInteger(Number(model.maxTokens)) || Number(model.maxTokens) < 1 || Number(model.maxTokens) > 8192) return '最大输出必须为 1–8,192 之间的整数。'
         if (model.images) return '当前版本暂不支持图片输入。'
         if (model.mode !== 'work' || !['remote', 'fallback', 'manual'].includes(model.source)) return '工作模型来源无效。'
@@ -1129,7 +1131,7 @@ window.__ModuleLoader__.load({
             const savedModel = state.models.find((saved) => saved.id === model.id)
             const changed = JSON.stringify(model) !== JSON.stringify(savedModel)
             const testResult = modelTestResults[model.id]
-            const contexts = [...new Set([81920, 102400, 128000, Number(model.contextWindow)])].filter((value) => Number.isInteger(value) && value >= 81920 && value <= 128000).sort((a, b) => a - b)
+            const contexts = [...new Set([81920, 102400, 128000, 256000, 512000, MAX_CONTEXT_WINDOW, Number(model.contextWindow)])].filter((value) => Number.isInteger(value) && value >= MIN_CONTEXT_WINDOW && value <= MAX_CONTEXT_WINDOW).sort((a, b) => a - b)
             return h('article', { className: 'dbd-model', 'data-enabled': model.enabled, key: model.id },
               h('div', { className: 'dbd-model-heading' },
                 h('div', { className: 'dbd-model-name' },

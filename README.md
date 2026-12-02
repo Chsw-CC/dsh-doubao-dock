@@ -203,6 +203,13 @@ https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/main/market-index.j
 </details>
 
 <details>
+<summary>切换到豆包模型时提示上下文压缩失败怎么办？</summary>
+
+先用 Harness 的 `/compact` 压缩会话，或新开会话后再切换模型。模型配置中的上下文长度是交给 Harness 的预算值；可按需调高，但这不会改变豆包服务的实际上下文能力。压缩策略和失败阈值由 Harness 决定，插件无法为其调整 headroom 或保留比例。
+
+</details>
+
+<details>
 <summary>本机数据保存在哪里？如何迁移账号？</summary>
 
 默认保存在 `~/.config/dsh-doubao-dock/state.json`；设置 `APPDATA` 或 `XDG_CONFIG_HOME` 时使用相应配置目录，`DOUBAO_DOCK_HOME` 可指定独立目录。迁移账号可使用账号页的导出与导入功能。备份含明文登录凭据，接收机器仍需能访问豆包服务；过期会话需要重新登录。

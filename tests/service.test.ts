@@ -72,6 +72,15 @@ test('catalog refresh retains a saved reasoning default only while the client st
  assert.equal(service.getModels()[0].defaultReasoningEffort,undefined)
  assert.deepEqual(service.getModels()[0].reasoningLevels,reasoningLevels)
 })
+
+test('catalog refresh preserves a large saved context budget across reloads',async t=>{
+ const{service,store}=setup(t)
+ store.saveSession(session,{userId:'large-context-user'},'大上下文账号','browser')
+ await service.dispatch('POST','/models/save',{models:[{...model,contextWindow:512000}]})
+ await service.dispatch('POST','/models/discover',{})
+ assert.equal(service.getModels()[0].contextWindow,512000)
+ assert.equal(new DockStore(store.directory).snapshot().models[0].contextWindow,512000)
+})
 test('HTTP rejects cross-site writes, malformed JSON and unsupported methods',async t=>{
  const{service}=setup(t),server=createServer((req,res)=>{void handleHttp(service,req,res)})
  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));t.onTestFinished(()=>{server.close()});const address=server.address();assert.ok(address&&typeof address==='object')

@@ -375,7 +375,6 @@ export class DoubaoClient {
   async *streamWorkChat(prompt: string, options: WorkChatOptions): AsyncGenerator<WorkStreamEvent> {
     if (!this.session.query?.device_id || !this.session.query.aid) throw new DoubaoError('工作模式缺少同次登录的请求参数。请重新登录，在打开的豆包窗口切到「工作」并手动发送一条消息。', 'IDENTITY_INCOMPLETE', 422)
     if (options.model.mode !== 'work' || !options.model.modelItemKey) throw new DoubaoError('请选择豆包工作模式模型。', 'INVALID_CONFIG', 422)
-    if (Buffer.byteLength(prompt, 'utf8') > 220_000) throw new DoubaoError('本轮上下文和工具说明超过请求大小限制，请压缩上下文或减少工具后重试。', 'CONTEXT_WINDOW_EXCEEDED', 422)
     const life = this.lifecycle(options.signal)
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
     let runtimeRoot: string | undefined
@@ -392,7 +391,17 @@ export class DoubaoClient {
         model: options.model, reasoningEffort: options.reasoningEffort, runtimeRoot,
         deviceId: this.session.query.device_id, aid: this.session.query.aid, clientEnvId: this.clientEnvId,
       })
-      const response = await this.request(PATHS.chat, body, life.signal)
+      let response: Response
+      try {
+        response = await this.request(PATHS.chat, body, life.signal)
+      } catch (error) {
+        if (error instanceof DoubaoError && error.status === 413) {
+          const promptBytes = Buffer.byteLength(prompt, 'utf8')
+          const toolCount = options.declaredTools?.length ?? 0
+          throw new DoubaoError(`豆包拒绝了本轮提示词（HTTP 413）：提示词 ${promptBytes} 字节，声明工具 ${toolCount} 个。请减少会话内容或工具后重试。`, 'CONTEXT_WINDOW_EXCEEDED', 413)
+        }
+        throw error
+      }
       if (!response.body) throw new DoubaoError('豆包未返回响应流。', 'EMPTY_RESPONSE', 502)
       reader = response.body.getReader()
       const uniqueKey = String(record(body.option)?.unique_key)

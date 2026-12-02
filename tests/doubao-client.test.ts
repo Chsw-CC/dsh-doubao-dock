@@ -202,6 +202,33 @@ test('work calls require the signed-in browser device identity before any networ
   assert.equal(count, 0)
 })
 
+test('work request does not reject prompts at the former fixed byte threshold', async () => {
+  let chatRequests = 0
+  const client = new DoubaoClient({ session, fetch: async url => {
+    if (path(url) === PATHS.ack) return finishedAck()
+    chatRequests++
+    return new Response(frame('STREAM_CHUNK', textBlock('OK')) + end)
+  } })
+  const events = await collect(client.streamWorkChat('界'.repeat(74_000), { model }))
+  assert.equal(chatRequests, 1)
+  assert.deepEqual(events.at(-1), { done: true })
+})
+
+test('upstream request-size rejection reports prompt bytes and declared tool count', async () => {
+  const client = new DoubaoClient({ session, fetch: async () => new Response('too large', { status: 413 }) })
+  await assert.rejects(collect(client.streamWorkChat('中文', {
+    model,
+    declaredTools: [
+      { type: 'function', function: { name: 'read_file' } },
+      { type: 'function', function: { name: 'write_file' } },
+    ],
+  })), (error: unknown) => error instanceof DoubaoError
+    && error.code === 'CONTEXT_WINDOW_EXCEEDED'
+    && error.status === 413
+    && error.message.includes('6 字节')
+    && error.message.includes('2 个'))
+})
+
 test('initial notify text, incremental answer, public reasoning and final split frame are all preserved', async () => {
   const chunks = [
     frame('FULL_MSG_NOTIFY', { content: { content_block: [textBlock('DO NOT ECHO THE USER')] } }),

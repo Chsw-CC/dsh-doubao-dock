@@ -52,6 +52,15 @@ test('work models retain string keys and enforce conservative byte-budget metada
  for(const models of [[model,model],[{...model,maxTokens:65536}],[{...model,contextWindow:32768}],[{...model,images:true}],[{...model,mode:'ark'}]])assert.throws(()=>validateModels(models))
 })
 
+test('large context budgets validate and persist across store reloads',t=>{
+ const dir=scratch(t),store=new DockStore(dir)
+ const configured=validateModels([{...model,contextWindow:512000}])
+ store.mutate(d=>{d.models=configured})
+ assert.equal(new DockStore(dir).snapshot().models[0].contextWindow,512000)
+ assert.equal(validateModels([{...model,contextWindow:1_000_000}])[0].contextWindow,1_000_000)
+ assert.throws(()=>validateModels([{...model,contextWindow:1_000_001}]))
+})
+
 test('upstream campaign labels survive model validation, save and reload',t=>{
  const dir=scratch(t),store=new DockStore(dir)
  const configured=validateModels([{...model,badge:'新上线 · 限时优惠 0.01x'}])
