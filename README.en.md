@@ -118,9 +118,9 @@ For fallback across accounts, turn on **自动切换 (Automatic switching)** und
 
 ### Account pool and automatic switching
 
-Use **账号 (Accounts)** to add, rename, switch, or remove accounts, and check sign-in status and available allowance. Browser sign-in uses a separate Chrome / Edge profile without reading or modifying your existing browser or Doubao client profiles. Signing in to the same user again updates the existing session.
+Use **账号 (Accounts)** to add, rename, switch, or remove accounts, and check sign-in status, available allowance, and today's check-in status. Browser sign-in uses a separate Chrome / Edge profile without reading or modifying your existing browser or Doubao client profiles. Signing in to the same user again updates the existing session. Adding, signing in again, or successfully importing an account automatically runs one check and updates its account row.
 
-When you open plugin settings with saved accounts and no sign-in in progress, the plugin runs a read-only check only for accounts that have never been checked or whose last check was at least 24 hours ago, updating sign-in status and attempting to refresh balances. Results are saved locally per account, so reopening settings or restarting the plugin does not reset the interval. Switching tabs or refreshing state in the background does not repeat the check. You can choose **检查全部账号 (Check all accounts)** at any time to check manually; signing in again or importing a session makes that account due for another check. Authentication failures from actual model requests also update the corresponding account's status directly. Account checks do not trigger check-in or send model conversations.
+When you open plugin settings with saved accounts and no sign-in in progress, the plugin runs a read-only check for accounts that have never been checked or whose last check was at least 24 hours ago, updating sign-in status and attempting to refresh balances. It separately queries missing check-in status for today, using Beijing time. Account rows distinguish **今日已签 (Checked in today)**, **今日未签 (Not checked in today)**, **暂无活动 (No activity)**, and **签到查询失败 (Query failed)**; unqueried status appears as **待检查 (Awaiting check)**. Results are saved locally per account, so reopening settings or restarting the plugin does not reset the interval. Switching tabs or refreshing state in the background does not repeat the check. You can choose **检查全部账号 (Check all accounts)** at any time to check manually. Authentication failures from actual model requests also update the corresponding account's status directly. Check-in queries read the official activity page in a disposable headless Chrome / Edge session, without claiming rewards or sending model conversations.
 
 **Automatic switching is off by default.** While off, requests use the manually selected current account. While on, new conversation requests use only selected pool members: the current account takes priority if it is a member; otherwise, the plugin chooses an available member in account-list order. Keep at least one member selected. Newly added or imported accounts stay outside the pool until selected.
 
@@ -183,7 +183,7 @@ Records preserve account-name snapshots after an account is renamed or removed. 
 - **Unavailable:** Image input, image generation, Doubao client CUA, and cloud computers.
 - **Account pool:** Automatic switching requires opting in. It tries another selected account only for explicit account allowance or rate-limit errors before any upstream progress is observed.
 - **Check-in:** Manual claims and opt-in automatic check-in cover all saved accounts. Automatic check-in requires the host to be running. Check the official page before retrying an unconfirmed result or responding to a verification requirement.
-- **Locally stored sessions:** Session files and account backups are unencrypted. See [Security](SECURITY.md) for permissions and data handling boundaries.
+- **Locally stored login credentials:** Login-session files and account backups are unencrypted; conversation requests are sent to Doubao and create cloud conversations. See [Security](SECURITY.md) for permissions and data handling boundaries.
 
 The Doubao Work protocol is not a stable public API. Upstream changes may affect sign-in or model calls. A listed model does not guarantee account access, and balances and multipliers are not a live bill. Use accounts you own or are authorized to access.
 
@@ -204,9 +204,27 @@ This plugin uses a Doubao Work login session, rather than a Volcengine Ark API k
 </details>
 
 <details>
+<summary>Why do conversations appear in the Doubao client? Can I disable syncing?</summary>
+
+Normal model requests create cloud conversations under the Doubao account, which may appear in official clients signed into that account. There is currently no verified option to disable history storage for Work mode.
+
+Automatic title requests explicitly marked by Harness produce a short title locally from the first user message; updates keep the existing title. They no longer create an extra cloud conversation for the title. Normal conversation requests still create cloud conversations.
+
+</details>
+
+<details>
 <summary>What if a session expires, allowance runs out, or a model request fails?</summary>
 
 First check sign-in status, Work permissions, and allowance on the Accounts tab. If the session expires or verification is required, add the account again and complete sign-in or verification in the separate browser. If allowance runs out, switch manually, or enable automatic switching and select accounts with available allowance. Automatic switching does not replay responses already in progress or handle expired sessions and network errors. If the problem persists, check Diagnostics and include redacted information in your report.
+
+</details>
+
+<details>
+<summary>Why does switching an existing conversation to Doubao return 710020202 / common invalid param?</summary>
+
+If a new conversation works, run the Harness `/compact` command in the existing conversation, or start a new one and retry. Initial requests and context resets combine the system prompt, message history, and tool descriptions into one Work message. Ordinary conversations reuse their cloud thread and send only new content when the confirmed history prefix matches. Model context budgets and billion-context settings do not raise Doubao's message size limit.
+
+After an upstream rejection, the current source uses the error and the complete prompt's UTF-8 byte count to distinguish oversized requests from other invalid parameters. The error shows the byte count, tool count, and recovery advice. Code `710020202` can also indicate other parameter problems, so the code alone does not establish context overflow. See the [implementation notes (Chinese)](docs/IMPLEMENTATION.md#旧会话请求拒绝诊断2026-12-03).
 
 </details>
 
@@ -220,7 +238,7 @@ Run the Harness `/compact` command or start a new conversation before switching.
 <details>
 <summary>Where is local data stored? How do I migrate accounts?</summary>
 
-The default location is `~/.config/dsh-doubao-dock/state.json`. If `APPDATA` or `XDG_CONFIG_HOME` is set, the corresponding configuration directory is used; `DOUBAO_DOCK_HOME` can specify a separate directory. Use account export and import to migrate accounts. Backups contain unencrypted login credentials, the destination machine still needs access to Doubao, and expired sessions require signing in again.
+The default location is `~/.config/dsh-doubao-dock/state.json`. If `APPDATA` or `XDG_CONFIG_HOME` is set, the corresponding configuration directory is used; `DOUBAO_DOCK_HOME` can specify a separate directory. The neighboring `conversation-bindings.json` stores account ownership, cloud cursors, and context hashes for continuation, without cookies or message bodies. Use account export and import to migrate accounts; account backups exclude conversation bindings. Backups contain unencrypted login credentials, the destination machine still needs access to Doubao, and expired sessions require signing in again.
 
 </details>
 

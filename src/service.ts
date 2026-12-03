@@ -2,17 +2,18 @@ import { randomUUID } from 'node:crypto'
 import { DockStore } from './store.js'
 import { createAccountPool } from './account-pool.js'
 import { BrowserLoginManager, AuthError, type BrowserLoginOptions } from './auth.js'
-import { CheckinRequestError, DoubaoClient } from './doubao/client.js'
-import { checkinWithBrowser } from './doubao/browser-checkin.js'
+import { CheckinRequestError, DoubaoClient, WorkRequestError, WorkRiskDiagnosticError, WorkTimeoutError, formatWorkRequestError, formatWorkRiskDiagnostics, formatWorkTimeoutError } from './doubao/client.js'
+import { checkinWithBrowser, getCheckinStatusWithBrowser } from './doubao/browser-checkin.js'
 import { ACCOUNT_BACKUP_FORMAT, ACCOUNT_IMPORT_MAX_BYTES, InputError, object, text, validateAccountBackup, validateModels } from './validation.js'
-import type { Account, AccountBackup, ActivityItem, ActivityMetadata, CheckinStatus, Health, ModelConfig, QuotaSummary, VerifiedAccountImport } from './types.js'
+import type { Account, AccountBackup, ActivityItem, ActivityMetadata, CheckinCheck, CheckinStatus, Health, ModelConfig, QuotaSummary, SessionIdentity, VerifiedAccountImport } from './types.js'
 export const VERSION='0.4.0'
 export const ROUTE_PREFIX='/plugins/dsh-doubao-dock'
 export const CHECKIN_TIMEZONE='Asia/Shanghai'
 export const ACCOUNT_CHECK_INTERVAL_MS=24*60*60*1000
 export function checkinDate(now=Date.now()):string{return new Date(now+8*60*60*1000).toISOString().slice(0,10)}
 const CHECKIN_MANUAL_REVIEW_CODES=new Set(['SESSION_EXPIRED','RISK_CONTROL','IDENTITY_INCOMPLETE','IDENTITY_UNCONFIRMED','ACCOUNT_CHANGED','CHECKIN_UNCONFIRMED','CHECKIN_REWARD_FAILED','CHECKIN_PAGE_CHANGED','CHECKIN_BUTTON_UNCONFIRMED','BROWSER_PROTOCOL','BROWSER_CLOSED','BROWSER_CLEANUP_FAILED'])
-function autoCheckinDue(previous:CheckinStatus|undefined,now=Date.now()):boolean{
+function autoCheckinDue(previous:CheckinStatus|undefined,now=Date.now(),observation?:CheckinCheck):boolean{
+  if(observation?.date===checkinDate(now)&&(observation.status==='already'||observation.status==='unavailable'))return false
   if(!previous||previous.date!==checkinDate(now))return true
   return previous.status==='error'&&!CHECKIN_MANUAL_REVIEW_CODES.has(previous.code??'')&&(previous.attempts??1)<3&&now-Date.parse(previous.checkedAt)>=60*60*1000
 }
@@ -21,6 +22,9 @@ type AccountImportResult={index:number;label:string;ok:true}|{index:number;label
 export class HttpError extends Error {constructor(readonly status:number,message:string,readonly code='REQUEST_FAILED'){super(message)}}
 export function publicError(error:unknown):{status:number;error:string;code:string}{
   if(error instanceof InputError||error instanceof HttpError||error instanceof AuthError)return{status:error.status,error:error.message,code:error.code}
+  if(error instanceof WorkRequestError)return{status:error.status??400,error:formatWorkRequestError(error),code:error.code}
+  if(error instanceof WorkRiskDiagnosticError)return{status:error.status??429,error:`${error.message} ${formatWorkRiskDiagnostics(error)}`,code:error.code}
+  if(error instanceof WorkTimeoutError)return{status:504,error:formatWorkTimeoutError(error),code:'TIMEOUT'}
   const e=error as {status?:number;code?:string|number;name?:string}
   if(e?.status===401||(e?.status===403&&e?.code==='AUTH')||['SESSION_EXPIRED','NOT_LOGGED_IN','UNAUTHORIZED','AUTH_EXPIRED'].includes(String(e?.code)))return{status:401,error:'豆包未接受当前登录会话，请重新登录并完成页面验证。',code:'SESSION_EXPIRED'}
   if(['RISK_CONTROL','RISK_CHALLENGE','710022004'].includes(String(e?.code)))return{status:429,error:'豆包要求验证或暂时限制了请求。请重新登录，并在豆包页面手动完成验证后再试。',code:'RISK_CONTROL'}
@@ -49,6 +53,8 @@ export interface ServiceOptions {
   preview?:boolean
   /** @internal Browser transport injection for deterministic offline tests. */
   checkinBrowser?:typeof checkinWithBrowser
+  /** @internal Read-only browser transport injection for deterministic offline tests. */
+  checkinStatusBrowser?:typeof getCheckinStatusWithBrowser
   /** @internal Use an injected client for offline check-in tests; never read from host config. */
   checkinForTests?:boolean
 }
@@ -64,7 +70,7 @@ export class DockService {
   private pendingLabel:string|undefined
   private sessionSource:Account['source']='browser'
   private accountImportPending=false
-  private readonly accountCheckPending=new Map<string,{session:string;operation:Promise<Health>}>()
+  private readonly accountCheckPending=new Map<string,{session:string;operation:Promise<Health>;controller:AbortController}>()
   private readonly accountAuthFailures=new Map<string,number>()
   private readonly checkinPending=new Map<string,{session:string;operation:Promise<CheckinStatus>;controller:AbortController;source:'manual'|'auto'}>()
   private readonly recordedCheckinClaims=new WeakSet<CheckinStatus>()
@@ -84,6 +90,7 @@ export class DockService {
       const saved=this.store.saveSession(secret,identity,this.pendingLabel,this.sessionSource),account=this.store.account(saved.id)
       this.accountPool.clear()
       this.record('account.login','success',{category:'account',source:'manual',...this.accountActivity(account)});this.notify()
+      if(account)this.checkAddedAccount(account)
       void this.refreshModels().catch(error=>{this.recordError('models.discover',error,{category:'model',source:'auto',...this.accountActivity(account)})})
       void this.runAutoCheckin().catch(error=>{this.recordError('checkin.auto',error,{category:'checkin',source:'auto'})})
     }}
@@ -133,7 +140,7 @@ export class DockService {
   }
   private assertLoginIdle(){if(this.disposed)throw new HttpError(409,'插件已停用，请重新启用后登录。','DISPOSED');if(this.accountImportPending)throw new HttpError(409,'账号导入进行中，请稍后再试。','IMPORT_BUSY');if(['starting','waiting'].includes(this.login.status().state))throw new HttpError(409,'请先完成或取消当前登录。','LOGIN_BUSY')}
   private notify(){if(this.disposed)return;try{this.options.onModelsUpdated?.()}catch{/* The persisted catalog remains authoritative. */}}
-  state(){const s=this.store.snapshot();return{ok:true,version:VERSION,provider:'doubao',accounts:this.store.publicAccounts(),activeAccountId:s.activeAccountId,autoSwitch:s.autoSwitch,accountPoolIds:s.accountPoolIds,lastAccountSwitch:this.accountPool.lastSwitch,models:s.models,activities:s.activities,quotas:s.quota,checkinEnabled:this.checkinEnabled,autoCheckin:s.autoCheckin,checkinTimezone:CHECKIN_TIMEZONE,configDir:this.store.directory,login:this.login.status(),...(this.options.preview?{preview:true}:{})}}
+  state(){const s=this.store.snapshot();return{ok:true,version:VERSION,provider:'doubao',accounts:this.store.publicAccounts(),accountCheckingIds:[...this.accountCheckPending.keys()],activeAccountId:s.activeAccountId,autoSwitch:s.autoSwitch,accountPoolIds:s.accountPoolIds,lastAccountSwitch:this.accountPool.lastSwitch,models:s.models,activities:s.activities,quotas:s.quota,checkinEnabled:this.checkinEnabled,autoCheckin:s.autoCheckin,checkinTimezone:CHECKIN_TIMEZONE,configDir:this.store.directory,login:this.login.status(),...(this.options.preview?{preview:true}:{})}}
   diagnostics(){const s=this.store.snapshot();return{ok:true,report:{plugin:'dsh-doubao-dock',version:VERSION,provider:'doubao',connection:'doubao-work-session',runtime:process.version,platform:process.platform,accountCount:s.accounts.length,autoSwitch:s.autoSwitch,accountPoolCount:s.accountPoolIds.length,credentialSource:this.getAccount()?'local-session':'none',modelCount:s.models.length,enabledModelCount:s.models.filter(m=>m.enabled).length,catalogSource:[...new Set(s.models.map(m=>m.source))],loginState:this.login.status().state,storage:'local-owner-only-file-not-encrypted',toolExecution:'harness-declared-tools-only',preview:Boolean(this.options.preview)}}}
   private exportAccounts(id:unknown):{ok:true;backup:AccountBackup}{
     if(this.disposed)throw new HttpError(409,'插件已停用。','DISPOSED')
@@ -173,12 +180,14 @@ export class DockService {
       if(this.disposed)throw new HttpError(409,'插件已停用，未导入账号。','DISPOSED')
       if(['starting','waiting'].includes(this.login.status().state))throw new HttpError(409,'登录状态已变化，未导入账号，请完成或取消登录后重试。','LOGIN_BUSY')
       const committed=this.store.importAccounts(verified.filter((entry):entry is VerifiedAccountImport=>Boolean(entry)))
-      for(const id of committed.changedSessionIds)this.checkinPending.get(id)?.controller.abort()
+      for(const id of committed.changedSessionIds){this.checkinPending.get(id)?.controller.abort();this.accountCheckPending.get(id)?.controller.abort()}
       if(committed.added||committed.updated){this.accountPool.clear();this.notify()}
+      const importedIds=new Set(verified.flatMap(entry=>entry?[entry.identity.userId]:[]))
+      for(const account of this.store.snapshot().accounts)if(importedIds.has(account.identity?.userId??''))this.checkAddedAccount(account)
       return{...this.state(),added:committed.added,updated:committed.updated,failed:results.filter(result=>!result.ok).length,results}
     }finally{this.accountImportPending=false}
   }
-  async dispose(){this.disposed=true;clearInterval(this.checkinTimer);for(const pending of this.checkinPending.values())pending.controller.abort();await this.login.cancel()}
+  async dispose(){this.disposed=true;clearInterval(this.checkinTimer);for(const pending of this.checkinPending.values())pending.controller.abort();for(const pending of this.accountCheckPending.values())pending.controller.abort();await this.login.cancel()}
   private async refreshModels(){
     const account=this.requireAccount(),rows=await this.client(account).listModels()
     const current=this.getAccount();if(this.disposed||current?.id!==account.id||current.session.cookie!==account.session.cookie||current.session.capturedAt!==account.session.capturedAt)throw new HttpError(409,'账号已切换或会话已更新，请重新刷新当前账号的模型。','ACCOUNT_CHANGED')
@@ -251,6 +260,8 @@ export class DockService {
     }
     const previous=this.store.snapshot().checkins[account.id],date=checkinDate()
     if(previous?.date===date&&(previous.status==='success'||previous.status==='already'))return{...previous,status:'already',message:'今日已签到（本机记录）。'}
+    const observation=this.store.snapshot().checkinChecks[account.id]
+    if(observation?.date===date&&observation.status==='already')return{date,checkedAt:observation.checkedAt,status:'already',message:'官方活动已确认今日签到。'}
     const controller=new AbortController(),operation=this.performCheckin(account,date,previous,controller.signal)
     const entry={session,operation,controller,source}
     this.checkinPending.set(account.id,entry)
@@ -318,7 +329,8 @@ export class DockService {
         const account=accounts[index]
         if(source==='auto'){
           if(this.disposed||generation!==this.checkinGeneration||!this.store.snapshot().autoCheckin||this.accountImportPending||['starting','waiting'].includes(this.login.status().state))return
-          if(!autoCheckinDue(this.store.snapshot().checkins[account.id]))continue
+          const current=this.store.snapshot()
+          if(!autoCheckinDue(current.checkins[account.id],Date.now(),current.checkinChecks[account.id]))continue
         }
         try{results[index]={accountId:account.id,ok:true,checkin:await this.checkinAccount(account,source)}}
         catch(error){const safe=publicError(error);results[index]={accountId:account.id,ok:false,error:safe.error,code:safe.code}}
@@ -336,7 +348,7 @@ export class DockService {
     if(this.autoCheckinRun)return this.autoCheckinRun
     const run=async()=>{
       const snapshot=this.store.snapshot(),now=Date.now()
-      const accounts=snapshot.accounts.filter(account=>autoCheckinDue(snapshot.checkins[account.id],now))
+      const accounts=snapshot.accounts.filter(account=>autoCheckinDue(snapshot.checkins[account.id],now,snapshot.checkinChecks[account.id]))
       await this.checkinBatch(accounts,'auto')
     }
     const pending=run();this.autoCheckinRun=pending
@@ -350,27 +362,66 @@ export class DockService {
     const errors=Object.fromEntries(results.flatMap(result=>result.ok?[]:[[result.accountId,result.error]]))
     return{...this.state(),succeeded:results.length-failed-skipped,failed,skipped,results,errors}
   }
-  private async checkAccount(account:Account,automatic=false):Promise<Health>{
+  private checkAddedAccount(account:Account):void{
+    this.accountCheckPending.get(account.id)?.controller.abort()
+    // Login and backup import have just verified this identity; only the new
+    // account's remaining read-only checks run in the background.
+    void this.checkAccount(account,true,account.identity).catch(()=>{/* Removed or renewed accounts discard their obsolete results. */})
+  }
+  private async checkAccount(account:Account,automatic=false,verifiedIdentity?:SessionIdentity):Promise<Health>{
     if(this.disposed)throw new HttpError(409,'插件已停用。','DISPOSED')
     if(!this.sameSession(account))throw new HttpError(409,'账号已移除或会话已更新，请重试。','ACCOUNT_CHANGED')
     const session=JSON.stringify(account.session),pending=this.accountCheckPending.get(account.id)
-    if(pending?.session===session)return pending.operation
-    const health=this.store.snapshot().health[account.id],age=Date.now()-Date.parse(health?.checkedAt??'')
-    if(automatic&&health&&health.state!=='unknown'&&age>=0&&age<ACCOUNT_CHECK_INTERVAL_MS)return health
-    const operation=this.performAccountCheck(account,automatic),entry={session,operation}
+    if(pending?.session===session&&!pending.controller.signal.aborted)return pending.operation
+    pending?.controller.abort()
+    const snapshot=this.store.snapshot(),health=snapshot.health[account.id],age=Date.now()-Date.parse(health?.checkedAt??'')
+    const cached=automatic&&health&&health.state!=='unknown'&&age>=0&&age<ACCOUNT_CHECK_INTERVAL_MS?health:undefined
+    const observation=snapshot.checkinChecks[account.id],claim=snapshot.checkins[account.id],today=checkinDate()
+    if(cached&&(observation?.date===today||(claim?.date===today&&(claim.status==='success'||claim.status==='already'))))return cached
+    const controller=new AbortController(),operation=this.performAccountCheck(account,automatic,controller.signal,cached,verifiedIdentity),entry={session,operation,controller}
     this.accountCheckPending.set(account.id,entry)
     try{return await operation}finally{if(this.accountCheckPending.get(account.id)===entry)this.accountCheckPending.delete(account.id)}
   }
-  private async performAccountCheck(account:Account,automatic=false):Promise<Health>{
-    const started=Date.now(),authFailures=this.accountAuthFailures.get(account.id);let health:Health,errorCode:string|undefined
-    const assertCurrent=()=>{if(this.disposed)throw new HttpError(409,'插件已停用。','DISPOSED');if(!this.sameSession(account))throw new HttpError(409,'账号已移除或会话已更新，请重试。','ACCOUNT_CHANGED')}
+  private async observeCheckin(account:Account,signal:AbortSignal):Promise<CheckinCheck>{
+    const previous=this.checkinBrowserRun
+    let release!:()=>void
+    this.checkinBrowserRun=new Promise<void>(resolve=>{release=resolve})
+    try{
+      await previous
+      this.assertCheckinSession(account);signal.throwIfAborted()
+      // A query failure never changes a claim's attempts or review barrier.
+      const date=checkinDate()
+      try{
+        const result=await(this.options.checkinStatusBrowser??getCheckinStatusWithBrowser)({session:account.session,expectedUserId:account.identity?.userId,directory:this.store.directory,signal})
+        this.assertCheckinSession(account);signal.throwIfAborted()
+        return{date,checkedAt:new Date().toISOString(),status:result.status,message:result.message??(result.status==='already'?'官方活动已确认今日签到。':result.status==='pending'?'今日尚未签到。':'当前账号暂无可领取的签到活动。')}
+      }catch(error){
+        this.assertCheckinSession(account);signal.throwIfAborted()
+        const safe=publicError(error)
+        this.reportAccountError(account,error)
+        return{date,checkedAt:new Date().toISOString(),status:'error',message:safe.error,code:safe.code}
+      }
+    }finally{release()}
+  }
+  private async performAccountCheck(account:Account,automatic:boolean,signal:AbortSignal,cached?:Health,verifiedIdentity?:SessionIdentity):Promise<Health>{
+    const started=Date.now(),authFailures=this.accountAuthFailures.get(account.id);let health:Health|undefined=cached,errorCode:string|undefined,identity=account.identity
+    const assertCurrent=()=>{if(this.disposed)throw new HttpError(409,'插件已停用。','DISPOSED');if(!this.sameSession(account)||signal.aborted)throw new HttpError(409,'账号已移除或会话已更新，请重试。','ACCOUNT_CHANGED')}
     assertCurrent()
-    try{const identity=await this.client(account).getIdentity();assertCurrent();health={state:'available',checkedAt:new Date().toISOString(),latencyMs:Date.now()-started,message:'登录验证成功（只读检查）'};this.store.mutate(d=>{const row=d.accounts.find(a=>a.id===account.id);if(row)row.identity=identity});try{await this.quota(account)}catch{/* Quota is independently optional. */}}
-    catch(error){const safe=publicError(error);errorCode=safe.code;health={state:safe.code==='SESSION_EXPIRED'?'credentials':safe.status===429?'rate_limited':safe.code==='TIMEOUT'?'network':'error',checkedAt:new Date().toISOString(),message:safe.error}}
+    if(!health){
+      try{identity=verifiedIdentity??await this.client(account).getIdentity();assertCurrent();health={state:'available',checkedAt:new Date().toISOString(),latencyMs:Date.now()-started,message:'登录验证成功（只读检查）'};this.store.mutate(d=>{const row=d.accounts.find(a=>a.id===account.id);if(row)row.identity=identity});try{await this.quota(account)}catch{/* Quota is independently optional. */}}
+      catch(error){const safe=publicError(error);errorCode=safe.code;health={state:safe.code==='SESSION_EXPIRED'?'credentials':safe.status===429?'rate_limited':safe.code==='TIMEOUT'?'network':'error',checkedAt:new Date().toISOString(),message:safe.error}}
+    }
+    assertCurrent()
+    if(this.accountAuthFailures.get(account.id)!==authFailures){const current=this.store.snapshot().health[account.id];if(current?.state==='credentials'){health=current;errorCode='SESSION_EXPIRED'}}
+    let observation:CheckinCheck
+    if(health.state==='available'&&this.accountAuthFailures.get(account.id)===authFailures)observation=await this.observeCheckin({...account,identity},signal)
+    else observation={date:checkinDate(),checkedAt:new Date().toISOString(),status:'error',message:health.message??'请先检查账号登录状态。',code:errorCode??({credentials:'SESSION_EXPIRED',rate_limited:'RATE_LIMITED',network:'TIMEOUT'}as Partial<Record<Health['state'],string>>)[health.state]??'ACCOUNT_UNAVAILABLE'}
     assertCurrent()
     // A real request's newer authentication failure takes precedence over this probe.
     if(this.accountAuthFailures.get(account.id)!==authFailures){const current=this.store.snapshot().health[account.id];if(current?.state==='credentials'){health=current;errorCode='SESSION_EXPIRED'}}
-    this.store.mutate(d=>{if(d.accounts.some(a=>a.id===account.id))d.health[account.id]=health});this.record('connection.check',health.state==='available'?'success':'error',{category:'connection',source:automatic?'auto':'manual',...this.accountActivity(account),detail:health.message,errorCode:health.state==='available'?undefined:errorCode,durationMs:health.latencyMs});return health
+    this.store.mutate(d=>{d.health[account.id]=health;d.checkinChecks[account.id]=observation})
+    const failed=health.state!=='available'||observation.status==='error'
+    this.record('connection.check',failed?'error':'success',{category:'connection',source:automatic?'auto':'manual',...this.accountActivity(account),detail:[health.message,observation.message].filter(Boolean).join(' · '),errorCode:health.state==='available'?observation.code:errorCode,outcome:health.state==='available'&&failed?'partial':failed?'error':'success',durationMs:health.latencyMs});return health
   }
   async dispatch(method:string,path:string,body:unknown={}):Promise<Record<string,unknown>>{
     if(method==='GET'&&path==='/state')return this.state()
@@ -410,8 +461,8 @@ export class DockService {
         this.record('account.switchsettings','success',{category:'account',source:'manual',detail:enabled?'已开启自动选择，参与账号 '+ids.length+' 个。':'已关闭账号自动选择。'});return this.state()
       }
       case'/accounts/activate':{const id=text(value.id,'账号 ID'),account=this.store.account(id);if(!account)throw new InputError('账号不存在');this.store.mutate(d=>{d.activeAccountId=id});this.accountPool.clear(id);this.record('account.activate','success',{category:'account',source:'manual',...this.accountActivity(account)});this.notify();return{ok:true}}
-      case'/accounts/remove':{const id=text(value.id,'账号 ID'),account=this.store.account(id);if(!account)throw new InputError('账号不存在');this.store.mutate(d=>{d.accounts=d.accounts.filter(a=>a.id!==id);delete d.health[id];delete d.quota[id];delete d.checkins[id];d.accountPoolIds=d.accountPoolIds.filter(member=>member!==id);if(!d.accountPoolIds.length)d.autoSwitch=false;if(d.activeAccountId===id)d.activeAccountId=d.accounts[0]?.id??null});this.accountPool.clear(id);this.accountAuthFailures.delete(id);this.checkinPending.get(id)?.controller.abort();this.record('account.remove','success',{category:'account',source:'manual',...this.accountActivity(account)});this.notify();return{ok:true}}
-      case'/accounts/check':{if(value.automatic!==undefined&&typeof value.automatic!=='boolean')throw new InputError('自动检查标记必须为布尔值');const automatic=value.automatic===true;if(value.id!==undefined){const id=text(value.id,'账号 ID'),a=this.store.account(id);if(!a)throw new InputError('账号不存在');return{ok:true,id,health:await this.checkAccount(a,automatic)}}const accounts=this.store.snapshot().accounts;if(!accounts.length)throw new InputError('请先登录豆包账号');const checks=[];for(const a of accounts)checks.push({id:a.id,health:await this.checkAccount(a,automatic)});return{ok:true,checks}}
+      case'/accounts/remove':{const id=text(value.id,'账号 ID'),account=this.store.account(id);if(!account)throw new InputError('账号不存在');this.store.mutate(d=>{d.accounts=d.accounts.filter(a=>a.id!==id);delete d.health[id];delete d.quota[id];delete d.checkins[id];delete d.checkinChecks[id];d.accountPoolIds=d.accountPoolIds.filter(member=>member!==id);if(!d.accountPoolIds.length)d.autoSwitch=false;if(d.activeAccountId===id)d.activeAccountId=d.accounts[0]?.id??null});this.accountPool.clear(id);this.accountAuthFailures.delete(id);this.checkinPending.get(id)?.controller.abort();this.accountCheckPending.get(id)?.controller.abort();this.record('account.remove','success',{category:'account',source:'manual',...this.accountActivity(account)});this.notify();return{ok:true}}
+      case'/accounts/check':{if(value.automatic!==undefined&&typeof value.automatic!=='boolean')throw new InputError('自动检查标记必须为布尔值');const automatic=value.automatic===true;if(value.id!==undefined){const id=text(value.id,'账号 ID'),a=this.store.account(id);if(!a)throw new InputError('账号不存在');return{ok:true,id,health:await this.checkAccount(a,automatic),checkinCheck:this.store.snapshot().checkinChecks[id]}}const accounts=this.store.snapshot().accounts;if(!accounts.length)throw new InputError('请先登录豆包账号');const checks=[];for(const a of accounts)checks.push({id:a.id,health:await this.checkAccount(a,automatic),checkinCheck:this.store.snapshot().checkinChecks[a.id]});return{ok:true,checks}}
       case'/quota/refresh':{const account=this.getAccount();try{const result=await this.currentQuota(true);this.record('quota.refresh','success',{category:'quota',source:'manual',...this.accountActivity(account)});return result}catch(error){this.recordError('quota.refresh',error,{category:'quota',source:'manual',...this.accountActivity(account)});throw error}}
       case'/quotas/refresh':return this.refreshAllQuotas()
       case'/checkin':{const account=value.id===undefined?this.requireAccount():this.store.account(text(value.id,'账号 ID'));if(!account)throw new InputError('账号不存在');try{const checkin=await this.checkinAccount(account,'manual');this.recordCheckinResults([account],[{accountId:account.id,ok:true,checkin}],'manual');return{...this.state(),checkin}}catch(error){const safe=publicError(error);this.recordCheckinResults([account],[{accountId:account.id,ok:false,error:safe.error,code:safe.code}],'manual');throw error}}

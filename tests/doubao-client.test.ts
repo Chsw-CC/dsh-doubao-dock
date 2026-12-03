@@ -1,9 +1,9 @@
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { CheckinRequestError, DoubaoClient, DoubaoError, type WorkStreamEvent } from '../src/doubao/client.js'
+import { CheckinRequestError, DOUBAO_PROMPT_MAX_BYTES, DoubaoClient, DoubaoError, WorkRequestError, WorkRiskDiagnosticError, formatWorkRequestError, formatWorkRiskDiagnostics, type WorkStreamEvent } from '../src/doubao/client.js'
 import { DAILY_CHECKIN_GROUP, PATHS, record } from '../src/doubao/protocol.js'
 import type { DoubaoSessionSecret, ModelConfig } from '../src/types.js'
 const session: DoubaoSessionSecret = { cookie: 'sessionid=private-session; msToken=private-ms-token', userAgent: 'Own Browser/1', referer: 'https://www.doubao.com/chat/', secChUa: '"Chromium";v="147"', query: { aid: 'own-aid', device_id: 'own-device', fp: 'own-fp' }, capturedAt: '2026-11-28' }
@@ -16,6 +16,10 @@ const finishedAck = (): Response => Response.json({ code: 0, data: { msgs: [{ bo
 const path = (url: string | URL | Request): string => new URL(String(url)).pathname
 const checkinDetail = (checkedInToday: boolean, extra: Record<string, unknown> = {}): unknown => ({ code: 0, data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [{ campaign_code: 'daily_signin', campaign_group_code: DAILY_CHECKIN_GROUP, daily_checkin: { checked_in_today: checkedInToday, ...extra } }] } })
 const checkinSession: DoubaoSessionSecret = { ...session, query: { ...session.query, runtime_version: 'own-runtime' } }
+const pendingUntilAbort = (signal: AbortSignal | null | undefined, onAbort: () => void = () => {}): Promise<Response> => new Promise((_resolve, reject) => {
+  const abort = (): void => { onAbort(); reject(signal?.reason ?? new DOMException('aborted', 'AbortError')) }
+  if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true })
+})
 
 test('identity lookups preserve string user IDs and normalize safe numeric account IDs', async () => {
   for (const field of ['user_id_str', 'user_id', 'uid']) {
@@ -222,11 +226,98 @@ test('upstream request-size rejection reports prompt bytes and declared tool cou
       { type: 'function', function: { name: 'read_file' } },
       { type: 'function', function: { name: 'write_file' } },
     ],
-  })), (error: unknown) => error instanceof DoubaoError
+  })), (error: unknown) => error instanceof WorkRequestError
     && error.code === 'CONTEXT_WINDOW_EXCEEDED'
     && error.status === 413
+    && error.promptBytes === 6
+    && error.toolCount === 2
     && error.message.includes('6 字节')
-    && error.message.includes('2 个'))
+    && error.message.includes('2 个')
+    && error.message.includes('/compact'))
+})
+
+test.each(['a', '中', '😀'])('invalid-parameter rejection uses the exact UTF-8 boundary for %s without changing the prompt', async character => {
+  for (const bytes of [DOUBAO_PROMPT_MAX_BYTES, DOUBAO_PROMPT_MAX_BYTES + 1]) {
+    const unitBytes = Buffer.byteLength(character, 'utf8')
+    const prompt = character.repeat(Math.floor(bytes / unitBytes)) + 'a'.repeat(bytes % unitBytes)
+    let requests = 0
+    const client = new DoubaoClient({ session, fetch: async (url, init) => {
+      if (path(url).endsWith('/ack')) return finishedAck()
+      requests++
+      const body = JSON.parse(String(init?.body))
+      assert.equal(body.messages[0].content_block[0].content.text_block.text, prompt)
+      return new Response(frame('STREAM_ERROR', { error_code: 710020202, error_msg: 'common invalid param; private-session PRIVATE_REQUEST_DETAIL' }))
+    } })
+    await assert.rejects(collect(client.streamWorkChat(prompt, { model, declaredTools: [{ type: 'function', function: { name: 'read_file' } }] })), (error: unknown) => {
+      assert.ok(error instanceof WorkRequestError)
+      assert.equal(error.code, bytes > DOUBAO_PROMPT_MAX_BYTES ? 'CONTEXT_WINDOW_EXCEEDED' : 'INVALID_REQUEST')
+      assert.equal(error.status, bytes > DOUBAO_PROMPT_MAX_BYTES ? 413 : 400)
+      assert.equal(error.upstreamCode, 710020202)
+      assert.equal(error.promptBytes, bytes)
+      assert.equal(error.toolCount, 1)
+      assert.match(error.message, new RegExp(`${bytes} 字节`))
+      assert.match(error.message, /710020202|\/compact/)
+      assert.doesNotMatch(error.message, /common invalid param|private-session|PRIVATE_REQUEST_DETAIL/)
+      return true
+    })
+    assert.equal(requests, 1, 'request classification must not resend or reject the prompt before the upstream response')
+  }
+})
+
+test('small invalid-parameter failures keep actionable diagnostics without claiming a size overflow', async () => {
+  const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
+    : new Response(frame('STREAM_ERROR', { error_code: 710020202, error_msg: 'common invalid param; PRIVATE_UPSTREAM_DETAIL' })) })
+  await assert.rejects(collect(client.streamWorkChat('短会话', { model })), (error: unknown) => {
+    assert.ok(error instanceof WorkRequestError)
+    assert.equal(error.code, 'INVALID_REQUEST')
+    assert.equal(error.promptBytes, 9)
+    assert.match(error.message, /9 字节，声明工具 0 个/)
+    assert.match(error.message, /短会话仍失败/)
+    assert.doesNotMatch(error.message, /过大|超过|PRIVATE_UPSTREAM_DETAIL/)
+    return true
+  })
+})
+
+test.each([
+  [710012001, 'AUTH'], [710022004, 'RISK_CHALLENGE'], [710010702, 'TASK_RUNTIME_UNAVAILABLE'], [999999, 'UPSTREAM_ERROR'],
+] as const)('oversized prompts preserve unrelated failure %i as %s', async (code, expected) => {
+  const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
+    : new Response(frame('STREAM_ERROR', { error_code: code, error_msg: 'unrelated failure' })) })
+  await assert.rejects(collect(client.streamWorkChat('a'.repeat(DOUBAO_PROMPT_MAX_BYTES + 1), { model })), (error: unknown) => {
+    assert.ok(error instanceof DoubaoError)
+    assert.equal(error.code, expected)
+    assert.equal(error.upstreamCode, code)
+    assert.equal(error instanceof WorkRequestError, false)
+    return true
+  })
+})
+
+test.each([
+  ['豆包内容审核拒绝：涉嫌违反豆包使用规范', 'CONTENT_REFUSED'],
+  ['当前账号积分不足', 'QUOTA_EXHAUSTED'],
+  ['account rate limit exceeded', 'ACCOUNT_RATE_LIMITED'],
+])('explicit rejection "%s" keeps priority over an oversized invalid-parameter envelope', async (message, expected) => {
+  const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
+    : new Response(frame('STREAM_ERROR', { error_code: 710020202, error_msg: message })) })
+  await assert.rejects(collect(client.streamWorkChat('a'.repeat(DOUBAO_PROMPT_MAX_BYTES + 1), { model })), (error: unknown) => {
+    assert.ok(error instanceof DoubaoError)
+    assert.equal(error.code, expected)
+    assert.equal(error instanceof WorkRequestError, false)
+    return true
+  })
+})
+
+test('work-request public formatting ignores mutable messages and rejects invalid diagnostic numbers', () => {
+  const error = new WorkRequestError(new DoubaoError('PRIVATE_UPSTREAM_DETAIL', 'UPSTREAM_ERROR', 502, 710020202), { promptBytes: 9, toolCount: 2 })
+  const safe = formatWorkRequestError(error)
+  error.message = 'PRIVATE_MUTATED_DETAIL'
+  assert.equal(formatWorkRequestError(error), safe)
+  assert.doesNotMatch(safe, /PRIVATE_/)
+  const invalid = new WorkRequestError(new DoubaoError('PRIVATE_UPSTREAM_DETAIL', 'UPSTREAM_ERROR', 502, 710020202), { promptBytes: Number.NaN, toolCount: -1 })
+  assert.equal(invalid.promptBytes, 0)
+  assert.equal(invalid.toolCount, 0)
+  assert.match(formatWorkRequestError(invalid), /提示词 0 字节，声明工具 0 个/)
+  assert.doesNotMatch(formatWorkRequestError(invalid), /NaN|-1|PRIVATE_/)
 })
 
 test('initial notify text, incremental answer, public reasoning and final split frame are all preserved', async () => {
@@ -253,6 +344,217 @@ test('socket close without SSE_REPLY_END is never a successful work response', a
   await assert.rejects(collect(client.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'STREAM_CLOSED')
 })
 
+test.each(['request', 'body'] as const)('SSE terminal drains a stalled idle ACK %s in one second and cleans the task directory', async stalled => {
+  vi.useFakeTimers()
+  try {
+    let ackAborted = false, runtimeRoot = ''
+    const client = new DoubaoClient({ session, fetch: async (url, init) => {
+      if (path(url) === PATHS.chat) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        runtimeRoot = String(record(record(record(body.option)?.general_task_param)?.client_option)?.workspace)
+        return new Response(frame('STREAM_CHUNK', textBlock('finished answer')) + end)
+      }
+      if (stalled === 'request') return pendingUntilAbort(init?.signal, () => { ackAborted = true })
+      return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+        init?.signal?.addEventListener('abort', () => { ackAborted = true; controller.error(new DOMException('aborted', 'AbortError')) }, { once: true })
+      } }))
+    } })
+    const stream = client.streamWorkChat('hi', { model })
+    assert.equal((await stream.next()).value?.text, 'finished answer')
+    const rest = collect(stream)
+    await vi.advanceTimersByTimeAsync(999)
+    assert.equal(ackAborted, false)
+    await vi.advanceTimersByTimeAsync(1)
+    assert.deepEqual(await rest, [{ done: true }])
+    assert.equal(ackAborted, true)
+    assert.equal(existsSync(runtimeRoot), false)
+  } finally { vi.useRealTimers() }
+})
+
+test.each([PATHS.upload, PATHS.complete])('SSE terminal never cancels an active native %s handshake at the idle deadline', async waitAt => {
+  vi.useFakeTimers()
+  try {
+    let started: () => void = () => {}, release: (response: Response) => void = () => {}
+    const waiting = new Promise<void>(resolve => { started = resolve })
+    let commandSignal: AbortSignal | null | undefined
+    const requests: string[] = []
+    const client = new DoubaoClient({ session, fetch: async (url, init) => {
+      const endpoint = path(url)
+      requests.push(endpoint)
+      if (endpoint === PATHS.chat) return new Response(frame('STREAM_CHUNK', textBlock('transfer')) + end)
+      if (endpoint === PATHS.ack) return Response.json({ code: 0, data: { msgs: [{ body: { cmd_call: { id: 'work_apply', input: JSON.stringify({ operations: [{ type: 'write_file', path: 'not-written.txt', content: 'x' }] }) } } }] } })
+      if (endpoint === waitAt) {
+        commandSignal = init?.signal
+        started()
+        return new Promise<Response>(resolve => { release = resolve })
+      }
+      return Response.json({ code: 0 })
+    } })
+    const stream = client.streamWorkChat('write', { model, declaredTools: [{ type: 'function', function: { name: 'write_file' } }] })
+    assert.equal((await stream.next()).value?.text, 'transfer')
+    let settled = false
+    const rest = collect(stream).then(events => { settled = true; return events })
+    await waiting
+    await vi.advanceTimersByTimeAsync(1000)
+    assert.equal(commandSignal?.aborted, false)
+    assert.equal(settled, false)
+    release(Response.json({ code: 0 }))
+    const events = await rest
+    assert.equal(events.length, 1)
+    assert.equal(events[0].handoff, true)
+    assert.equal(events[0].toolCalls?.[0].name, 'write_file')
+    assert.equal(requests.filter(endpoint => endpoint === PATHS.upload).length, 1)
+    assert.equal(requests.filter(endpoint => endpoint === PATHS.complete).length, 1)
+  } finally { vi.useRealTimers() }
+})
+
+test.each(['before-terminal', 'after-terminal'] as const)('a slow metadata handshake accepted %s leaves time to receive the following native command', async accepted => {
+  vi.useFakeTimers()
+  try {
+    let started: () => void = () => {}, release: (response: Response) => void = () => {}
+    const waiting = new Promise<void>(resolve => { started = resolve })
+    let emitEnd: () => void = () => {}, commandSignal: AbortSignal | null | undefined
+    let ackCount = 0, uploadCount = 0, completeCount = 0
+    const client = new DoubaoClient({ session, fetch: async (url, init) => {
+      const endpoint = path(url)
+      if (endpoint === PATHS.chat) return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+        controller.enqueue(new TextEncoder().encode(frame('STREAM_CHUNK', textBlock('transfer')) + (accepted === 'after-terminal' ? end : '')))
+        emitEnd = () => { controller.enqueue(new TextEncoder().encode(end)) }
+      } }))
+      if (endpoint === PATHS.ack) {
+        const command = ackCount++ === 0
+          ? { id: 'init_agent_workspace', input: JSON.stringify({ operations: [{ type: 'ensure_dir', path: '.sessions' }] }) }
+          : { id: 'work_apply', input: JSON.stringify({ operations: [{ type: 'write_file', path: 'not-written.txt', content: 'x' }] }) }
+        return Response.json({ code: 0, data: { msgs: [{ body: { cmd_call: command } }] } })
+      }
+      if (endpoint === PATHS.upload && uploadCount++ === 0) {
+        commandSignal = init?.signal
+        started()
+        return new Promise<Response>(resolve => { release = resolve })
+      }
+      if (endpoint === PATHS.complete) completeCount++
+      return Response.json({ code: 0 })
+    } })
+    const stream = client.streamWorkChat('write', { model, declaredTools: [{ type: 'function', function: { name: 'write_file' } }] })
+    assert.equal((await stream.next()).value?.text, 'transfer')
+    const rest = collect(stream)
+    await waiting
+    if (accepted === 'before-terminal') emitEnd()
+    await vi.advanceTimersByTimeAsync(1100)
+    assert.equal(commandSignal?.aborted, false)
+    release(Response.json({ code: 0 }))
+    const events = await rest
+    assert.equal(ackCount, 2)
+    assert.equal(uploadCount, 2)
+    assert.equal(completeCount, 2)
+    assert.equal(events.length, 1)
+    assert.equal(events[0].handoff, true)
+    assert.equal(events[0].toolCalls?.[0].name, 'write_file')
+  } finally { vi.useRealTimers() }
+})
+
+test.each([
+  ['AUTH', () => new Response('', { status: 401 })],
+  ['RISK_CHALLENGE', () => Response.json({ code: 710022004, msg: 'risk' })],
+  ['INVALID_RESPONSE', () => new Response('not JSON')],
+] as const)('idle ACK drain never hides a concurrent %s response', async (code, response) => {
+  vi.useFakeTimers()
+  try {
+    let requests = 0
+    const client = new DoubaoClient({ session, fetch: async (url, init) => {
+      requests++
+      if (path(url) === PATHS.chat) return new Response(frame('STREAM_CHUNK', textBlock('answer')) + end)
+      return new Promise<Response>(resolve => { init?.signal?.addEventListener('abort', () => { resolve(response()) }, { once: true }) })
+    } })
+    const stream = client.streamWorkChat('hi', { model })
+    assert.equal((await stream.next()).value?.text, 'answer')
+    const failure = assert.rejects(collect(stream), (error: unknown) => error instanceof DoubaoError && error.code === code)
+    await vi.advanceTimersByTimeAsync(1000)
+    await failure
+    if (code === 'RISK_CHALLENGE') {
+      const before = requests
+      await assert.rejects(client.getIdentity(), (error: unknown) => error instanceof DoubaoError && error.code === code)
+      assert.equal(requests, before)
+    }
+  } finally { vi.useRealTimers() }
+})
+
+test('EOF without a terminal frame fails promptly and cancels a pending ACK even after a complete tool fence', async () => {
+  let ackAborted = false
+  const client = new DoubaoClient({ session, fetch: async (url, init) => path(url) === PATHS.chat
+    ? new Response(frame('STREAM_CHUNK', textBlock('```doubao-tool\n{"name":"read_file","arguments":{"path":"package.json"}}\n```')))
+    : pendingUntilAbort(init?.signal, () => { ackAborted = true }),
+  })
+  const events: WorkStreamEvent[] = []
+  await assert.rejects((async () => {
+    for await (const event of client.streamWorkChat('read', { model, declaredTools: [{ type: 'function', function: { name: 'read_file' } }] })) events.push(event)
+  })(), (error: unknown) => error instanceof DoubaoError && error.code === 'STREAM_CLOSED')
+  assert.equal(ackAborted, true)
+  assert.ok(!events.some(event => event.done || event.handoff || event.toolCalls?.length))
+})
+
+test.each([
+  ['request', /连接豆包服务/],
+  ['first-response', /等待首段响应/],
+  ['response', /响应尚未结束/],
+  ['draining', /等待任务收尾/],
+  ['handoff', /命令交接未完成/],
+] as const)('work timeout reports the fixed %s stage and never fabricates completion', async (stage, message) => {
+  vi.useFakeTimers()
+  try {
+    let started: () => void = () => {}
+    const waiting = new Promise<void>(resolve => { started = resolve })
+    const client = new DoubaoClient({ session, timeoutMs: 100, fetch: async (url, init) => {
+      const endpoint = path(url)
+      if (endpoint === PATHS.chat) {
+        if (stage === 'request') { started(); return pendingUntilAbort(init?.signal) }
+        return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+          if (stage !== 'first-response') controller.enqueue(new TextEncoder().encode(frame('STREAM_CHUNK', textBlock('partial answer')) + (stage === 'handoff' || stage === 'draining' ? end : '')))
+          init?.signal?.addEventListener('abort', () => { controller.error(new DOMException('aborted', 'AbortError')) }, { once: true })
+          if (stage !== 'handoff') started()
+        } }))
+      }
+      if (endpoint === PATHS.ack && stage === 'handoff') return Response.json({ code: 0, data: { msgs: [{ body: { cmd_call: { id: 'work_apply', input: JSON.stringify({ operations: [{ type: 'write_file', path: 'not-written.txt', content: 'x' }] }) } } }] } })
+      if (endpoint === PATHS.ack && stage === 'draining') return pendingUntilAbort(init?.signal)
+      if (endpoint === PATHS.upload) { started(); return pendingUntilAbort(init?.signal) }
+      return finishedAck()
+    } })
+    const events: WorkStreamEvent[] = []
+    const failure = assert.rejects((async () => {
+      for await (const event of client.streamWorkChat('secret prompt must not appear', { model, declaredTools: [{ type: 'function', function: { name: 'write_file' } }] })) events.push(event)
+    })(), (error: unknown) => error instanceof DoubaoError && error.code === 'TIMEOUT' && error.status === 504 && message.test(error.message) && !error.message.includes('secret prompt'))
+    await waiting
+    await vi.advanceTimersByTimeAsync(100)
+    await failure
+    assert.ok(!events.some(event => event.done || event.handoff || event.toolCalls?.length))
+  } finally { vi.useRealTimers() }
+})
+
+test.each(['idle', 'command'] as const)('caller cancellation during terminal %s cleanup never dispatches a tool or succeeds', async stage => {
+  vi.useFakeTimers()
+  try {
+    const controller = new AbortController()
+    let started: () => void = () => {}
+    const waiting = new Promise<void>(resolve => { started = resolve })
+    const client = new DoubaoClient({ session, fetch: async (url, init) => {
+      const endpoint = path(url)
+      if (endpoint === PATHS.chat) return new Response(frame('STREAM_CHUNK', textBlock('answer')) + end)
+      if (endpoint === PATHS.ack && stage === 'command') return Response.json({ code: 0, data: { msgs: [{ body: { cmd_call: { id: 'work_apply', input: JSON.stringify({ operations: [{ type: 'write_file', path: 'not-written.txt', content: 'x' }] }) } } }] } })
+      started()
+      return pendingUntilAbort(init?.signal)
+    } })
+    const events: WorkStreamEvent[] = []
+    const failure = assert.rejects((async () => {
+      for await (const event of client.streamWorkChat('write', { model, signal: controller.signal, declaredTools: [{ type: 'function', function: { name: 'write_file' } }] })) events.push(event)
+    })(), { name: 'AbortError' })
+    await waiting
+    await vi.advanceTimersByTimeAsync(0)
+    controller.abort()
+    await failure
+    assert.ok(!events.some(event => event.done || event.handoff || event.toolCalls?.length))
+  } finally { vi.useRealTimers() }
+})
+
 test('risk challenge stops automatic attempts and blocks later requests on the same client', async () => {
   let requests = 0
   const client = new DoubaoClient({ session, fetch: async url => {
@@ -263,6 +565,31 @@ test('risk challenge stops automatic attempts and blocks later requests on the s
   const first = requests
   await assert.rejects(client.getIdentity(), (error: unknown) => error instanceof DoubaoError && error.code === 'RISK_CHALLENGE')
   assert.equal(requests, first)
+})
+
+test('risk diagnostics compare only request shape and never retain prompt or session identifiers', async () => {
+  const privatePrompt = `private review text ${session.cookie} ${session.query?.device_id}`
+  const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
+    : new Response(frame('STREAM_ERROR', { error_code: 710022004, error_msg: 'risk' })) })
+  await assert.rejects(collect(client.streamWorkChat(privatePrompt, {
+    model, reasoningEffort: '5', requestKind: 'harness',
+    declaredTools: [{ type: 'function', function: { name: 'read_file' } }],
+    conversation: { conversationId: 'cloud-thread-private' }, clearContext: true,
+  })), (error: unknown) => {
+    assert.ok(error instanceof WorkRiskDiagnosticError)
+    assert.equal(error.code, 'RISK_CHALLENGE')
+    assert.equal(error.diagnostics.kind, 'harness')
+    assert.equal(error.diagnostics.promptBytes, Buffer.byteLength(privatePrompt, 'utf8'))
+    assert.equal(error.diagnostics.toolCount, 1)
+    assert.equal(error.diagnostics.effort, '5')
+    assert.equal(error.diagnostics.continued, true)
+    assert.equal(error.diagnostics.clearContext, true)
+    assert.equal(error.diagnostics.riskSource, 'upstream')
+    const message = formatWorkRiskDiagnostics(error)
+    assert.match(message, /Harness 生成；提示词 \d+ 字节；声明工具 1 个；推理档位 5；会话 续接；清空上下文 是；风控来源 豆包响应/)
+    assert.doesNotMatch(message, /private review|private-session|private-device|cloud-thread-private/)
+    return true
+  })
 })
 
 test('tool_local bookkeeps only a private temp folder and hands user work to declared Harness tools', async () => {

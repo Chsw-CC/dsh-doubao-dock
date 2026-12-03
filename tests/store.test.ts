@@ -83,11 +83,12 @@ test('legacy version-2 states load with automatic check-in disabled and no check
  const dir=scratch(t),store=new DockStore(dir)
  const account=store.saveSession(session,{userId:'legacy-checkin'},'旧配置','browser')
  const raw=JSON.parse(readFileSync(store.file,'utf8'))
- delete raw.autoCheckin;delete raw.checkins
+ delete raw.autoCheckin;delete raw.checkins;delete raw.checkinChecks
  writeFileSync(store.file,JSON.stringify(raw))
  const restored=new DockStore(dir)
  assert.equal(restored.account()?.id,account.id);assert.equal(restored.snapshot().autoCheckin,false)
  assert.deepEqual(restored.snapshot().checkins,{})
+ assert.deepEqual(restored.snapshot().checkinChecks,{})
  assert.equal(readFileSync(store.file,'utf8'),JSON.stringify(raw),'loading a legacy state should not rewrite it')
 })
 
@@ -143,6 +144,42 @@ test('persisted automatic failure attempts and stop codes survive a restart',t=>
  assert.deepEqual(new DockStore(dir).snapshot().checkins[account.id],failed,'a restart must not reset the retry budget or a credential stop')
  store.saveSession({...session,cookie:'sessionid=retry-with-new-session',capturedAt:'2026-11-29T02:00:00.000Z'},{userId:'retry-state-checkin'},undefined,'browser')
  assert.equal(store.snapshot().checkins[account.id],undefined,'renewed credentials allow a fresh attempt')
+})
+
+test('daily status observations persist separately from reward attempts and are cleared when credentials renew',t=>{
+ const dir=scratch(t),store=new DockStore(dir)
+ const account=store.saveSession(session,{userId:'daily-observation'},'查询账号','browser')
+ const observation={date:'2026-12-03',checkedAt:'2026-12-03T09:00:00+08:00',status:'pending' as const,message:'今日未签到。'}
+ const claim={date:'2026-12-03',checkedAt:'2026-12-03T00:59:00.000Z',status:'error' as const,code:'CHECKIN_UNCONFIRMED',attempts:2}
+ store.mutate(d=>{d.checkinChecks[account.id]=observation;d.checkins[account.id]=claim})
+ const restored=new DockStore(dir),expected={...observation,checkedAt:'2026-12-03T01:00:00.000Z'}
+ assert.deepEqual(restored.snapshot().checkinChecks[account.id],expected)
+ assert.deepEqual(restored.publicAccounts()[0].checkinCheck,expected)
+ assert.deepEqual(restored.snapshot().checkins[account.id],claim)
+ assert.doesNotMatch(JSON.stringify(restored.publicAccounts()),/test-only-not-a-real-session|Test Browser/)
+ restored.saveSession({...session,cookie:'sessionid=renewed-daily-observation'},{userId:'daily-observation'},undefined,'browser')
+ assert.equal(restored.snapshot().checkinChecks[account.id],undefined,'a renewed session must get a fresh official observation')
+})
+
+test('invalid and orphaned daily status observations are ignored and optional metadata is sanitized',t=>{
+ const dir=scratch(t),store=new DockStore(dir),checkedAt='2026-12-03T01:00:00.000Z'
+ const accounts=Array.from({length:7},(_,index)=>store.saveSession({...session,cookie:`sessionid=observation-${index}`},{userId:`observation-${index}`},`账号 ${index}`,'browser'))
+ const raw=JSON.parse(readFileSync(store.file,'utf8'))
+ raw.checkinChecks={
+  [accounts[0].id]:{date:'2026-12-03',checkedAt,status:'pending',message:'今日未签到。'},
+  [accounts[1].id]:{date:'2026-12-03',checkedAt,status:'error',code:'CHECKIN_UPSTREAM_ERROR',message:'查询失败。',session:{cookie:session.cookie},attempts:3,reward:200},
+  [accounts[2].id]:{date:'2026-02-30',checkedAt,status:'pending'},
+  [accounts[3].id]:{date:'2026-12-03',checkedAt:'invalid',status:'already'},
+  [accounts[4].id]:{date:'2026-12-03',checkedAt,status:'success'},
+  [accounts[5].id]:null,
+  [accounts[6].id]:{date:'2026-12-03',checkedAt,status:'unavailable',code:'not a safe code',message:'x'.repeat(501)},
+  orphan:{date:'2026-12-03',checkedAt,status:'already'},
+ }
+ writeFileSync(store.file,JSON.stringify(raw))
+ const restored=new DockStore(dir)
+ assert.deepEqual(Object.keys(restored.snapshot().checkinChecks),[accounts[0].id,accounts[1].id,accounts[6].id])
+ assert.deepEqual(restored.publicAccounts()[1].checkinCheck,{date:'2026-12-03',checkedAt,status:'error',code:'CHECKIN_UPSTREAM_ERROR',message:'查询失败。'})
+ assert.deepEqual(restored.publicAccounts()[6].checkinCheck,{date:'2026-12-03',checkedAt,status:'unavailable'})
 })
 
 test('validated login health survives a restart without exposing saved session credentials',t=>{

@@ -1,7 +1,7 @@
 import { test, vi } from 'vitest'
 import assert from 'node:assert/strict'
 import { AuthError } from '../src/auth.js'
-import { checkinWithBrowser, type BrowserCheckinOptions, type CheckinBrowserRuntime, type CheckinCdp } from '../src/doubao/browser-checkin.js'
+import { checkinWithBrowser, getCheckinStatusWithBrowser, type BrowserCheckinOptions, type CheckinBrowserRuntime, type CheckinCdp } from '../src/doubao/browser-checkin.js'
 import { DAILY_CHECKIN_GROUP, DOUBAO_ORIGIN, PATHS } from '../src/doubao/protocol.js'
 
 const session = { cookie: 'sessionid=fixture-private; sid_guard=fixture-guard; msToken=fixture-ms; csrf_session_id=fixture-csrf; passport_csrf_token=fixture-passport-csrf', userAgent: 'SavedChrome/9', query: { aid: '497858', device_id: 'do-not-copy-device', runtime_version: 'do-not-copy-runtime', a_bogus: 'do-not-copy-signature' }, capturedAt: '2026-12-01T00:00:00Z' }
@@ -126,9 +126,61 @@ function fixture(options: FixtureOptions = {}) {
   }
   const runtime: CheckinBrowserRuntime = { cdp, sessionId: 'owned-page', targetId: 'owned-target', isClosed: () => browserClosed, close: async () => { closed++; options.abortOnClose?.abort(); if (options.cleanupError) throw new Error('fixture-private cleanup path') } }
   const run = (extra: Partial<BrowserCheckinOptions> = {}) => checkinWithBrowser({ session, expectedUserId: 'fixture-user', directory: '/never-open-a-real-profile', timeoutMs: 1500, launch: async () => runtime, ...extra })
-  return { run, commands, stats: () => ({ identities, clicks, allowed, blocked, closed }) }
+  const read = (extra: Partial<BrowserCheckinOptions> = {}) => getCheckinStatusWithBrowser({ session, expectedUserId: 'fixture-user', directory: '/never-open-a-real-profile', timeoutMs: 1500, launch: async () => runtime, ...extra })
+  return { run, read, commands, stats: () => ({ identities, clicks, allowed, blocked, closed }) }
 }
 function errorCode(code: string) { return (error: unknown) => error instanceof AuthError && error.code === code && !error.message.includes('fixture-private') && !error.message.includes('a_bogus') }
+
+test.for([
+  { before: task(false), expected: { status: 'pending', message: '今日尚未签到。' } },
+  { before: task(true), expected: { status: 'already', reward: 200 } },
+  { before: { code: 0, data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [] } }, expected: { status: 'unavailable', message: '豆包当前未向该账号提供每日签到活动。' } },
+])('read-only browser checks return the official state without claiming: $expected.status', async ({ before, expected }) => {
+  const f = fixture({ before, buttons: 0 })
+  let submitted = 0
+  assert.deepEqual(await f.read({ onClaimSubmitted: () => { submitted++ } }), expected)
+  assert.deepEqual(f.stats(), { identities: 1, clicks: 0, allowed: 0, blocked: 0, closed: 1 })
+  assert.equal(submitted, 0)
+  assert.ok(!f.commands.some(command => command.method === 'Input.dispatchMouseEvent'))
+  assert.ok(!f.commands.some(command => command.method === 'Runtime.evaluate' && String(command.params.expression).includes('querySelectorAll')))
+  assert.ok(f.commands.some(command => command.method === 'Fetch.enable'), 'claim interception remains active during observation')
+})
+
+test('read-only browser checks block unsolicited claims without invoking the submission callback', async () => {
+  const f = fixture({ earlyClaim: true })
+  let submitted = 0
+  assert.deepEqual(await f.read({ onClaimSubmitted: () => { submitted++ } }), { status: 'pending', message: '今日尚未签到。' })
+  assert.deepEqual(f.stats(), { identities: 1, clicks: 0, allowed: 0, blocked: 2, closed: 1 })
+  assert.equal(submitted, 0)
+  assert.ok(!f.commands.some(command => command.method === 'Fetch.continueRequest'))
+})
+
+test('read-only browser checks reject reward failure and unconfirmed activity data', async () => {
+  for (const [before, code] of [
+    [task(true, { reward_status: 4 }), 'CHECKIN_REWARD_FAILED'],
+    [{ code: 0, data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [{ campaign_code: 'daily_signin', daily_checkin: {} }] } }, 'CHECKIN_UNCONFIRMED'],
+    [{ code: 0, data: { campaign_code: 'another-campaign', tasks: [] } }, 'CHECKIN_UNCONFIRMED'],
+  ] as const) {
+    const f = fixture({ before })
+    await assert.rejects(f.read(), errorCode(code))
+    assert.equal(f.stats().clicks, 0)
+    assert.equal(f.stats().allowed, 0)
+    assert.equal(f.stats().closed, 1)
+  }
+})
+
+test('read-only browser checks bind observed activity to the selected account identity', async () => {
+  for (const [ids, code] of [
+    [['another-user'], 'ACCOUNT_CHANGED'],
+    [[undefined], 'IDENTITY_UNCONFIRMED'],
+  ] as const) {
+    const f = fixture({ ids: [...ids], before: task(true) })
+    await assert.rejects(f.read(), errorCode(code))
+    assert.equal(f.stats().allowed, 0)
+    assert.equal(f.stats().clicks, 0)
+    assert.equal(f.stats().closed, 1)
+  }
+})
 
 test('browser check-in uses the selected browser identity, one official signed request and confirmed activity', async () => {
   const f = fixture({ foreignEvents: true })

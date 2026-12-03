@@ -4,26 +4,29 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, vi, type TestContext } from 'vitest'
 import { DockStore } from '../src/store.js'
-import { ACCOUNT_CHECK_INTERVAL_MS, DockService } from '../src/service.js'
+import { ACCOUNT_CHECK_INTERVAL_MS, DockService, type ServiceOptions } from '../src/service.js'
 import { DoubaoError, type DoubaoClient } from '../src/doubao/client.js'
 import type { Account, Health, QuotaSummary, SessionIdentity } from '../src/types.js'
 
 const now = Date.parse('2026-12-03T02:00:00.000Z')
 const session = { cookie: 'sessionid=check-fixture', userAgent: 'Fixture Browser', query: { aid: 'fixture', device_id: 'fixture-device' }, capturedAt: new Date(now).toISOString() }
-function fixture(t: TestContext, identity?: (account: Account) => Promise<SessionIdentity>, quota?: () => Promise<QuotaSummary>) {
+function fixture(t: TestContext, identity?: (account: Account) => Promise<SessionIdentity>, quota?: () => Promise<QuotaSummary>, observation?: ServiceOptions['checkinStatusBrowser'], claim?: ServiceOptions['checkinBrowser']) {
   vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(now)
   const dir = mkdtempSync(join(tmpdir(), 'doubao-daily-check-'))
-  const store = new DockStore(dir), services: DockService[] = [], checks: string[] = [], quotas: string[] = []
+  const store = new DockStore(dir), services: DockService[] = [], checks: string[] = [], quotas: string[] = [], checkinReads: string[] = []
   const accounts = ['first', 'second'].map(userId => store.saveSession({ ...session, cookie: `sessionid=${userId}-fixture` }, { userId }, userId, 'browser'))
   const reopen = () => {
     const service = new DockService({ store: services.length ? new DockStore(dir) : store, createClient: account => ({
       getIdentity: async () => { checks.push(account.id); return identity ? identity(account) : { userId: account.identity?.userId } },
       getQuota: async () => { quotas.push(account.id); return quota ? quota() : { available: 42, windows: [], updatedAt: new Date().toISOString() } },
-    }) as unknown as DoubaoClient })
+    }) as unknown as DoubaoClient, checkinStatusBrowser: async options => {
+      checkinReads.push(options.expectedUserId!)
+      return observation ? observation(options) : { status: 'pending' }
+    }, checkinBrowser: claim ?? (async () => { throw new Error('unexpected reward claim') }) })
     services.push(service); return service
   }
   t.onTestFinished(async () => { for (const service of services) await service.dispose(); rmSync(dir, { recursive: true, force: true }); vi.useRealTimers() })
-  return { store, accounts, checks, quotas, reopen, service: reopen() }
+  return { store, accounts, checks, quotas, checkinReads, reopen, service: reopen() }
 }
 
 test('automatic checks reuse persisted results for 24 hours, while manual checks remain available', async t => {
@@ -178,4 +181,156 @@ test.for(['identity', 'quota'] as const)('an in-flight %s check cannot overwrite
   const result = await pending
   assert.deepEqual(result.health, observed, 'even failures in the same millisecond take precedence over the pending probe')
   assert.deepEqual(store.snapshot().health[accounts[0].id], observed)
+})
+
+test.for(['pending', 'already', 'unavailable'] as const)('account checks read and persist the official %s daily status without claiming', async (status, t) => {
+  const { service, store, accounts, checkinReads, reopen } = fixture(t, undefined, undefined, async () => ({ status }))
+  await service.dispatch('POST', '/accounts/check', { id: accounts[0].id })
+  const observed = store.publicAccounts()[0].checkinCheck
+  assert.equal(observed?.date, '2026-12-03')
+  assert.equal(observed?.status, status)
+  assert.equal(observed?.checkedAt, new Date(now).toISOString())
+  assert.equal(store.snapshot().health[accounts[0].id].state, 'available')
+  assert.deepEqual(checkinReads, ['first'])
+  assert.equal(store.snapshot().autoCheckin, false)
+  assert.equal(store.snapshot().activities.some(activity => activity.action === 'checkin.manual' || activity.action === 'checkin.auto'), false, 'observations must not be logged as reward claims')
+  assert.deepEqual(reopen().state().accounts[0].checkinCheck, observed)
+})
+
+test('a failed daily-status query keeps login healthy and preserves an uncertain claim and its retry barrier', async t => {
+  const { service, store, accounts, checkinReads } = fixture(t, undefined, undefined, async () => { throw new DoubaoError('private-session private-upstream-text', 'TRANSPORT', 502) })
+  const uncertain = { date: '2026-12-03', checkedAt: new Date(now - 1000).toISOString(), status: 'error' as const, code: 'CHECKIN_UNCONFIRMED', attempts: 2, message: '请先核对领取结果。' }
+  store.mutate(d => { d.checkins[accounts[0].id] = uncertain })
+  await service.dispatch('POST', '/accounts/check', { id: accounts[0].id, automatic: true })
+  assert.equal(store.snapshot().health[accounts[0].id].state, 'available')
+  assert.deepEqual(store.snapshot().checkins[accounts[0].id], uncertain)
+  const observed = store.publicAccounts()[0].checkinCheck
+  assert.equal(observed?.status, 'error')
+  assert.ok(observed?.message)
+  assert.doesNotMatch(JSON.stringify(service.state()), /private-session|private-upstream-text/)
+  await service.dispatch('POST', '/accounts/check', { id: accounts[0].id, automatic: true })
+  assert.equal(checkinReads.length, 1, 'opening settings again must not retry a failed observation immediately')
+  await service.dispatch('POST', '/accounts/check', { id: accounts[0].id })
+  assert.equal(checkinReads.length, 2, 'an explicit account check may retry the observation')
+  assert.deepEqual(store.snapshot().checkins[accounts[0].id], uncertain)
+})
+
+test('a pending daily-status observation does not reset claim attempts or review requirements', async t => {
+  const { service, store, accounts } = fixture(t)
+  const uncertain = { date: '2026-12-03', checkedAt: new Date(now - 1000).toISOString(), status: 'error' as const, code: 'CHECKIN_UNCONFIRMED', attempts: 3 }
+  store.mutate(d => { d.checkins[accounts[0].id] = uncertain })
+  await service.dispatch('POST', '/accounts/check', { id: accounts[0].id })
+  assert.equal(store.publicAccounts()[0].checkinCheck?.status, 'pending')
+  assert.deepEqual(store.snapshot().checkins[accounts[0].id], uncertain)
+})
+
+test('an expired session observed during the daily-status query also invalidates the account login state', async t => {
+  const { service, store, accounts, checkinReads } = fixture(t, undefined, undefined, async () => { throw new DoubaoError('fixture rejected', 'AUTH', 401) })
+  await service.dispatch('POST', '/accounts/check', { id: accounts[0].id, automatic: true })
+  assert.equal(store.snapshot().health[accounts[0].id].state, 'credentials')
+  assert.equal(store.publicAccounts()[0].checkinCheck?.status, 'error')
+  assert.equal(store.publicAccounts()[0].checkinCheck?.code, 'SESSION_EXPIRED')
+  await service.dispatch('POST', '/accounts/check', { id: accounts[0].id, automatic: true })
+  assert.equal(checkinReads.length, 1)
+})
+
+test('an already-checked-in observation skips manual and automatic claims without counting historical rewards', async t => {
+  let claims = 0
+  const { service, store, accounts } = fixture(t, undefined, undefined,
+    async () => ({ status: 'already', reward: 200 }),
+    async () => { claims++; return { status: 'success', reward: 200 } },
+  )
+  await service.dispatch('POST', '/accounts/check', {})
+  const manual = await service.dispatch('POST', '/checkin', { id: accounts[0].id })
+  assert.equal((manual.checkin as { status: string }).status, 'already')
+  assert.equal((manual.checkin as { reward?: number }).reward, undefined)
+  const activity = store.snapshot().activities.find(item => item.action === 'checkin.manual')!
+  assert.equal(activity.items?.[0].outcome, 'already')
+  assert.equal(activity.items?.[0].reward, undefined)
+  assert.equal(activity.reward, undefined, 'an observed prior reward must not appear as newly earned credits')
+  await service.dispatch('POST', '/checkin/settings', { enabled: true })
+  await service.runAutoCheckin()
+  assert.equal(claims, 0)
+  assert.deepEqual(store.snapshot().checkins, {}, 'observation-only skips must not create reward attempts')
+})
+
+test.for(['pending', 'unavailable', 'error'] as const)('a %s observation preserves review barriers while allowing only eligible automatic claims', async (status, t) => {
+  const claims: string[] = []
+  const { service, store, accounts } = fixture(t, undefined, undefined,
+    async () => {
+      if (status === 'error') throw new DoubaoError('fixture query offline', 'TRANSPORT', 502)
+      return { status }
+    },
+    async options => { claims.push(options.expectedUserId!); return { status: 'success', reward: 200 } },
+  )
+  const uncertain = { date: '2026-12-03', checkedAt: new Date(now - 2 * 60 * 60 * 1000).toISOString(), status: 'error' as const, code: 'CHECKIN_UNCONFIRMED', attempts: 2 }
+  store.mutate(d => { d.checkins[accounts[0].id] = uncertain })
+  await service.dispatch('POST', '/accounts/check', {})
+  assert.deepEqual(store.snapshot().checkins[accounts[0].id], uncertain)
+  assert.equal(store.snapshot().checkins[accounts[1].id], undefined, 'a status query must not consume a claim attempt')
+  await service.dispatch('POST', '/checkin/settings', { enabled: true })
+  await service.runAutoCheckin()
+  assert.deepEqual(store.snapshot().checkins[accounts[0].id], uncertain, 'automatic check-in must retain an existing unconfirmed-claim barrier')
+  assert.deepEqual(claims, status === 'unavailable' ? [] : ['second'])
+  if (status === 'unavailable') {
+    const manual = await service.dispatch('POST', '/checkin', { id: accounts[1].id })
+    assert.equal((manual.checkin as { status: string }).status, 'success', 'an unavailable observation suppresses automatic attempts but permits an explicit retry')
+    assert.deepEqual(claims, ['second'])
+  }
+  assert.equal(store.snapshot().checkins[accounts[1].id].attempts, 1, 'only the actual claim consumes the retry budget')
+})
+
+test('Beijing midnight refreshes daily status independently of the 24-hour login cache', async t => {
+  const { service, accounts, checks, quotas, checkinReads, reopen } = fixture(t)
+  vi.setSystemTime(Date.parse('2026-12-03T15:59:59.999Z'))
+  await service.dispatch('POST', '/accounts/check', { automatic: true })
+  const health = service.state().accounts.map(account => account.health)
+  const restarted = reopen()
+  vi.setSystemTime(Date.parse('2026-12-03T16:00:00.000Z'))
+  await restarted.dispatch('POST', '/accounts/check', { automatic: true })
+  assert.equal(checks.length, accounts.length, 'fresh login validation must remain cached after midnight')
+  assert.equal(quotas.length, accounts.length, 'daily observations must not force an unrelated balance refresh')
+  assert.deepEqual(checkinReads, ['first', 'second', 'first', 'second'])
+  assert.deepEqual(restarted.state().accounts.map(account => account.health), health)
+  assert.ok(restarted.state().accounts.every(account => account.checkinCheck?.date === '2026-12-04'))
+})
+
+test('concurrent account checks share the pending daily-status query and expose progress until it finishes', async t => {
+  let release!: () => void, entered!: () => void
+  const started = new Promise<void>(resolve => { entered = resolve })
+  const { service, accounts, checks, checkinReads } = fixture(t, undefined, undefined, async () => {
+    await new Promise<void>(resolve => { release = resolve; entered() })
+    return { status: 'pending' }
+  })
+  const first = service.dispatch('POST', '/accounts/check', { id: accounts[0].id })
+  await started
+  assert.deepEqual(service.state().accountCheckingIds, [accounts[0].id])
+  const second = service.dispatch('POST', '/accounts/check', { id: accounts[0].id, automatic: true })
+  assert.equal(checks.length, 1)
+  assert.equal(checkinReads.length, 1)
+  release()
+  assert.deepEqual(await first, await second)
+  assert.deepEqual(service.state().accountCheckingIds, [])
+})
+
+test.for(['renew', 'remove', 'dispose'] as const)('daily-status results are discarded after the account changes: %s', async (action, t) => {
+  let release!: () => void, entered!: () => void
+  const started = new Promise<void>(resolve => { entered = resolve })
+  const { service, store, accounts } = fixture(t, undefined, undefined, async () => {
+    await new Promise<void>(resolve => { release = resolve; entered() })
+    return { status: 'already' }
+  })
+  const pending = service.dispatch('POST', '/accounts/check', { id: accounts[0].id })
+  const rejected = assert.rejects(pending, (error: unknown) => {
+    assert.equal((error as { code?: string }).code, action === 'dispose' ? 'DISPOSED' : 'ACCOUNT_CHANGED')
+    return true
+  })
+  await started
+  if (action === 'renew') store.saveSession({ ...session, cookie: 'sessionid=renewed-status-fixture' }, { userId: 'first' }, 'first', 'browser')
+  else if (action === 'remove') await service.dispatch('POST', '/accounts/remove', { id: accounts[0].id })
+  else await service.dispose()
+  const before = store.snapshot()
+  release()
+  await rejected
+  assert.deepEqual(store.snapshot(), before, 'an obsolete observation must not restore check-in status or any other account state')
 })

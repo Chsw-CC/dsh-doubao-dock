@@ -6,10 +6,11 @@ import { resolve, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { build } from 'esbuild'
 import { DockStore } from '../src/store.js'
-import { DockService, ROUTE_PREFIX } from '../src/service.js'
+import { checkinDate, DockService, ROUTE_PREFIX } from '../src/service.js'
 import { handleHttp } from '../src/http.js'
 import type { BrowserLoginManager, BrowserLoginOptions, LoginStatus } from '../src/auth.js'
 import type { DoubaoClient } from '../src/doubao/client.js'
+import type { BrowserCheckinOptions } from '../src/doubao/browser-checkin.js'
 import type { Account } from '../src/types.js'
 const demo=process.argv.includes('--demo')
 const directory=demo?mkdtempSync(join(tmpdir(),'doubao-dock-demo-')):resolve('.preview-data')
@@ -21,7 +22,7 @@ if(demo){
     {id:'demo-doubao-fast',name:'豆包 2.1 Lite',modelItemKey:'seed-lite-7b',mode:'work',source:'remote',badge:'限时优惠 0.01x',enabled:true,contextWindow:128000,maxTokens:4096,images:false,reasoning:false,tools:true,thinking:'auto'},
     {id:'demo-auto',name:'自动',modelItemKey:'9',mode:'work',source:'remote',badge:'小额免费',enabled:false,contextWindow:128000,maxTokens:4096,images:false,reasoning:false,tools:false,thinking:'auto'},
     {id:'demo-glm-new',name:'GLM 5.4',modelItemKey:'demo-glm-new',mode:'work',source:'remote',badge:'新上线 0.80x',enabled:false,contextWindow:128000,maxTokens:4096,images:false,reasoning:false,tools:true,thinking:'auto'}
-  ];for(const a of d.accounts)d.health[a.id]={state:'available',checkedAt:new Date().toISOString(),latencyMs:a.label==='日常开发'?286:412}})
+  ];for(const a of d.accounts){d.health[a.id]={state:'available',checkedAt:new Date().toISOString(),latencyMs:a.label==='日常开发'?286:412};d.checkinChecks[a.id]={date:checkinDate(),checkedAt:new Date().toISOString(),status:'pending',message:'今日尚未签到。'}}})
   store.activity('account.save','success');store.activity('models.save','success');store.activity('connection.check','success')
 }
 function demoLogin(options:BrowserLoginOptions):BrowserLoginManager {
@@ -32,7 +33,10 @@ function demoLogin(options:BrowserLoginOptions):BrowserLoginManager {
  return {status:()=>({...status}),start:()=>{status={state:'waiting',message:'演示登录中… 不会打开真实浏览器'};timer=setTimeout(()=>{void save()},1000);return{...status}},cancel:async()=>{clearTimeout(timer);status={state:'cancelled',message:'已取消演示登录'};return{...status}},importCookie:async()=>{await save();return{...status}}} as unknown as BrowserLoginManager
 }
 const demoCheckins=new Set<string>()
-const service=new DockService({store,preview:true,...(demo?{createLogin:demoLogin,createClient:(account:Account)=>({
+const service=new DockService({store,preview:true,...(demo?{createLogin:demoLogin,checkinStatusBrowser:async({expectedUserId}:BrowserCheckinOptions)=>{
+  const account=store.snapshot().accounts.find(account=>account.identity?.userId===expectedUserId)
+  return{status:account&&demoCheckins.has(account.id)?'already' as const:'pending' as const}
+},createClient:(account:Account)=>({
   testModel:async()=>({latencyMs:286}),
   listModels:async()=>store.snapshot().models,
   getIdentity:async()=>{

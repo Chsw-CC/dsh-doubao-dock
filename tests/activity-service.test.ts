@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'vitest'
-import { DoubaoError, type DoubaoClient } from '../src/doubao/client.js'
+import { DOUBAO_PROMPT_MAX_BYTES, DoubaoError, WorkRequestError, type DoubaoClient } from '../src/doubao/client.js'
 import { DockService, publicError } from '../src/service.js'
 import { DockStore } from '../src/store.js'
 import type { Account, Activity, ModelConfig } from '../src/types.js'
@@ -54,7 +54,7 @@ function setup(t: TestContext, override?: (account: Account) => ClientOverrides)
   const directory = mkdtempSync(join(tmpdir(), 'doubao-activity-service-'))
   const store = new DockStore(directory)
   const modelCalls: Array<{ accountId: string; modelId: string }> = []
-  const service = new DockService({
+  const service = new DockService({checkinStatusBrowser:async()=>({status:'pending'}),
     store,
     checkinForTests: true,
     createClient: account => ({
@@ -263,4 +263,30 @@ test('request error activity retains the executing account after a manual switch
   assert.equal(unassigned.detail, unknownSafe.error)
   assert.equal(unassigned.outcome, 'error')
   assertNoCredentials(store.snapshot().activities)
+})
+
+test.for([
+  [DOUBAO_PROMPT_MAX_BYTES + 1, 710020202, 502, 'CONTEXT_WINDOW_EXCEEDED'],
+  [DOUBAO_PROMPT_MAX_BYTES, 710020202, 502, 'INVALID_REQUEST'],
+  [123, undefined, 413, 'CONTEXT_WINDOW_EXCEEDED'],
+] as const)('work request diagnostics survive activity reload without raw upstream text (%i bytes)', async ([promptBytes, upstreamCode, status, code], t) => {
+  const { store, service } = setup(t)
+  const { primary } = addAccounts(store)
+  const privateText = `PRIVATE_PROMPT Cookie: ${session.cookie}; UA: ${session.userAgent}; device_id=${session.query.device_id}`
+  const error = new WorkRequestError(new DoubaoError(privateText, 'UPSTREAM_ERROR', status, upstreamCode), { promptBytes, toolCount: 7 })
+  error.message = privateText
+  const safe = publicError(error)
+  assert.equal(safe.code, code)
+  assert.match(safe.error, new RegExp(`${promptBytes} 字节`))
+  assert.match(safe.error, /7 个/)
+  if (upstreamCode) assert.match(safe.error, /710020202/)
+  service.recordRequestError(error, store.account(primary.id))
+  const recorded = findActivity(store, 'models.request', row => row.accountId === primary.id)
+  assert.equal(recorded.errorCode, code)
+  assert.equal(recorded.detail, safe.error)
+  const reloaded = new DockStore(store.directory).snapshot().activities.find(row => row.id === recorded.id)
+  assert.equal(reloaded?.detail, safe.error)
+  assertNoCredentials(reloaded)
+  assert.doesNotMatch(JSON.stringify(reloaded), /PRIVATE_PROMPT/)
+  assert.doesNotMatch(JSON.stringify(safe), /PRIVATE_PROMPT|activity-private/)
 })

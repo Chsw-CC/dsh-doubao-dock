@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createDoubaoAdapter, type AdapterDeps } from './adapter.js'
 import { DockService, ROUTE_PREFIX } from './service.js'
 import { handleHttp, ROUTES } from './http.js'
+import { FileConversationStore } from './conversations.js'
 export const name='dsh-doubao-dock'
 export const inject=['llm']
 export const Config=z.object({enabled:z.boolean().default(true).description('启用豆包模型服务')})
@@ -25,8 +26,9 @@ interface WebContext {
 }
 export function apply(ctx:HostContext,config:{enabled?:boolean}={}) {
   if(config.enabled===false)return
+  const conversations=new FileConversationStore()
   const service=new DockService({onModelsUpdated:()=>{ctx.emit('llm/models-updated','doubao')}})
-  const adapter=createDoubaoAdapter({getAccount:service.getAccount,getModels:service.getModels,bindAccountPool:service.bindAccountPool,attachments:()=>ctx.get('attachments') as ReturnType<NonNullable<AdapterDeps['attachments']>>,onError:(error,account)=>{try{if(account)service.reportAccountError(account,error)}catch{/* Status persistence must not replace the original error. */}try{service.recordRequestError(error,account)}catch{/* Never replace a generation error with a logging error. */}}})
+  const adapter=createDoubaoAdapter({getAccount:service.getAccount,getModels:service.getModels,bindAccountPool:service.bindAccountPool,conversations,attachments:()=>ctx.get('attachments') as ReturnType<NonNullable<AdapterDeps['attachments']>>,onError:(error,account)=>{try{if(account)service.reportAccountError(account,error)}catch{/* Status persistence must not replace the original error. */}try{service.recordRequestError(error,account)}catch{/* Never replace a generation error with a logging error. */}}})
   const settingsNs=ctx.fiber?.entry?.options?.id || name
   ctx.effect(()=>ctx.llm.registerAdapter(['doubao'],adapter),'doubao: native adapter')
   ctx.effect(()=>ctx.llm.registerConfigurableProviders([{provider:'doubao',displayName:'豆包工作 · Doubao Work',settingsNs,settingsPath:[],declared:false}]),'doubao: provider directory')

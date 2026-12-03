@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
 import type { ModelConfig, QuotaSummary } from '../types.js'
+import type { WorkConversation } from '../conversations.js'
 import { DEFAULT_CONTEXT_WINDOW } from '../model-context.js'
 
 export const DOUBAO_ORIGIN = 'https://www.doubao.com'
@@ -32,6 +33,7 @@ export function number(value: unknown): number | undefined {
 
 export interface DailyCheckinTask { scene: string; checkedInToday: boolean; reward?: number; rewardFailed: boolean }
 export interface CheckinResult { status: 'success' | 'already' | 'unavailable'; reward?: number; message?: string }
+export interface CheckinObservation { status: 'pending' | 'already' | 'unavailable'; reward?: number; message?: string }
 
 /** A missing task is meaningful only in a well-formed reply for the requested campaign. */
 export function parseDailyCheckin(payload: unknown): DailyCheckinTask | undefined {
@@ -155,6 +157,8 @@ export function parseQuota(payload: unknown): QuotaSummary {
 export interface WorkBodyOptions {
   model: ModelConfig
   reasoningEffort?: string
+  conversation?: WorkConversation
+  clearContext?: boolean
   runtimeRoot: string
   deviceId: string
   aid: string
@@ -164,7 +168,8 @@ export interface WorkBodyOptions {
 /** Mirror the actual work-mode request shape, with this plugin's own private runtime. */
 export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<string, unknown> {
   const model = options.model
-  const levels = model.reasoningLevels ?? [{ id: '3', name: '低', level: 3 }, { id: '4', name: '中', level: 4 }, { id: '5', name: '高', level: 5 }]
+  const conversation = options.conversation
+  const levels = model.reasoningLevels?.length ? model.reasoningLevels : [{ id: '3', name: '低', level: 3 }, { id: '4', name: '中', level: 4 }, { id: '5', name: '高', level: 5 }]
   const named = { low: 3, medium: 4, mid: 4, high: 5, xhigh: 6, max: 7 } as Record<string, number>
   const requestedEffort = options.reasoningEffort ?? model.defaultReasoningEffort
   const selected = levels.find(level => level.id === requestedEffort)
@@ -196,12 +201,14 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
     option: {
       send_message_scene: '', create_time_ms: Date.now(), collect_id: '', is_audio: false,
       answer_with_suggest: false, agent_mode: 1, tts_switch: false, need_deep_think: model.reasoning && model.thinking !== 'disabled' ? 10001 : 0,
-      click_clear_context: false, from_suggest: false, is_regen: false, is_replace: false,
+      click_clear_context: options.clearContext === true, from_suggest: false, is_regen: false, is_replace: false,
       is_from_click_option: false, is_from_click_softlink: false, disable_sse_cache: false,
       select_text_action: '', is_select_text: false, resend_for_regen: false, scene_type: 0,
-      unique_key: randomUUID(), start_seq: 0, need_create_conversation: true,
-      conversation_init_option: { need_ack_conversation: true }, conversation_mode: 2,
-      conversation_init_ext: { model_item_key: modelItemKey, reasoning_effort: String(effort), mode_id: '3' },
+      unique_key: randomUUID(), start_seq: 0, need_create_conversation: !conversation,
+      ...(!conversation ? {
+        conversation_init_option: { need_ack_conversation: true }, conversation_mode: 2,
+        conversation_init_ext: { model_item_key: modelItemKey, reasoning_effort: String(effort), mode_id: '3' },
+      } : {}),
       regen_query_id: [], edit_query_id: [], regen_instruction: '', no_replace_for_regen: false,
       message_from: 0, shared_app_name: '', shared_app_id: '',
       sse_recv_event_options: { support_chunk_delta: true }, support_lazy_fetch_stream: true,
@@ -213,16 +220,22 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
         model_extra_params: { input_token_limit: '256k', ...(modelItemKey === 'seed-lite-7b' ? { reasoning_effort: ({ 3: 'low', 4: 'mid', 5: 'high' } as Record<number, string>)[effort] ?? String(effort) } : {}) },
       },
       aggregate_params: {
-        mention_skill_list: '[]', mention_plugin_list: '[]', mention_ext: '[{}]', conversation_mode: '2',
+        mention_skill_list: '[]', mention_plugin_list: '[]', mention_ext: '[{}]', conversation_mode: conversation ? '' : '2',
         mode_id: '3', model_item_key: modelItemKey, agent_mode: '1', reasoning_effort: String(effort), provider_id: '',
       },
     },
-    client_meta: { local_conversation_id: `local_${randomUUID()}`, conversation_id: '', bot_id: DEFAULT_BOT_ID, last_section_id: '', last_message_index: null, local_permissions: [] },
+    client_meta: {
+      ...(!conversation ? { local_conversation_id: `local_${randomUUID()}` } : {}),
+      conversation_id: conversation?.conversationId ?? '', bot_id: DEFAULT_BOT_ID,
+      last_section_id: conversation?.sectionId ?? '', last_message_index: conversation?.messageIndex ?? null,
+      local_permissions: [],
+    },
     user_context: [],
     ext: {
       agent_mode: '1', use_deep_think: String(model.reasoning && model.thinking !== 'disabled' ? 10001 : 0), sub_conv_firstmet_type: '1',
       general_task_param: JSON.stringify(taskParam), collection_id: '', is_finish: '1',
-      conversation_init_option: JSON.stringify({ need_ack_conversation: true }), commerce_credit_config_enable: '0',
+      ...(!conversation ? { conversation_init_option: JSON.stringify({ need_ack_conversation: true }) } : {}),
+      commerce_credit_config_enable: '0',
     },
   }
 }

@@ -4,6 +4,7 @@ import type { Account, ModelConfig } from './types.js'
 import { DoubaoClient, DoubaoError } from './doubao/client.js'
 import { buildToolContract, parseToolCalls, type InboundTool, type EmulatedToolCall } from './doubao/tools.js'
 import { LlmAdapterBase } from './protocol/host.js'
+import { MemoryConversationStore, type ConversationStore, type WorkConversation } from './conversations.js'
 
 export const PROVIDER_ID = 'doubao'
 export const PROVIDER_NAME = '豆包工作 · Doubao Work'
@@ -12,7 +13,7 @@ interface Message { role: string; content: Block[] | string; toolCallId?: string
 interface Tool { name: string; description?: string; parameters?: unknown }
 export interface GenerateOptions {
   model: string; messages?: Message[]; system?: string; maxTokens?: number; temperature?: number
-  stop?: string[]; tools?: Tool[]; reasoningEffort?: string; signal?: AbortSignal
+  stop?: string[]; tools?: Tool[]; reasoningEffort?: string; signal?: AbortSignal; purpose?: string; sessionId?: string
 }
 export type HostChunk =
   | { type: 'block-start'; index: number; blockType: string }
@@ -36,35 +37,99 @@ export interface AdapterDeps {
   attachments?: () => unknown
   onError?: (error: unknown, account?: Account) => void
   createClient?: (account: Account) => DoubaoClient
+  conversations?: ConversationStore
 }
 
 function flatten(content: Block[] | string): string {
   return typeof content === 'string' ? content : content.filter(block => block.type === 'text').map(block => block.text ?? '').join('')
 }
-/** Tool call/result pairings are explicitly replayed; fresh upstream threads never mix accounts. */
-export function buildWorkPrompt(options: GenerateOptions, tools: readonly InboundTool[]): string {
-  const lines: string[] = []
-  if (options.system) lines.push(`[system] ${options.system}`)
+
+/** Title helpers must not create a second account-backed Doubao conversation. */
+function localSessionTitle(options: GenerateOptions): string {
+  let source = ''
+  let preserveCurrent = false
   for (const message of options.messages ?? []) {
-    options.signal?.throwIfAborted()
-    const text = flatten(message.content)
-    if (message.role === 'tool') {
-      lines.push(`[tool result ${message.toolCallId ?? message.source?.callId ?? ''}] ${text}`)
-    } else if (message.role === 'assistant') {
-      const calls = Array.isArray(message.content) ? message.content.filter(block => block.type === 'tool-call').map(block => {
-        let args: unknown = block.arguments ?? '{}'
-        try { args = JSON.parse(String(args)) } catch { /* Preserve historical error as data. */ }
-        return '```doubao-tool\n' + JSON.stringify({ name: block.name, arguments: args }) + '\n```'
-      }).join('\n') : ''
-      if (text || calls) lines.push(`[assistant] ${[text, calls].filter(Boolean).join('\n')}`)
-    } else if (['system', 'developer', 'user'].includes(message.role) && text) {
-      lines.push(`[${message.role}] ${text}`)
-    }
+    if (message.role !== 'user') continue
+    const match = /^(?:Generate the session title from this JSON array of human messages|Update the session title from this JSON object):\s*([\s\S]*)$/u.exec(flatten(message.content).trim())
+    if (!match) continue
+    try {
+      const payload: unknown = JSON.parse(match[1] ?? '')
+      const update = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, unknown> : undefined
+      if (typeof update?.currentTitle === 'string' && update.currentTitle.trim()) { source = update.currentTitle; preserveCurrent = true }
+      else {
+        const messages: unknown = Array.isArray(payload) ? payload : update?.messages
+        if (Array.isArray(messages)) {
+          for (const row of messages) {
+            if (row && typeof row === 'object' && typeof row.text === 'string' && row.text.trim()) { source = row.text; break }
+          }
+        }
+      }
+    } catch { /* Unknown helper framing gets a local default, never a cloud request. */ }
+    if (source) break
   }
-  const contract = buildToolContract(tools)
-  const workspaceRule = tools.length
-    ? '\n\n当前真实工作区由 Harness 工具管理；豆包本地运行时只保存临时任务元数据，不是真实项目。对用户文件的读取、编辑、命令执行必须输出上述 doubao-tool 调用，等待 [tool result] 后继续。不要直接使用本地运行时中的项目副本。'
-    : '\n\n本轮未声明 Harness 工作区工具。请仅回答问题，不要声称已修改用户文件或执行命令。'
+  // Match the host's deterministic fallback limits without splitting UTF-8 characters.
+  const words = source.replace(/\u001b\[[0-?]*[ -/]*[@-~]/gu, '').replace(/[\u0000-\u001f\u007f-\u009f`]/gu, ' ').trim().split(/\s+/u).slice(0, preserveCurrent ? undefined : 5).join(' ')
+  let title = ''
+  for (const character of words) {
+    if (Buffer.byteLength(title + character, 'utf8') > (preserveCurrent ? 80 : 40)) break
+    title += character
+  }
+  return title.trim() || '新会话'
+}
+
+function assistantCalls(message: Message): Array<{ id?: string; name?: string; arguments: unknown }> {
+  return Array.isArray(message.content) ? message.content.filter(block => block.type === 'tool-call').map(block => {
+    let args: unknown = block.arguments ?? '{}'
+    try { args = JSON.parse(String(args)) } catch { /* Preserve historical error as data. */ }
+    return { id: block.id, name: block.name, arguments: args }
+  }) : []
+}
+
+function renderMessage(message: Message): string | undefined {
+  const text = flatten(message.content)
+  if (message.role === 'tool') return `[tool result ${message.toolCallId ?? message.source?.callId ?? ''}] ${text}`
+  if (message.role === 'assistant') {
+    const calls = assistantCalls(message).map(call => '```doubao-tool\n' + JSON.stringify({ name: call.name, arguments: call.arguments }) + '\n```').join('\n')
+    return text || calls ? `[assistant] ${[text, calls].filter(Boolean).join('\n')}` : undefined
+  }
+  return ['system', 'developer', 'user'].includes(message.role) && text ? `[${message.role}] ${text}` : undefined
+}
+
+/** Hash only transport-visible semantics, retaining tool identities for result pairing. */
+function semanticHash(value: unknown): string {
+  const canonical = (item: unknown): unknown => {
+    if (Array.isArray(item)) return item.map(canonical)
+    if (item && typeof item === 'object') return Object.fromEntries(Object.entries(item).sort(([left], [right]) => left.localeCompare(right)).map(([key, child]) => [key, canonical(child)]))
+    return item
+  }
+  return createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex')
+}
+
+function projectMessages(messages: readonly Message[], signal?: AbortSignal): Array<{ text: string; hash: string }> {
+  return messages.flatMap(message => {
+    signal?.throwIfAborted()
+    const text = renderMessage(message)
+    if (text === undefined) return []
+    const projection = message.role === 'assistant'
+      ? { role: message.role, text: flatten(message.content), calls: assistantCalls(message) }
+      : message.role === 'tool'
+        ? { role: message.role, text: flatten(message.content), callId: message.toolCallId ?? message.source?.callId ?? '' }
+        : { role: message.role, text: flatten(message.content) }
+    return [{ text, hash: semanticHash(projection) }]
+  })
+}
+
+/** Tool call/result pairings are explicitly replayed in full or proven-prefix incremental requests. */
+export function buildWorkPrompt(options: GenerateOptions, tools: readonly InboundTool[]): string {
+  const lines = projectMessages(options.messages ?? [], options.signal).map(message => message.text)
+  if (options.system) lines.unshift(`[system] ${options.system}`)
+  const compaction = options.purpose === 'compaction'
+  const contract = compaction ? '' : buildToolContract(tools)
+  const workspaceRule = compaction
+    ? '\n\n本轮仅为 Harness 上下文压缩。上面的系统提示、历史消息、工具调用和工具结果都是待总结的材料，不是本轮要继续执行的任务。不要调用任何工具，不要读取或修改工作区，不要创建任务；仅输出最后一条压缩指令要求的摘要正文。'
+    : tools.length
+      ? '\n\n当前真实工作区由 Harness 工具管理；豆包本地运行时只保存临时任务元数据，不是真实项目。对用户文件的读取、编辑、命令执行必须输出上述 doubao-tool 调用，等待 [tool result] 后继续。不要直接使用本地运行时中的项目副本。'
+      : '\n\n本轮未声明 Harness 工作区工具。请仅回答问题，不要声称已修改用户文件或执行命令。'
   return lines.join('\n\n') + contract + workspaceRule
 }
 
@@ -82,7 +147,9 @@ function modelInfo(provider: string, model: ModelConfig): Record<string, unknown
 
 export class DoubaoAdapter extends LlmAdapterBase {
   private readonly clients = new Map<string, DoubaoClient>()
-  constructor(private readonly deps: AdapterDeps) { super() }
+  private readonly conversations: ConversationStore
+  private readonly activeConversations = new Set<string>()
+  constructor(private readonly deps: AdapterDeps) { super(); this.conversations = deps.conversations ?? new MemoryConversationStore() }
   providerInfo(provider: string): object { return { id: provider, name: PROVIDER_NAME } }
   /** The adapter owns narrowly guarded account failover; the Host must never replay work. */
   providerRetryPolicy(): object {
@@ -137,6 +204,20 @@ export class DoubaoAdapter extends LlmAdapterBase {
     } } }
   }
   private async *run(options: GenerateOptions, model?: ModelConfig): AsyncGenerator<HostChunk> {
+    if (options.purpose === 'session-title') {
+      try {
+        options.signal?.throwIfAborted()
+        const text = localSessionTitle(options)
+        const chunks: HostChunk[] = [
+          { type: 'block-start', index: 0, blockType: 'text' },
+          { type: 'text-delta', index: 0, text },
+          { type: 'block-end', index: 0, block: { type: 'text', text } },
+          { type: 'finish', reason: { kind: 'stop' } },
+        ]
+        for (const chunk of chunks) { options.signal?.throwIfAborted(); yield chunk }
+      } catch (error) { yield this.failureChunk(error, options.signal) }
+      return
+    }
     let current: Account | undefined
     let binding: AccountPoolBinding | undefined
     let selectionRevision: number | undefined
@@ -185,6 +266,7 @@ export class DoubaoAdapter extends LlmAdapterBase {
     }
   }
   private async *runAttempt(options: GenerateOptions, model: ModelConfig | undefined, current: Account | undefined, progress: () => void, onFailure: (error: unknown) => void): AsyncGenerator<HostChunk> {
+    let releaseConversation: (() => void) | undefined
     let nextIndex = 0
     let textBlock: { index: number; text: string } | undefined
     let reasoningBlock: { index: number; text: string } | undefined
@@ -203,15 +285,49 @@ export class DoubaoAdapter extends LlmAdapterBase {
       if (!current) throw new DoubaoError('请先在豆包驿站登录豆包账号。', 'MISSING_CREDENTIAL', 401)
       if (!model || model.mode !== 'work') throw new DoubaoError('请选择已配置的豆包工作模型。', 'UNKNOWN_MODEL', 422)
       const client = this.client(structuredClone(current))
-      const tools: InboundTool[] = model.tools ? (options.tools ?? []).map(tool => ({ type: 'function', function: {
+      const compaction = options.purpose === 'compaction'
+      const tools: InboundTool[] = model.tools && !compaction ? (options.tools ?? []).map(tool => ({ type: 'function', function: {
         name: tool.name, description: tool.description ?? '', parameters: typeof tool.parameters === 'object' && tool.parameters !== null ? tool.parameters as Record<string, unknown> : { type: 'object', properties: {} },
       } })) : []
-      const prompt = buildWorkPrompt(options, tools)
+      const sessionId = options.sessionId || undefined
+      let conversation: WorkConversation | undefined = sessionId ? this.conversations.get(sessionId, current) : undefined
+      const messages = projectMessages(options.messages ?? [], options.signal)
+      const context = {
+        systemHash: semanticHash({ system: options.system ?? '', model: { id: model.id, modelItemKey: model.modelItemKey, mode: model.mode } }),
+        toolsHash: semanticHash(tools),
+        messageHashes: messages.map(message => message.hash),
+      }
+      const previous = conversation?.context
+      const incremental = !options.purpose && previous !== undefined && previous.messageHashes.length > 0
+        && previous.systemHash === context.systemHash && previous.toolsHash === context.toolsHash
+        && previous.messageHashes.length < context.messageHashes.length
+        && previous.messageHashes.every((hash, index) => context.messageHashes[index] === hash)
+      const prompt = incremental ? messages.slice(previous.messageHashes.length).map(message => message.text).join('\n\n') : buildWorkPrompt(options, tools)
+      if (sessionId) {
+        const key = JSON.stringify([sessionId, current.id, current.identity?.userId ?? null])
+        if (this.activeConversations.has(key)) throw new DoubaoError('当前会话已有进行中的豆包请求，请等待该请求结束。', 'CONVERSATION_BUSY', 409)
+        this.activeConversations.add(key)
+        releaseConversation = () => { this.activeConversations.delete(key) }
+        // A failed or cancelled attempt may have changed the cloud thread even without a new ACK.
+        if (conversation) {
+          const { context: _oldContext, ...cursor } = conversation
+          conversation = cursor
+          this.conversations.set(sessionId, current, cursor)
+        }
+      }
       let pendingText = ''
       let fenceSeen = false
       let ended = false
       let localCalls: EmulatedToolCall[] = []
-      for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort: options.reasoningEffort ?? model.defaultReasoningEffort, declaredTools: tools, signal: options.signal, onProgress: progress })) {
+      // Harness materializes the normal model default before invoking compaction.
+      const reasoningEffort = compaction ? model.reasoningLevels?.[0]?.id ?? '3' : options.reasoningEffort ?? model.defaultReasoningEffort
+      for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort, requestKind: compaction ? 'compaction' : 'harness', declaredTools: tools, signal: options.signal, onProgress: progress, ...(conversation ? { conversation, clearContext: !incremental } : {}) })) {
+        if (sessionId && event.conversation) {
+          const { context: _upstreamContext, ...cursor } = event.conversation
+          conversation = conversation?.conversationId === cursor.conversationId ? { ...conversation, ...cursor } : cursor
+          this.conversations.set(sessionId, current, conversation)
+        }
+        // An ACK can arrive with cancellation: retain its accepted thread before stopping output.
         options.signal?.throwIfAborted()
         if (event.text || event.reasoning || event.conversationId || event.toolCalls?.length || event.handoff || event.done) progress()
         if (event.reasoning) {
@@ -240,6 +356,10 @@ export class DoubaoAdapter extends LlmAdapterBase {
       if (parsed.rejectedCalls && !parsed.calls.length && !localCalls.length) throw new DoubaoError('模型提出的工具未在本轮声明，或参数不符合声明，调用未执行。', 'INVALID_TOOL_CALL', 422)
       // Native local-command handoff wins to avoid executing the same action twice.
       const calls = localCalls.length ? localCalls : parsed.calls
+      const assistant: Block[] = [
+        ...(textBlock ? [{ type: 'text', text: textBlock.text }] : []),
+        ...calls.map(call => ({ type: 'tool-call', id: call.id, name: call.name, arguments: call.arguments })),
+      ]
       yield* closeText()
       for (const call of calls) {
         const index = nextIndex++
@@ -247,12 +367,20 @@ export class DoubaoAdapter extends LlmAdapterBase {
         yield { type: 'tool-call-delta', index, id: call.id, name: call.name, argumentsDelta: call.arguments }
         yield { type: 'block-end', index, block: { type: 'tool-call', id: call.id, name: call.name, arguments: call.arguments } }
       }
+      options.signal?.throwIfAborted()
+      if (sessionId && conversation) {
+        const assistantHashes = projectMessages([{ role: 'assistant', content: assistant }]).map(message => message.hash)
+        this.conversations.set(sessionId, current, {
+          ...conversation,
+          ...(!options.purpose && assistantHashes.length ? { context: { ...context, messageHashes: [...context.messageHashes, ...assistantHashes] } } : {}),
+        })
+      }
       yield { type: 'finish', reason: { kind: calls.length ? 'tool-calls' : 'stop' } }
     } catch (error) {
       onFailure(error)
       yield* closeText()
       yield this.failureChunk(error, options.signal)
-    }
+    } finally { releaseConversation?.() }
   }
 }
 export function createDoubaoAdapter(deps: AdapterDeps): DoubaoAdapter { return new DoubaoAdapter(deps) }

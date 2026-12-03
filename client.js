@@ -581,9 +581,9 @@ window.__ModuleLoader__.load({
     function formatCredits(value) {
       return Number.isFinite(value) ? value.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : '—'
     }
-    function checkinToday(account) {
+    function checkinToday(status) {
       const today = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)
-      return account?.checkin?.date === today
+      return status?.date === today
     }
     function checkinFailureMessage(value) {
       const message = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : ''
@@ -929,6 +929,28 @@ window.__ModuleLoader__.load({
         return () => { disposed = true; clearInterval(interval); controller?.abort(); accountListeners.delete(listener); window.removeEventListener?.('focus', listener) }
       }, [applyState])
       useEffect(() => {
+        if (!state?.accountCheckingIds?.length) return
+        let disposed = false, timer, controller
+        const poll = async () => {
+          if (!busyRef.current) {
+            controller = new AbortController()
+            const revision = stateRevision.current
+            try {
+              const next = await request('/state', undefined, controller.signal)
+              if (disposed || !mounted.current) return
+              if (revision === stateRevision.current) {
+                applyState(next)
+                setQuota(next.accounts.find((account) => account.id === next.activeAccountId)?.quota || null)
+                if (!next.accountCheckingIds?.length) return
+              }
+            } catch { if (disposed) return }
+          }
+          if (!disposed) timer = setTimeout(poll, 2000)
+        }
+        timer = setTimeout(poll, 2000)
+        return () => { disposed = true; clearTimeout(timer); controller?.abort() }
+      }, [Boolean(state?.accountCheckingIds?.length), applyState])
+      useEffect(() => {
         if (!isLoggingIn(login)) return
         let disposed = false, timer
         const controller = new AbortController()
@@ -1002,7 +1024,9 @@ window.__ModuleLoader__.load({
         const now = Date.now()
         const needsCheck = state.accounts.some((account) => {
           const age = now - Date.parse(account.health?.checkedAt || '')
-          return !account.health || account.health.state === 'unknown' || !Number.isFinite(age) || age < 0 || age >= ACCOUNT_CHECK_INTERVAL_MS
+          const needsHealth = !account.health || account.health.state === 'unknown' || !Number.isFinite(age) || age < 0 || age >= ACCOUNT_CHECK_INTERVAL_MS
+          const signed = checkinToday(account.checkin) && ['success', 'already'].includes(account.checkin.status)
+          return needsHealth || (state.checkinEnabled === true && !signed && !checkinToday(account.checkinCheck))
         })
         if (!needsCheck) return
         const controller = new AbortController()
@@ -1158,7 +1182,7 @@ window.__ModuleLoader__.load({
         h('p', { id: 'dbd-pool-routing-hint', className: 'dbd-routing-note' }, !state.accounts.length ? '请先添加账号，再开启自动切换。' : state.autoSwitch !== true ? '关闭时使用手动选择的当前账号；开启后可勾选参与账号，检查和签到仍覆盖全部账号。' : !(state.accountPoolIds || []).includes(state.activeAccountId) ? '当前账号未入池，新请求仅使用勾选账号；已运行请求保持原账号，自动选择不会改变手动当前账号。' : '仅使用勾选账号，池内当前账号优先；至少保留一个成员，新增账号默认不入池。自动选择不会改变手动当前账号。'),
         state.lastAccountSwitch ? h('p', { className: 'dbd-routing-last-switch', title: prettyTime(state.lastAccountSwitch.at) }, '上次自动选择：' + (state.accounts.find(a => a.id === state.lastAccountSwitch.fromId)?.label || '原账号') + ' → ' + (state.accounts.find(a => a.id === state.lastAccountSwitch.toId)?.label || '备用账号') + ' · ' + ({ selection: '当前账号未入池', insufficient: '账号额度不足', rate_limited: '账号级限流' }[state.lastAccountSwitch.reason] || '账号选择')) : null,
         h('div', { className: 'dbd-actions dbd-pool-toolbar' },
-          h(Button, { disabled: !!busy || !state.accounts.length, busy: busy === '/accounts/check', onClick: () => run('/accounts/check', {}, '只读检查已完成，请查看各账号状态。') }, '检查全部账号'),
+          h(Button, { disabled: !!busy || !state.accounts.length, busy: busy === '/accounts/check', onClick: () => run('/accounts/check', {}, '登录、额度和今日签到状态检查已完成，请查看各账号结果。') }, '检查全部账号'),
           state.checkinEnabled === true && state.accounts.length > 0 ? h(Button, { disabled: !!busy || isLoggingIn(login), busy: busy === '/checkin/all', 'aria-busy': busy === '/checkin/all', onClick: checkinAll }, busy === '/checkin/all' ? '逐个签到中…' : '一键签到') : null,
           h(Button, { icon: 'refresh', disabled: !!busy || !state.accounts.length || quotaLoading, busy: busy === '/quotas/refresh', onClick: refreshQuota }, '刷新额度'),
           state.checkinEnabled === true ? h('label', { className: 'dbd-account-switch-label' }, '自动签到', h('button', { type: 'button', role: 'switch', className: 'dbd-auto-switch', 'aria-label': '自动签到', 'aria-checked': state.autoCheckin === true, 'aria-busy': busy === '/checkin/settings', 'aria-describedby': 'dbd-auto-checkin-hint', disabled: !!busy || isLoggingIn(login) || !state.accounts.length, onClick: () => { if (busyRef.current || isLoggingIn(loginRef.current) || !state.accounts.length) return null; const enabled = state.autoCheckin !== true; return run('/checkin/settings', { enabled }, enabled ? '已开启自动签到，将自动补签今日未完成的账号。' : '已关闭自动签到。') } })) : null),
@@ -1167,9 +1191,14 @@ window.__ModuleLoader__.load({
           const active = account.id === state.activeAccountId, health = account.health || { state: 'unknown' }
           const accountQuota = active ? activeQuota : account.quota
           const accountQuotaError = (active ? quotaError : '') || state.errors?.[account.id]
-          const checkin = checkinToday(account) ? account.checkin : null
+          const claim = checkinToday(account.checkin) ? account.checkin : null
+          const query = checkinToday(account.checkinCheck) ? account.checkinCheck : null
+          const claimed = claim && ['success', 'already'].includes(claim.status)
+          const checkin = claimed || (claim && (!query || Date.parse(claim.checkedAt) >= Date.parse(query.checkedAt))) ? claim : query
           const signed = checkin && ['success', 'already'].includes(checkin.status)
-          const checkinLabel = signed ? '今日已签' : checkin?.status === 'error' ? '签到失败' : checkin?.status === 'unavailable' ? '暂无活动' : '待签到'
+          const checking = (state.accountCheckingIds || []).includes(account.id)
+          const queryFailed = checkin === query && query?.status === 'error'
+          const checkinLabel = signed ? '今日已签' : checking ? '检查中…' : checkin?.status === 'error' ? queryFailed ? '签到查询失败' : '签到失败' : checkin?.status === 'unavailable' ? '暂无活动' : checkin?.status === 'pending' ? '今日未签' : '待检查'
           return h('article', { className: 'dbd-account', 'data-account-id': account.id, 'data-active': active, key: account.id },
             h('div', { className: 'dbd-pool-identity' },
               state.autoSwitch === true ? h('input', { type: 'checkbox', className: 'dbd-pool-member', 'aria-label': '将' + account.label + '加入自动切换账号池', 'aria-describedby': 'dbd-pool-routing-description dbd-pool-routing-hint', checked: (state.accountPoolIds || []).includes(account.id), disabled: !!busy || isLoggingIn(login) || ((state.accountPoolIds || []).length === 1 && (state.accountPoolIds || []).includes(account.id)), onChange: event => { const included = event.target.checked; const accountIds = included ? [...new Set([...(state.accountPoolIds || []), account.id])] : (state.accountPoolIds || []).filter(id => id !== account.id); return run('/accounts/auto-switch', { accountIds }, `${account.label} 已${included ? '加入' : '移出'}自动切换账号池。`) } }) : null,
@@ -1188,8 +1217,8 @@ window.__ModuleLoader__.load({
               h('span', { className: 'dbd-health', title: health.message || '' }, h('span', { className: 'dbd-dot ' + (health.state === 'available' ? 'dbd-dot-good' : health.state === 'unknown' ? '' : 'dbd-dot-bad') }), healthNames[health.state] || '尚未检查'),
               h('span', null, health.checkedAt ? prettyTime(health.checkedAt) : '未检查'),
               h('span', { className: 'dbd-mono dbd-pool-session' }, account.sessionHint || '登录会话已保存')),
-            state.checkinEnabled === true ? h('div', { className: 'dbd-pool-checkin' }, h('span', { className: 'dbd-checkin-pill', 'data-success': !!signed, title: checkin?.message || '点击上方「一键签到」领取积分' }, signed ? h(Icon, { name: 'check', size: 11 }) : null, checkinLabel)) : null,
-            state.checkinEnabled === true && checkin?.status === 'error' ? h('p', { className: 'dbd-description dbd-checkin-error', role: 'status', 'aria-label': account.label + '的签到失败原因' }, checkinFailureMessage(checkin.message)) : null,
+            state.checkinEnabled === true ? h('div', { className: 'dbd-pool-checkin' }, h('span', { className: 'dbd-checkin-pill', 'data-success': !!signed, title: checkin?.message || (checking ? '正在检查今日签到状态' : '点击「检查全部账号」查询今日签到状态') }, signed ? h(Icon, { name: 'check', size: 11 }) : null, checkinLabel)) : null,
+            state.checkinEnabled === true && checkin?.status === 'error' ? h('p', { className: 'dbd-description dbd-checkin-error', role: 'status', 'aria-label': account.label + (queryFailed ? '的签到查询失败原因' : '的签到失败原因') }, checkinFailureMessage(checkin.message)) : null,
             h('div', { className: 'dbd-actions dbd-pool-actions' },
               h(Button, { disabled: !!busy || active, 'aria-label': '切换至 ' + account.label, onClick: () => run('/accounts/activate', { id: account.id }, '当前工作账号已切换，后续请求使用新账号。') }, '切换'),
               h(Button, { className: 'dbd-btn-danger', disabled: !!busy, 'aria-label': '移除账号 ' + account.label, onClick: () => { if (window.confirm('移除「' + account.label + '」及其本机登录会话？不会注销你的豆包账号。')) void run('/accounts/remove', { id: account.id }, '本机账号与登录会话已移除。') } }, '移除')))
@@ -1201,7 +1230,7 @@ window.__ModuleLoader__.load({
             h(Button, { disabled: !!busy || !state.accounts.length, busy: busy === '/accounts/export' && !exportingAccountId, onClick: () => exportAccounts() }, '导出全部')),
           h('span', { className: 'dbd-account-tools-note' }, h(Icon, { name: 'shield', size: 12 }), '会话仅保存在本机')),
         isLoggingIn(login) || login.state === 'error' || login.state === 'cancelled' ? h('div', { className: `dbd-notice dbd-login-status ${login.state === 'error' ? 'dbd-notice-warning' : ''}`, role: 'status' }, h(Icon, { name: isLoggingIn(login) ? 'refresh' : 'info', size: 17, className: isLoggingIn(login) ? 'dbd-spinning' : '' }), h('div', { className: 'dbd-login-hint' }, h('strong', null, isLoggingIn(login) ? '在浏览器中完成豆包登录' : login.state === 'cancelled' ? '登录已取消' : '登录未完成'), h('p', null, login.message || '请在独立窗口扫码或使用手机号登录。'), isLoggingIn(login) ? h('p', null, '登录后切到「工作」模式；如提示缺少工作请求信息，请在该窗口手动发送一条消息。') : null), isLoggingIn(login) ? h(Button, { disabled: !!busy, onClick: () => run('/login/cancel', {}, '登录已取消。') }, '取消登录') : h(Button, { disabled: !!busy, onClick: startLogin }, '重新登录')) : null,
-        h('div', { className: 'dbd-footnote' }, h(Icon, { name: 'info', size: 13 }), h('span', null, '自动登录检查按账号每 24 小时最多一次，也可随时手动检查。点击积分可查看套餐明细。检查账号和刷新额度不会发送模型对话；模型测试会发送实际请求，可能消耗工作额度。账号备份含明文登录凭据，请妥善保管。')))
+        h('div', { className: 'dbd-footnote' }, h(Icon, { name: 'info', size: 13 }), h('span', null, '添加账号后自动检查登录、额度和今日签到状态。自动登录检查按账号每 24 小时最多一次；签到状态按北京时间每日更新，也可随时手动检查。点击积分可查看套餐明细。检查账号不会领取签到奖励或发送模型对话；模型测试会发送实际请求，可能消耗工作额度。账号备份含明文登录凭据，请妥善保管。')))
       const modelsPanel = () => {
         const filtered = models.filter((model) => `${model.name} ${model.id} ${model.modelItemKey}`.toLowerCase().includes(search.toLowerCase()) && (modelFilter === 'all' || model.enabled))
         const enabledModels = models.filter((model) => model.enabled)

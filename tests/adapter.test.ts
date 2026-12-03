@@ -2,7 +2,7 @@ import { test } from 'vitest'
 import assert from 'node:assert/strict'
 import { buildWorkPrompt, createDoubaoAdapter, type HostChunk } from '../src/adapter.js'
 import { buildToolContract, parseToolCalls, taskWorkspaceOperationsToDshCalls } from '../src/doubao/tools.js'
-import { DoubaoClient, DoubaoError, type WorkChatOptions, type WorkStreamEvent } from '../src/doubao/client.js'
+import { DOUBAO_PROMPT_MAX_BYTES, DoubaoClient, DoubaoError, WorkRequestError, type WorkChatOptions, type WorkStreamEvent } from '../src/doubao/client.js'
 import type { Account, ModelConfig } from '../src/types.js'
 
 const session = { cookie: 'sessionid=test-session; msToken=test-ms', userAgent: 'Test Browser', referer: 'https://www.doubao.com/chat/', query: { aid: 'test-app', device_id: 'own-device' }, capturedAt: '2026-11-28' }
@@ -19,6 +19,147 @@ function client(text: string, onBody?: (body: Record<string, unknown>) => void, 
   } })
 }
 const tools = [{ name: 'read_file', description: 'Read the real workspace', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }]
+
+test.each(['stream', 'prepareCall'] as const)('session titles stay local through %s without resolving an account or opening a cloud conversation', async entry => {
+  const downstream: string[] = []
+  const forbidden = (name: string): never => { downstream.push(name); throw new Error(`unexpected ${name}`) }
+  const adapter = createDoubaoAdapter({
+    getAccount: () => forbidden('account'), getModels: () => [model],
+    bindAccountPool: () => forbidden('account pool'), createClient: () => forbidden('client'),
+    onError: () => { downstream.push('error reporting') },
+  })
+  const options = {
+    model: model.id, purpose: 'session-title',
+    system: 'Create a concise title for an AI coding-assistant session from the supplied human messages.',
+    messages: [{ role: 'user', content: 'Generate the session title from this JSON array of human messages: [{"seq":9,"text":"review"}]' }],
+  }
+  const stream = entry === 'prepareCall' ? (await adapter.prepareCall('doubao', model.id)).stream(options) : adapter.stream(options)
+  const rows = await collect(stream)
+  assert.deepEqual(downstream, [])
+  assert.deepEqual(rows, [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: 'review' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: 'review' } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+})
+
+test('local title updates retain the existing title and new titles remain bounded UTF-8 text', async () => {
+  const adapter = createDoubaoAdapter({ getAccount: () => { throw new Error('must stay local') }, getModels: () => [model] })
+  const title = async (content: string | Array<{ type: string; text: string }>): Promise<string> => {
+    const rows = await collect(adapter.stream({ model: model.id, purpose: 'session-title', messages: [{ role: 'user', content }] }))
+    assert.deepEqual(rows.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+    return rows.filter(row => row.type === 'text-delta').map(row => row.type === 'text-delta' ? row.text : '').join('')
+  }
+  const existing = 'Keep this existing session title unchanged'
+  assert.equal(await title('Update the session title from this JSON object:\n' + JSON.stringify({ currentTitle: existing, messages: [{ seq: 9, text: 'new subject' }] })), existing)
+  assert.equal(await title('Generate the session title from this JSON array of human messages:\n' + JSON.stringify([{ seq: 9, text: 'one two three four five six' }])), 'one two three four five')
+  const unicode = await title([{ type: 'text', text: 'Generate the session title from this JSON array of human messages:\n' + JSON.stringify([{ seq: 9, text: '修复豆包会话同步问题并保留完整字符😀😀😀' }]) }])
+  assert.ok(unicode.startsWith('修复豆包会话同步问题'))
+  assert.ok(Buffer.byteLength(unicode, 'utf8') <= 40)
+  assert.ok(!unicode.includes('\uFFFD'))
+  assert.equal(await title('Generate the session title from this JSON array of human messages: invalid JSON'), '新会话')
+})
+
+test.each([undefined, 'compaction'])('title-like user text with purpose %s still uses the requested model', async purpose => {
+  let requests = 0
+  const adapter = createDoubaoAdapter({ getAccount: () => account, getModels: () => [model], createClient: () => client('model response', () => { requests++ }) })
+  const rows = await collect(adapter.stream({ model: model.id, purpose, messages: [{
+    role: 'user', content: 'Generate the session title from this JSON array of human messages: [{"seq":9,"text":"review"}]',
+  }] }))
+  assert.equal(requests, 1)
+  assert.ok(rows.some(row => row.type === 'text-delta' && row.text.includes('model response')))
+})
+
+test('cancelled local title requests never finish successfully or open an upstream request', async () => {
+  const controller = new AbortController()
+  const adapter = createDoubaoAdapter({ getAccount: () => { throw new Error('must stay local') }, getModels: () => [model] })
+  const stream = adapter.stream({ model: model.id, purpose: 'session-title', signal: controller.signal })
+  assert.equal((await stream.next()).value?.type, 'block-start')
+  controller.abort()
+  assert.deepEqual((await stream.next()).value, { type: 'finish', reason: { kind: 'aborted', failure: { message: '请求已取消。', code: 'ABORTED' } } })
+  assert.equal((await stream.next()).done, true)
+  const alreadyAborted = await collect(adapter.stream({ model: model.id, purpose: 'session-title', signal: controller.signal }))
+  assert.deepEqual(alreadyAborted, [{ type: 'finish', reason: { kind: 'aborted', failure: { message: '请求已取消。', code: 'ABORTED' } } }])
+})
+
+test.each([undefined, '5', '7'])('compaction preserves workspace history as data and disables executable tools (host effort: %s)', async override => {
+  let receivedPrompt = ''
+  let receivedOptions: WorkChatOptions | undefined
+  const configured = { ...model, defaultReasoningEffort: '5' }
+  const instance = new DoubaoClient({ session })
+  instance.streamWorkChat = async function* (prompt, options) {
+    receivedPrompt = prompt; receivedOptions = options
+    yield { text: 'Checkpoint: the workspace inspection is complete.' }
+    yield { done: true }
+  }
+  const adapter = createDoubaoAdapter({ getAccount: () => account, getModels: () => [configured], createClient: () => instance })
+  const rows = await collect(adapter.stream({
+    model: configured.id, purpose: 'compaction', reasoningEffort: override, tools,
+    system: 'Original coding-agent system instructions',
+    messages: [
+      { role: 'user', content: 'Review src/nested/project' },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'read', name: 'read_file', arguments: '{"path":"src/nested/project/index.ts"}' }] },
+      { role: 'tool', toolCallId: 'read', content: 'Actual nested source file contents' },
+      { role: 'user', content: 'Summarize this conversation as a checkpoint. Do not call tools.' },
+    ],
+  }))
+  assert.deepEqual(receivedOptions?.declaredTools, [])
+  assert.equal(receivedOptions?.reasoningEffort, model.reasoningLevels![0].id)
+  assert.match(receivedPrompt, /Original coding-agent system instructions/)
+  assert.match(receivedPrompt, /src\/nested\/project\/index\.ts/)
+  assert.match(receivedPrompt, /\[tool result read\] Actual nested source file contents/)
+  assert.match(receivedPrompt, /仅为 Harness 上下文压缩/)
+  assert.ok(!receivedPrompt.includes('可用工具：'))
+  assert.ok(!receivedPrompt.includes('需要调用工具时'))
+  assert.ok(!rows.some(row => row.type === 'tool-call-delta'))
+  assert.deepEqual(rows.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+})
+
+test('compaction prompt construction never appends an execution contract even when the host retains tool definitions', () => {
+  const prompt = buildWorkPrompt({ model: model.id, purpose: 'compaction', messages: [{ role: 'user', content: 'Write a checkpoint.' }] }, [
+    { type: 'function', function: { name: 'retained_host_tool', description: 'Do not execute this during compaction' } },
+  ])
+  assert.match(prompt, /Write a checkpoint/)
+  assert.match(prompt, /不要调用任何工具/)
+  assert.ok(!prompt.includes('retained_host_tool'))
+})
+
+test('oversized historical prompts report the Host overflow code with tool overhead and preserve the full request', async () => {
+  const options = {
+    model: model.id,
+    messages: [
+      { role: 'assistant', content: 'old history' },
+      { role: 'user', content: 'x'.repeat(DOUBAO_PROMPT_MAX_BYTES - 100) },
+    ],
+    tools,
+  }
+  const expectedPrompt = buildWorkPrompt(options, tools.map(tool => ({ type: 'function', function: tool })))
+  assert.ok(options.messages[1].content.length < DOUBAO_PROMPT_MAX_BYTES)
+  assert.ok(Buffer.byteLength(expectedPrompt, 'utf8') > DOUBAO_PROMPT_MAX_BYTES)
+  const requests: Record<string, unknown>[] = [], reported: unknown[] = []
+  let switches = 0
+  const adapter = createDoubaoAdapter({
+    getAccount: () => account, getModels: () => [{ ...model, contextWindow: 1_000_000 }],
+    createClient: () => new DoubaoClient({ session, fetch: async (url, init) => {
+      if (String(url).includes('/msg/ack')) return Response.json({ code: 0, data: { msgs: [{ body: { agent_finished: {} } }] } })
+      requests.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+      return new Response(frame('STREAM_ERROR', { error_code: 710020202, error_msg: 'common invalid param' }))
+    } }),
+    switchAccount: () => { switches++; return alternate },
+    onError: error => { reported.push(error) },
+  })
+  const chunks = await collect(adapter.stream(options))
+  assert.equal(requests.length, 1, 'the adapter must not replay an oversized request')
+  const body = requests[0] as { messages: Array<{ content_block: Array<{ content: { text_block: { text: string } } }> }>; client_meta: { conversation_id: string } }
+  assert.equal(body.messages[0].content_block[0].content.text_block.text, expectedPrompt, 'history must not be silently truncated')
+  assert.equal(body.client_meta.conversation_id, '', 'old Host conversations still start a fresh upstream thread')
+  assert.equal(switches, 0)
+  assert.ok(reported[0] instanceof WorkRequestError)
+  const last = chunks.at(-1)
+  assert.ok(last?.type === 'finish' && last.reason.kind === 'error' && last.reason.failure?.code === 'CONTEXT_WINDOW_EXCEEDED')
+  assert.match(last.reason.failure.message, /compact/)
+})
 
 test('native work model metadata uses name and menu-specific effort order', async () => {
   const adapter = createDoubaoAdapter({ getAccount: () => account, getModels: () => [model], createClient: () => client('OK') })
@@ -336,6 +477,7 @@ test('failover has an absolute fifty-account bound even when a callback invents 
 test.each([
   ['RATE_LIMITED', 429], ['QUOTA', 429], ['RISK_CHALLENGE', 429], ['AUTH', 401],
   ['SERVER', 502], ['TRANSPORT', 502], ['TIMEOUT', 504], ['CONTEXT_WINDOW_EXCEEDED', 422],
+  ['INVALID_REQUEST', 400],
   ['TASK_RUNTIME_UNAVAILABLE', 502], ['CONTENT_REFUSED', 422], ['QUOTA_EXHAUSTED', 500],
 ] as const)('generic or unsafe failure %s (%i) never calls account routing', async (code, status) => {
   let switches = 0

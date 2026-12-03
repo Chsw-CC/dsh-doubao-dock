@@ -2380,6 +2380,7 @@ test('opening settings checks all accounts once, adopts health and quota, and ke
     for (const account of state.accounts) {
       account.health = { state: 'available', checkedAt: new Date(now).toISOString() }
       account.quota = { available: 321, windows: [] }
+      account.checkinCheck = { date: checkinDay(now), checkedAt: new Date(now).toISOString(), status: 'pending' }
     }
     return { ok: true, checks: [] }
   }, { Date: ClockDate })
@@ -2413,7 +2414,10 @@ test.each([
   const now = Date.parse('2026-12-03T04:00:00.000Z')
   class ClockDate extends Date { static now() { return now } }
   const state = manualCheckinState()
-  for (const account of state.accounts) account.health = { state: 'available', checkedAt: new Date(now).toISOString() }
+  for (const account of state.accounts) {
+    account.health = { state: 'available', checkedAt: new Date(now).toISOString() }
+    account.checkinCheck = { date: checkinDay(now), checkedAt: new Date(now).toISOString(), status: 'pending' }
+  }
   state.accounts[1].health.checkedAt = new Date(now - age).toISOString()
   const app = modelPageHarness(state, (path, options) => {
     assert.equal(path, '/accounts/check')
@@ -2434,6 +2438,7 @@ test.each([
   const now = Date.parse('2026-12-03T04:00:00.000Z')
   class ClockDate extends Date { static now() { return now } }
   const state = manualCheckinState()
+  for (const account of state.accounts) account.checkinCheck = { date: checkinDay(now), checkedAt: new Date(now).toISOString(), status: 'pending' }
   state.accounts[0].health = { state: 'available', checkedAt: new Date(now).toISOString() }
   state.accounts[1].health = health
   const app = modelPageHarness(state, (path, options) => {
@@ -2449,7 +2454,10 @@ test.each(['available', 'credentials', 'network', 'error', 'rate_limited'])('a r
   const now = Date.parse('2026-12-03T04:00:00.000Z')
   class ClockDate extends Date { static now() { return now } }
   const state = manualCheckinState()
-  for (const account of state.accounts) account.health = { state: healthState, checkedAt: new Date(now - 60 * 60 * 1000).toISOString() }
+  for (const account of state.accounts) {
+    account.health = { state: healthState, checkedAt: new Date(now - 60 * 60 * 1000).toISOString() }
+    account.checkinCheck = { date: checkinDay(now), checkedAt: new Date(now).toISOString(), status: healthState === 'available' ? 'pending' : 'error' }
+  }
   const app = modelPageHarness(state, (path, options) => {
     assert.equal(path, '/accounts/check')
     assert.deepEqual(JSON.parse(options.body), {})
@@ -2464,6 +2472,46 @@ test.each(['available', 'credentials', 'network', 'error', 'rate_limited'])('a r
   const reopened = modelPageHarness(state, () => { assert.fail('recent failed results must not trigger automatic retries') }, { Date: ClockDate })
   onTestFinished(() => reopened.unmount()); await reopened.flush()
   assert.equal(reopened.requests.some(call => call.path === '/accounts/check'), false)
+})
+
+test.each(['missing status', 'yesterday query', 'yesterday claim'])('Beijing midnight triggers a check with fresh health and %s, then reuses today’s result', async previous => {
+  const beforeMidnight = Date.parse('2026-12-02T15:59:59.999Z'), now = beforeMidnight + 1
+  class ClockDate extends Date { static now() { return now } }
+  const state = manualCheckinState()
+  for (const account of state.accounts) {
+    account.health = { state: 'available', checkedAt: new Date(beforeMidnight).toISOString() }
+    if (previous === 'yesterday query') account.checkinCheck = { date: checkinDay(beforeMidnight), checkedAt: new Date(beforeMidnight).toISOString(), status: 'already' }
+    if (previous === 'yesterday claim') account.checkin = { date: checkinDay(beforeMidnight), checkedAt: new Date(beforeMidnight).toISOString(), status: 'success' }
+  }
+  const app = modelPageHarness(state, (path, options) => {
+    assert.equal(path, '/accounts/check')
+    assert.deepEqual(JSON.parse(options.body), { automatic: true })
+    for (const account of state.accounts) account.checkinCheck = { date: checkinDay(now), checkedAt: new Date(now).toISOString(), status: 'pending' }
+    return { ok: true, checks: [] }
+  }, { Date: ClockDate })
+  onTestFinished(() => app.unmount()); await app.flush()
+  assert.equal(app.requests.filter(call => call.path === '/accounts/check').length, 1)
+  assert.equal(state.accounts[0].health.checkedAt, new Date(beforeMidnight).toISOString(), 'refreshing daily check-in status must not require expiring health')
+  assert.match(app.text, /今日未签/)
+  assert.equal(app.requests.some(call => call.path.startsWith('/checkin')), false)
+  app.unmount()
+  const reopened = modelPageHarness(state, () => { assert.fail('today’s queried status must survive remount') }, { Date: ClockDate })
+  onTestFinished(() => reopened.unmount()); await reopened.flush()
+  assert.equal(reopened.requests.some(call => call.path === '/accounts/check'), false)
+})
+
+test('a confirmed claim today supplies check-in status when health is fresh and no query was saved', async () => {
+  const now = Date.parse('2026-12-03T04:00:00.000Z')
+  class ClockDate extends Date { static now() { return now } }
+  const state = manualCheckinState()
+  for (const account of state.accounts) {
+    account.health = { state: 'available', checkedAt: new Date(now).toISOString() }
+    account.checkin = { date: checkinDay(now), checkedAt: new Date(now).toISOString(), status: 'success' }
+  }
+  const app = modelPageHarness(state, () => { assert.fail('confirmed daily claims do not require an automatic query') }, { Date: ClockDate })
+  onTestFinished(() => app.unmount()); await app.flush()
+  assert.equal(app.requests.some(call => call.path === '/accounts/check'), false)
+  assert.match(app.text, /今日已签/)
 })
 
 test('opening settings without accounts skips checking, and closing cancels a pending opening check', async () => {

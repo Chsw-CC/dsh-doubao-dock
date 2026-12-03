@@ -56,6 +56,7 @@ try{
  await page.getByRole('status').filter({hasText:'工作额度已刷新'}).waitFor()
  const initialQuotaState=await page.request.get(url+'/plugins/dsh-doubao-dock/state').then(response=>response.json())
  assert.equal(accountCheckRequests,0,'opening settings must reuse the demo accounts’ recent health checks')
+ assert.equal(await page.locator('.dbd-checkin-pill').filter({hasText:'今日未签'}).count(),2,'read-only check-in results must distinguish unclaimed rewards from unqueried status')
  for(const account of initialQuotaState.accounts){
   const accountQuota=page.locator(`.dbd-account[data-account-id="${account.id}"] > .dbd-pool-credits`)
   assert.equal(await accountQuota.count(),1)
@@ -63,6 +64,34 @@ try{
   assert.equal(await accountQuota.locator('.dbd-description').filter({hasText:'缓存 · 更新于'}).count(),1)
  }
  checks.push('each account renders its own real-route allowance and cache timestamp after a shared refresh')
+ const checkinStatusPage=await context.newPage()
+ checkinStatusPage.on('pageerror',error=>errors.push(error.message))
+ try{
+  const checkedAt=new Date().toISOString(),date=new Date(Date.now()+8*60*60*1000).toISOString().slice(0,10)
+  const statuses=['pending','already','unavailable','error','error']
+  let statusState={...initialQuotaState,accountCheckingIds:[],accounts:statuses.map((status,index)=>({
+   ...initialQuotaState.accounts[0],id:index===0?initialQuotaState.accounts[0].id:'status-fixture-'+index,label:'签到状态 '+index,
+   health:{state:'available',checkedAt},checkin: index===4?{date,checkedAt,status:'success',reward:20}:undefined,
+   checkinCheck:{date,checkedAt,status,...(status==='error'?{message:'签到状态查询暂不可用，请稍后重试。',code:'CHECKIN_UPSTREAM_ERROR'}:{})},
+  }))}
+  let pendingStateReads=0
+  await checkinStatusPage.route('**/plugins/dsh-doubao-dock/state',route=>{
+   const result=pendingStateReads++===1?{...statusState,accountCheckingIds:[]}:statusState
+   return route.fulfill({json:result})
+  })
+  await checkinStatusPage.goto(url)
+  const statusRow=index=>checkinStatusPage.locator('.dbd-account').filter({hasText:'签到状态 '+index})
+  for(const [index,label] of ['今日未签','今日已签','暂无活动','签到查询失败','今日已签'].entries())await statusRow(index).locator('.dbd-checkin-pill').filter({hasText:label}).waitFor()
+  assert.equal(await statusRow(3).getByLabel('签到状态 3的签到查询失败原因',{exact:true}).textContent(),'签到状态查询暂不可用，请稍后重试。')
+  assert.equal(await statusRow(4).locator('.dbd-checkin-error').count(),0,'a failed query must not hide a confirmed claim')
+  pendingStateReads=0
+  statusState={...statusState,accountCheckingIds:[statusState.accounts[0].id]}
+  await checkinStatusPage.evaluate(()=>window.dispatchEvent(new Event('focus')))
+  await statusRow(0).locator('.dbd-checkin-pill').filter({hasText:'检查中…'}).waitFor()
+  await statusRow(0).locator('.dbd-checkin-pill').filter({hasText:'今日未签'}).waitFor()
+  assert.ok(pendingStateReads>=2,'background account checks must refresh their result without another user action')
+  checks.push('account rows distinguish read-only check-in states, preserve confirmed claims after query failures and refresh background checks automatically')
+ }finally{await checkinStatusPage.close()}
  assert.equal(await page.getByRole('button',{name:'从豆包客户端读取',exact:true}).count(),0)
  assert.equal(await page.getByRole('dialog',{name:'从豆包客户端读取',exact:true}).count(),0)
  checks.push('account page omits the removed native desktop account reading entry')
@@ -623,6 +652,9 @@ checks.push('model checkboxes support label clicks and keyboard selection; draft
  const stateAfterNewLogin=await page.request.get(url+'/plugins/dsh-doubao-dock/state').then(response=>response.json())
  const newlyLoggedInAccount=stateAfterNewLogin.accounts.find(account=>account.label==='新登录的演示账号')
  assert.ok(newlyLoggedInAccount)
+ assert.equal(newlyLoggedInAccount.health?.state,'available','newly added accounts must be checked automatically')
+ assert.equal(newlyLoggedInAccount.checkinCheck?.status,'pending','adding an account must query today’s check-in state without claiming')
+ await page.locator('.dbd-account').filter({hasText:'新登录的演示账号'}).locator('.dbd-checkin-pill').filter({hasText:'今日未签'}).waitFor()
  assert.deepEqual(stateAfterNewLogin.accountPoolIds,[poolCandidate.id],'adding an account must not automatically add it to routing membership')
  await autoSwitch.click()
  await page.waitForFunction(()=>document.querySelector('[role="switch"][aria-label="账号自动切换"]')?.getAttribute('aria-checked')==='true')

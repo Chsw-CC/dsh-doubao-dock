@@ -2,11 +2,11 @@ import { existsSync,mkdirSync,readFileSync,renameSync,writeFileSync,chmodSync,rm
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import type { DockState, Account, PublicAccount, DoubaoSessionSecret, SessionIdentity, Health, QuotaSummary, CheckinStatus, VerifiedAccountImport, Activity, ActivityMetadata, ActivityItem } from './types.js'
+import type { DockState, Account, PublicAccount, DoubaoSessionSecret, SessionIdentity, Health, QuotaSummary, CheckinStatus, CheckinCheck, VerifiedAccountImport, Activity, ActivityMetadata, ActivityItem } from './types.js'
 import { text,validateSession,validateModels,object,InputError } from './validation.js'
 export function configDirectory(env:NodeJS.ProcessEnv=process.env):string{return env.DOUBAO_DOCK_HOME||join(env.APPDATA||env.XDG_CONFIG_HOME||join(homedir(),'.config'),'dsh-doubao-dock')}
 const ACTIVITY_LOG_MAX_BYTES=1024*1024
-function empty():DockState{return{version:2,accounts:[],activeAccountId:null,autoSwitch:false,accountPoolIds:[],models:[],activities:[],health:{},quota:{},autoCheckin:false,checkins:{}}}
+function empty():DockState{return{version:2,accounts:[],activeAccountId:null,autoSwitch:false,accountPoolIds:[],models:[],activities:[],health:{},quota:{},autoCheckin:false,checkins:{},checkinChecks:{}}}
 export class DockStore {
   private data:DockState
   readonly file:string
@@ -26,6 +26,7 @@ export class DockStore {
         if(raw.health&&typeof raw.health==='object'&&!Array.isArray(raw.health))for(const account of accounts){const health=readHealth((raw.health as Record<string,unknown>)[account.id]);if(health)this.data.health[account.id]=health}
         if(raw.quota&&typeof raw.quota==='object'&&!Array.isArray(raw.quota))for(const account of accounts){const quota=readQuota((raw.quota as Record<string,unknown>)[account.id]);if(quota)this.data.quota[account.id]=quota}
         if(raw.checkins&&typeof raw.checkins==='object'&&!Array.isArray(raw.checkins))for(const account of accounts){const status=readCheckin((raw.checkins as Record<string,unknown>)[account.id]);if(status)this.data.checkins[account.id]=status}
+        if(raw.checkinChecks&&typeof raw.checkinChecks==='object'&&!Array.isArray(raw.checkinChecks))for(const account of accounts){const check=readCheckinCheck((raw.checkinChecks as Record<string,unknown>)[account.id]);if(check)this.data.checkinChecks[account.id]=check}
         if(Array.isArray(raw.activities))this.data.activities=boundedActivities(raw.activities.slice(0,200).flatMap(row=>{const activity=readActivity(row);return activity?[activity]:[]}))
       }catch{throw new Error('豆包驿站配置无法读取。为保护原数据，已停止加载；请备份并检查 state.json 后重试。')}
     }
@@ -39,13 +40,13 @@ export class DockStore {
     const tmp=join(this.directory,`.state-${randomUUID()}.tmp`)
     try{writeFileSync(tmp,serialized,{mode:0o600,flag:'wx'});chmodSync(tmp,0o600);renameSync(tmp,this.file);this.data=draft;return result}finally{try{rmSync(tmp,{force:true})}catch{/* A cleanup failure cannot turn a committed atomic replacement into a failed write. */}}
   }
-  publicAccounts():PublicAccount[]{return this.data.accounts.map(({session:_session,...account})=>({...account,sessionHint:'已保存',health:this.data.health[account.id],quota:this.data.quota[account.id],checkin:this.data.checkins[account.id]}))}
+  publicAccounts():PublicAccount[]{return this.data.accounts.map(({session:_session,...account})=>({...account,sessionHint:'已保存',health:this.data.health[account.id],quota:this.data.quota[account.id],checkin:this.data.checkins[account.id],checkinCheck:this.data.checkinChecks[account.id]}))}
   account(id?:string):Account|undefined{const account=this.data.accounts.find(a=>a.id===(id??this.data.activeAccountId));return account?structuredClone(account):undefined}
   saveSession(session:DoubaoSessionSecret,identity:SessionIdentity,label:string|undefined,source:Account['source']):{id:string;updated:boolean}{
     const secret=validateSession(session),safeIdentity=readIdentity(identity)
     const existing=safeIdentity?.userId?this.data.accounts.find(a=>a.identity?.userId===safeIdentity.userId):undefined
     const id=existing?.id??randomUUID(),accountLabel=text(label||existing?.label||safeIdentity?.nickname?.slice(0,80)||'豆包工作账号','账号名称',80)
-    this.mutate(d=>{if(!existing&&d.accounts.length>=50)throw new InputError('最多保存 50 个账号');const a:Account={id,label:accountLabel,session:secret,identity:safeIdentity,source,createdAt:existing?.createdAt??new Date().toISOString()};if(existing)d.accounts[d.accounts.findIndex(x=>x.id===id)]=a;else d.accounts.push(a);if(!existing)d.activeAccountId=id;delete d.health[id];delete d.quota[id];if(!['success','already'].includes(d.checkins[id]?.status))delete d.checkins[id]})
+    this.mutate(d=>{if(!existing&&d.accounts.length>=50)throw new InputError('最多保存 50 个账号');const a:Account={id,label:accountLabel,session:secret,identity:safeIdentity,source,createdAt:existing?.createdAt??new Date().toISOString()};if(existing)d.accounts[d.accounts.findIndex(x=>x.id===id)]=a;else d.accounts.push(a);if(!existing)d.activeAccountId=id;delete d.health[id];delete d.quota[id];delete d.checkinChecks[id];if(!['success','already'].includes(d.checkins[id]?.status))delete d.checkins[id]})
     return{id,updated:Boolean(existing)}
   }
   importAccounts(entries:readonly VerifiedAccountImport[]):{added:number;updated:number;changedSessionIds:string[]}{
@@ -65,7 +66,7 @@ export class DockStore {
         if(existing&&JSON.stringify(existing.session)!==JSON.stringify(entry.session))changedSessionIds.push(id)
         const account:Account={id,label:entry.label,session:entry.session,identity:entry.identity,source:'manual',createdAt:existing?.createdAt??new Date().toISOString()}
         if(existing)d.accounts[d.accounts.findIndex(row=>row.id===id)]=account;else d.accounts.push(account)
-        delete d.health[id];delete d.quota[id]
+        delete d.health[id];delete d.quota[id];delete d.checkinChecks[id]
         if(!['success','already'].includes(d.checkins[id]?.status))delete d.checkins[id]
       }
       d.activeAccountId=hadAccounts?active:d.accounts[0]?.id??null
@@ -181,6 +182,15 @@ function readCheckin(value:unknown):CheckinStatus|undefined{
     ...(typeof row.reward==='number'&&Number.isFinite(row.reward)&&row.reward>=0?{reward:row.reward}:{}),
     ...(Number.isSafeInteger(row.attempts)&&Number(row.attempts)>=1?{attempts:Number(row.attempts)}:{}),
     ...(typeof row.code==='string'&&/^[A-Z_0-9]{1,80}$/.test(row.code)?{code:row.code}:{})}
+}
+function readCheckinCheck(value:unknown):CheckinCheck|undefined{
+  const row=activityObject(value)
+  if(!row||typeof row.date!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(row.date)||!Number.isFinite(Date.parse(row.date))||new Date(row.date).toISOString().slice(0,10)!==row.date)return undefined
+  if(typeof row.checkedAt!=='string'||!Number.isFinite(Date.parse(row.checkedAt)))return undefined
+  const status=activityEnum(row.status,['pending','already','unavailable','error']as const)
+  if(!status)return undefined
+  const message=activityText(row.message,500),code=activityText(row.code,80)
+  return{date:row.date,checkedAt:new Date(row.checkedAt).toISOString(),status,...(message?{message}:{}),...(code&&/^[A-Z_0-9]{1,80}$/.test(code)?{code}:{})}
 }
 function readIdentity(value:unknown):SessionIdentity|undefined{
   if(value===undefined)return undefined

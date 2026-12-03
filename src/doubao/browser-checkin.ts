@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { AuthError, browserCandidates, CdpConnection, DOUBAO_ACCOUNT_URL, parseCookieHeader, terminateBrowser } from '../auth.js'
 import { parseUserId } from '../identity.js'
 import type { DoubaoSessionSecret } from '../types.js'
-import { DAILY_CHECKIN_GROUP, DOUBAO_ORIGIN, number, parseCheckinResult, parseDailyCheckin, PATHS, record, type CheckinResult, type DailyCheckinTask } from './protocol.js'
+import { DAILY_CHECKIN_GROUP, DOUBAO_ORIGIN, number, parseCheckinResult, parseDailyCheckin, PATHS, record, type CheckinObservation, type CheckinResult, type DailyCheckinTask } from './protocol.js'
 
 const PAGE_URL = `${DOUBAO_ORIGIN}/pc/agent-explore?enter_method=fixed_entry`
 const COMPATIBILITY_MARKER = 'SamanthaDoubao/2.38.18'
@@ -124,6 +124,17 @@ interface RequestRecord {
 
 /** Exactly one explicit claim; the official page supplies runtime identity and signatures. */
 export async function checkinWithBrowser(options: BrowserCheckinOptions): Promise<CheckinResult> {
+  return runCheckinBrowser(options, false)
+}
+
+/** Reads today's official activity state without clicking or allowing a claim. */
+export async function getCheckinStatusWithBrowser(options: BrowserCheckinOptions): Promise<CheckinObservation> {
+  return runCheckinBrowser(options, true)
+}
+
+function runCheckinBrowser(options: BrowserCheckinOptions, readOnly: false): Promise<CheckinResult>
+function runCheckinBrowser(options: BrowserCheckinOptions, readOnly: true): Promise<CheckinObservation>
+async function runCheckinBrowser(options: BrowserCheckinOptions, readOnly: boolean): Promise<CheckinResult | CheckinObservation> {
   const expectedUserId = parseUserId(options.expectedUserId)
   if (!expectedUserId || expectedUserId.trim() !== expectedUserId || expectedUserId.length > 200 || /[\u0000-\u001f\u007f]/.test(expectedUserId)) throw fail('IDENTITY_INCOMPLETE', '当前账号缺少稳定用户身份，请重新登录后再签到。', 400)
   const timeoutMs = options.timeoutMs ?? 90_000
@@ -132,7 +143,7 @@ export async function checkinWithBrowser(options: BrowserCheckinOptions): Promis
   const controller = new AbortController(), timer = setTimeout(() => controller.abort(), timeoutMs)
   timer.unref?.()
   const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal
-  let runtime: CheckinBrowserRuntime | undefined, finished = false, forwarded = 0, armed = false, verifiedResult: CheckinResult | undefined
+  let runtime: CheckinBrowserRuntime | undefined, finished = false, forwarded = 0, armed = false, verifiedResult: CheckinResult | CheckinObservation | undefined
   let failure: AuthError | undefined, sequence = 0, claimNetworkId: string | undefined
   const requests = new Map<string, RequestRecord>()
   try {
@@ -159,7 +170,7 @@ export async function checkinWithBrowser(options: BrowserCheckinOptions): Promis
           const url = new URL(String(request?.url))
           valid = url.origin === DOUBAO_ORIGIN && url.pathname === PATHS.checkin && request?.method === 'POST' && record(JSON.parse(String(request.postData)))?.scene === DAILY_CHECKIN_GROUP
         } catch { /* Malformed or unrelated writes are blocked. */ }
-        if (valid && armed && forwarded === 0 && !signal.aborted) {
+        if (!readOnly && valid && armed && forwarded === 0 && !signal.aborted) {
           armed = false
           const networkId = typeof params.networkId === 'string' ? params.networkId : undefined
           if (!networkId) { failure = unconfirmed(); launchTask(call('Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' }).then(() => {})); return }
@@ -172,7 +183,7 @@ export async function checkinWithBrowser(options: BrowserCheckinOptions): Promis
           forwarded++; claimNetworkId = networkId
           launchTask(call('Fetch.continueRequest', { requestId: params.requestId }).then(() => {}))
         } else {
-          if (forwarded === 0) failure = unconfirmed()
+          if (!readOnly && forwarded === 0) failure = unconfirmed()
           launchTask(call('Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' }).then(() => {}))
         }
         return
@@ -283,6 +294,15 @@ export async function checkinWithBrowser(options: BrowserCheckinOptions): Promis
       initial = [...requests.values()].filter(entry => entry.kind === 'activity' && entry.parsed).at(-1)
       if (initial) break
       await delay(100, undefined, { signal })
+    }
+    if (readOnly) {
+      if (initial.task?.rewardFailed) throw fail('CHECKIN_REWARD_FAILED', '豆包签到奖励发放失败，请在官方页面查看。')
+      verifiedResult = !initial.task
+        ? { status: 'unavailable', message: '豆包当前未向该账号提供每日签到活动。' }
+        : initial.task.checkedInToday
+          ? { status: 'already', ...(initial.task.reward !== undefined ? { reward: initial.task.reward } : {}) }
+          : { status: 'pending', message: '今日尚未签到。' }
+      return verifiedResult
     }
     if (!initial.task) return { status: 'unavailable', message: '豆包当前未向该账号提供每日签到活动。' }
     if (initial.task.rewardFailed) throw fail('CHECKIN_REWARD_FAILED', '豆包签到奖励发放失败，请在官方页面查看。')

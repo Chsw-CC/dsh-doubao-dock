@@ -7,14 +7,14 @@ import{createServer}from'node:http'
 import{DockStore}from'../src/store.js'
 import{DockService,checkinDate,publicError,ROUTE_PREFIX}from'../src/service.js'
 import{handleHttp,ROUTES}from'../src/http.js'
-import{CheckinRequestError,DoubaoError,type DoubaoClient}from'../src/doubao/client.js'
+import{CheckinRequestError,DoubaoError,WorkRiskDiagnosticError,type DoubaoClient}from'../src/doubao/client.js'
 import type{Account}from'../src/types.js'
 const session={cookie:'sessionid=private-test-cookie',userAgent:'Test Agent',query:{aid:'a',device_id:'d'},capturedAt:new Date().toISOString()}
 const model={id:'doubao-work-5',name:'测试工作模型',modelItemKey:'5',mode:'work' as const,source:'remote' as const,enabled:true,contextWindow:128000,maxTokens:8192,images:false,reasoning:true,tools:true,thinking:'auto' as const}
 function setup(t:TestContext){
  const dir=mkdtempSync(join(tmpdir(),'doubao-service-test-'));t.onTestFinished(()=>rmSync(dir,{recursive:true,force:true}))
  const store=new DockStore(dir);let notifications=0;const calls:string[]=[]
- const service=new DockService({store,onModelsUpdated:()=>{notifications++},createClient:a=>({listModels:async()=>[model],getIdentity:async()=>({userId:a.id,nickname:a.label}),getQuota:async()=>({available:123,windows:[{name:'套餐积分',remaining:123,total:200}],updatedAt:new Date().toISOString()}),testModel:async()=>{calls.push(a.id);return{latencyMs:42}}})as unknown as DoubaoClient})
+ const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store,onModelsUpdated:()=>{notifications++},createClient:a=>({listModels:async()=>[model],getIdentity:async()=>({userId:a.id,nickname:a.label}),getQuota:async()=>({available:123,windows:[{name:'套餐积分',remaining:123,total:200}],updatedAt:new Date().toISOString()}),testModel:async()=>{calls.push(a.id);return{latencyMs:42}}})as unknown as DoubaoClient})
  return{store,service,calls,notifications:()=>notifications}
 }
 test('login-account selection, free checks, quota, model discovery and billed test form a working flow',async t=>{
@@ -35,6 +35,17 @@ test('invalid operations preserve settings and unknown model tests are blocked b
  await assert.rejects(service.dispatch('POST','/models/test',{id:'unknown'}),/先保存/)
  await service.dispatch('POST','/models/save',{models:[model]});await assert.rejects(service.dispatch('POST','/models/save',{models:[{...model,maxTokens:-1}]}))
  assert.deepEqual(service.getModels(),[model]);await assert.rejects(service.dispatch('POST','/accounts/activate',{id:'missing'}));await assert.rejects(service.dispatch('GET','/accounts/remove',{}))
+})
+
+test('public risk diagnostics retain only safe request-shape metadata',()=>{
+ const failure=new WorkRiskDiagnosticError(new DoubaoError('豆包要求人机验证（710022004）。请停止重试。','RISK_CHALLENGE',429,710022004),{
+  kind:'model-test',promptBytes:42,toolCount:0,effort:'5',continued:false,clearContext:false,riskSource:'upstream',
+ })
+ const safe=publicError(failure)
+ assert.equal(safe.code,'RISK_CHALLENGE')
+ assert.equal(safe.status,429)
+ assert.match(safe.error,/请求形态：模型测试；提示词 42 字节；声明工具 0 个；推理档位 5；会话 新建/)
+ assert.doesNotMatch(safe.error,/cookie|device_id|private/i)
 })
 
 test('removed client-reading endpoints are unregistered and return not found while saved accounts remain compatible',async t=>{
@@ -62,7 +73,7 @@ test('catalog refresh retains a saved reasoning default only while the client st
  const store=new DockStore(dir)
  store.saveSession(session,{userId:'effort-user'},'账号','browser')
  let reasoningLevels=[{id:'3',name:'低',level:3},{id:'8',name:'中',level:8},{id:'5',name:'高',level:5}]
- const service=new DockService({store,createClient:()=>({listModels:async()=>[{...model,reasoningLevels}]})as unknown as DoubaoClient})
+ const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store,createClient:()=>({listModels:async()=>[{...model,reasoningLevels}]})as unknown as DoubaoClient})
  await service.dispatch('POST','/models/discover',{})
  await service.dispatch('POST','/models/save',{models:[{...model,reasoningLevels,defaultReasoningEffort:'8'}]})
  await service.dispatch('POST','/models/discover',{})
@@ -96,7 +107,7 @@ test('a rejected concurrent login cannot rename or change the source of the pend
  const store=new DockStore(dir)
  let persist:((secret:typeof session,identity:{userId:string})=>void|Promise<void>)|undefined
  let state:'idle'|'waiting'='idle'
- const service=new DockService({store,createLogin:options=>{
+ const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store,createLogin:options=>{
   persist=options.onSession
   return{status:()=>({state,message:'test'}),start:()=>{state='waiting';return{state,message:'test'}},cancel:async()=>({state:'cancelled',message:'test'})}as unknown as import('../src/auth.js').BrowserLoginManager
  },createClient:()=>({listModels:async()=>[model]})as unknown as DoubaoClient})
@@ -110,7 +121,7 @@ test('quota arriving after an account switch is never presented as the new accou
  const dir=mkdtempSync(join(tmpdir(),'doubao-quota-race-'));t.onTestFinished(()=>rmSync(dir,{recursive:true,force:true}))
  const store=new DockStore(dir),a=store.saveSession(session,{userId:'A'},'A','browser'),b=store.saveSession(session,{userId:'B'},'B','browser')
  let finish:((quota:{windows:never[];updatedAt:string;available:number})=>void)|undefined
- const service=new DockService({store,createClient:()=>({getQuota:()=>new Promise(resolve=>{finish=resolve})})as unknown as DoubaoClient})
+ const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store,createClient:()=>({getQuota:()=>new Promise(resolve=>{finish=resolve})})as unknown as DoubaoClient})
  await service.dispatch('POST','/accounts/activate',{id:a.id})
  const pending=service.dispatch('GET','/quota');await Promise.resolve();await service.dispatch('POST','/accounts/activate',{id:b.id})
  assert.ok(finish);finish({windows:[],updatedAt:new Date().toISOString(),available:99})
@@ -122,7 +133,7 @@ test.for((['renew','remove','readd','dispose']as const).flatMap(action=>(['succe
   const dir=mkdtempSync(join(tmpdir(),'doubao-account-check-race-')),store=new DockStore(dir)
   const account=store.saveSession(session,{userId:'check-user',nickname:'原身份'},'原账号','browser')
   let finish:((identity:{userId:string;nickname:string})=>void)|undefined,fail:((error:Error)=>void)|undefined,quotaCalls=0
-  const service=new DockService({store,createClient:()=>({getIdentity:()=>new Promise((resolve,reject)=>{finish=resolve;fail=reject}),getQuota:async()=>{quotaCalls++;return{windows:[],updatedAt:new Date().toISOString()}}})as unknown as DoubaoClient})
+  const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store,createClient:()=>({getIdentity:()=>new Promise((resolve,reject)=>{finish=resolve;fail=reject}),getQuota:async()=>{quotaCalls++;return{windows:[],updatedAt:new Date().toISOString()}}})as unknown as DoubaoClient})
   child.onTestFinished(async()=>{await service.dispose();rmSync(dir,{recursive:true,force:true})})
   const pending=service.dispatch('POST','/accounts/check',{id:account.id})
   const rejected=assert.rejects(pending,error=>{assert.equal((error as {status?:number}).status,409);assert.equal((error as {code?:string}).code,action==='dispose'?'DISPOSED':'ACCOUNT_CHANGED');return true})
@@ -148,7 +159,7 @@ test.for((['renew','readd','dispose']as const).flatMap(action=>(['success','fail
   const dir=mkdtempSync(join(tmpdir(),'doubao-account-check-quota-race-')),store=new DockStore(dir)
   const account=store.saveSession(session,{userId:'quota-check-user'},'账号','browser')
   let finish:((quota:{windows:never[];updatedAt:string})=>void)|undefined,fail:((error:Error)=>void)|undefined
-  const service=new DockService({store,createClient:()=>({getIdentity:async()=>({userId:'quota-check-user',nickname:'已验证身份'}),getQuota:()=>new Promise((resolve,reject)=>{finish=resolve;fail=reject})})as unknown as DoubaoClient})
+  const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store,createClient:()=>({getIdentity:async()=>({userId:'quota-check-user',nickname:'已验证身份'}),getQuota:()=>new Promise((resolve,reject)=>{finish=resolve;fail=reject})})as unknown as DoubaoClient})
   child.onTestFinished(async()=>{await service.dispose();rmSync(dir,{recursive:true,force:true})})
   const pending=service.dispatch('POST','/accounts/check',{id:account.id})
   const rejected=assert.rejects(pending,error=>{assert.equal((error as {status?:number}).status,409);assert.equal((error as {code?:string}).code,action==='dispose'?'DISPOSED':'ACCOUNT_CHANGED');return true})
@@ -168,7 +179,7 @@ test('refreshing all account quotas is bounded, returns safe partial failures, a
  const dir=mkdtempSync(join(tmpdir(),'doubao-all-quota-'));t.onTestFinished(()=>rmSync(dir,{recursive:true,force:true}))
  const store=new DockStore(dir),accounts=Array.from({length:9},(_,index)=>store.saveSession({...session,cookie:`sessionid=quota-${index}`},{userId:`quota-${index}`},`账号 ${index}`,'browser'))
  let active=0,maxActive=0;const called:string[]=[]
- const service=new DockService({store,createClient:account=>({getQuota:async()=>{
+ const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store,createClient:account=>({getQuota:async()=>{
   called.push(account.id);active++;maxActive=Math.max(maxActive,active)
   await new Promise(resolve=>setTimeout(resolve,8));active--
   if(account.id===accounts[3].id)throw new Error('sensitive upstream response containing a session value')
@@ -189,7 +200,7 @@ test('refreshing all account quotas is bounded, returns safe partial failures, a
 
 test('refreshing all quotas without accounts returns a useful client error',async t=>{
  const emptyDir=mkdtempSync(join(tmpdir(),'doubao-no-quota-'));t.onTestFinished(()=>rmSync(emptyDir,{recursive:true,force:true}))
- const emptyService=new DockService({store:new DockStore(emptyDir)})
+ const emptyService=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store:new DockStore(emptyDir)})
  await assert.rejects(emptyService.dispatch('POST','/quotas/refresh',{}),/请先登录/)
 })
 
@@ -197,7 +208,7 @@ test('batch refresh discards results for a replaced session or removed account',
  const dir=mkdtempSync(join(tmpdir(),'doubao-stale-batch-'));t.onTestFinished(()=>rmSync(dir,{recursive:true,force:true}))
  const store=new DockStore(dir),replaced=store.saveSession(session,{userId:'replace-user'},'原账号','browser'),removed=store.saveSession(session,{userId:'remove-user'},'移除账号','browser')
  const complete=new Map<string,(value:{available:number;windows:never[];updatedAt:string})=>void>()
- const service=new DockService({store,createClient:account=>({getQuota:()=>new Promise(resolve=>{complete.set(account.id,resolve)})})as unknown as DoubaoClient})
+ const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store,createClient:account=>({getQuota:()=>new Promise(resolve=>{complete.set(account.id,resolve)})})as unknown as DoubaoClient})
  const pending=service.dispatch('POST','/quotas/refresh',{})
  await Promise.resolve()
  assert.equal(complete.size,2)
@@ -223,7 +234,7 @@ test('production check-in stays opt-in at startup and login, then enabling uses 
  store.mutate(d=>{d.models=[model];d.checkins[account.id]=history})
  const savedAccounts=store.snapshot().accounts
  let browserCheckins=0,nodeCheckins=0,discoveries=0,persist:((secret:typeof session,identity:{userId:string})=>void|Promise<void>)|undefined
- const service=new DockService({store,checkinBrowser:async()=>{browserCheckins++;return{status:'success',reward:20}},createClient:()=>({
+ const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store,checkinBrowser:async()=>{browserCheckins++;return{status:'success',reward:20}},createClient:()=>({
   checkin:async()=>{nodeCheckins++;throw new Error('production must not use the Node claim transport')},
   getQuota:async()=>({available:50,windows:[],updatedAt:new Date().toISOString()}),
   listModels:async()=>{discoveries++;return[model]},
@@ -264,7 +275,7 @@ test('production HTTP check-in validates settings and shares confirmed manual re
  const dir=mkdtempSync(join(tmpdir(),'doubao-checkin-disabled-http-')),store=new DockStore(dir)
  let clients=0,browserCheckins=0,nodeCheckins=0,quotaReads=0
  const account=store.saveSession(session,{userId:'disabled-http'},'已保存账号','browser')
- const service=new DockService({store,checkinBrowser:async options=>{
+ const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store,checkinBrowser:async options=>{
   browserCheckins++
   assert.deepEqual(options.session,session)
   assert.equal(options.expectedUserId,'disabled-http');assert.equal(options.directory,dir)
@@ -322,7 +333,7 @@ test('production one-click check-in processes every saved account sequentially a
  store.mutate(data=>{data.checkins[already.id]={date:checkinDate(),checkedAt:new Date().toISOString(),status:'success',reward:8}})
  const order:string[]=[],cookies:string[]=[]
  let inFlight=0,maxInFlight=0,nodeClaims=0
- const service=new DockService({store,checkinBrowser:async options=>{
+ const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store,checkinBrowser:async options=>{
   order.push(options.expectedUserId??'missing');cookies.push(options.session.cookie)
   inFlight++;maxInFlight=Math.max(maxInFlight,inFlight)
   await new Promise(resolve=>setTimeout(resolve,2))
@@ -352,7 +363,7 @@ test('production one-click check-in processes every saved account sequentially a
 test('enabling automation without accounts cannot bypass account requirements or launch a browser',async t=>{
  const dir=mkdtempSync(join(tmpdir(),'doubao-checkin-no-test-client-'))
  let browserCheckins=0
- const service=new DockService({store:new DockStore(dir),preview:true,checkinForTests:true,checkinBrowser:async()=>{browserCheckins++;throw new Error('missing accounts must not open a browser')}})
+ const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store:new DockStore(dir),preview:true,checkinForTests:true,checkinBrowser:async()=>{browserCheckins++;throw new Error('missing accounts must not open a browser')}})
  t.onTestFinished(async()=>{await service.dispose();rmSync(dir,{recursive:true,force:true})})
  assert.equal(service.state().checkinEnabled,true);assert.equal(service.state().autoCheckin,false)
  await assert.rejects(service.dispatch('POST','/checkin/all',{}),/请先登录豆包账号/)
@@ -366,7 +377,7 @@ type BrowserCheckinInput={session:Account['session'];expectedUserId?:string;dire
 function browserCheckinSetup(t:TestContext,perform:(options:BrowserCheckinInput)=>Promise<{status:'success'|'already'|'unavailable';reward?:number}>){
  const dir=mkdtempSync(join(tmpdir(),'doubao-browser-checkin-service-')),store=new DockStore(dir)
  const calls:BrowserCheckinInput[]=[];let nodeClaims=0
- const service=new DockService({store,checkinBrowser:async options=>{calls.push(options);return perform(options)},createClient:()=>({
+ const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store,checkinBrowser:async options=>{calls.push(options);return perform(options)},createClient:()=>({
   checkin:async()=>{nodeClaims++;throw new Error('production must use the browser transport')},
   getQuota:async()=>({available:220,windows:[],updatedAt:new Date().toISOString()}),
  })as unknown as DoubaoClient})
@@ -432,7 +443,7 @@ test('production browser check-in renews a replaced session after aborting its o
 function checkinSetup(t:TestContext,perform:(account:Account,signal?:AbortSignal)=>Promise<{status:'success'|'already'|'unavailable';reward?:number}>=async()=>({status:'success',reward:20})){
  const dir=mkdtempSync(join(tmpdir(),'doubao-checkin-test-')),store=new DockStore(dir)
  const calls:string[]=[],quotaCalls:string[]=[]
- const service=new DockService({store,checkinForTests:true,createClient:account=>({
+ const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store,checkinForTests:true,createClient:account=>({
   checkin:async(signal?:AbortSignal)=>{calls.push(account.id);return perform(account,signal)},
   getQuota:async()=>{quotaCalls.push(account.id);return{available:220,windows:[],updatedAt:new Date().toISOString()}},
  })as unknown as DoubaoClient})
@@ -611,7 +622,7 @@ test('turning automatic check-in off cancels pending results and leaves queued a
 test('confirmed check-in remains successful when the independent credit refresh fails',async t=>{
  const dir=mkdtempSync(join(tmpdir(),'doubao-checkin-credit-failure-')),store=new DockStore(dir)
  const account=store.saveSession(session,{userId:'credit-failure-checkin'},'签到成功','browser')
- const service=new DockService({store,checkinForTests:true,createClient:()=>({checkin:async()=>({status:'success',reward:20}),getQuota:async()=>{throw new Error('private upstream quota details')}})as unknown as DoubaoClient})
+ const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store,checkinForTests:true,createClient:()=>({checkin:async()=>({status:'success',reward:20}),getQuota:async()=>{throw new Error('private upstream quota details')}})as unknown as DoubaoClient})
  t.onTestFinished(async()=>{await service.dispose();rmSync(dir,{recursive:true,force:true})})
  const result=await service.dispatch('POST','/checkin',{id:account.id}) as {ok:boolean;checkin:{status:string;reward:number;message:string}}
  assert.equal(result.ok,true);assert.equal(result.checkin.status,'success');assert.equal(result.checkin.reward,20)
@@ -626,7 +637,7 @@ test('persisted automatic check-in starts without opening settings and its daily
  const dir=mkdtempSync(join(tmpdir(),'doubao-checkin-startup-')),store=new DockStore(dir)
  store.saveSession(session,{userId:'startup-checkin'},'自动签到','browser');store.mutate(d=>{d.autoCheckin=true})
  let calls=0
- const service=new DockService({store:new DockStore(dir),checkinForTests:true,createClient:()=>({checkin:async()=>{calls++;return{status:'success'}},getQuota:async()=>({windows:[],updatedAt:new Date().toISOString()})})as unknown as DoubaoClient})
+ const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store:new DockStore(dir),checkinForTests:true,createClient:()=>({checkin:async()=>{calls++;return{status:'success'}},getQuota:async()=>({windows:[],updatedAt:new Date().toISOString()})})as unknown as DoubaoClient})
  t.onTestFinished(async()=>{await service.dispose();rmSync(dir,{recursive:true,force:true})})
  const flush=async()=>{for(let i=0;i<20;i++)await Promise.resolve()}
  await flush();assert.equal(calls,1,'restoring an enabled service immediately performs today’s check-in')

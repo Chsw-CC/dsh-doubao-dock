@@ -58,6 +58,17 @@ test('direct work requests use the saved reasoning default and preserve explicit
   }
 })
 
+test.each([{ label: 'missing', reasoningLevels: undefined }, { label: 'empty', reasoningLevels: [] }])('$label effort menus honor the fallback ladder', ({ reasoningLevels }) => {
+  const options = { model: { ...model, reasoningLevels }, runtimeRoot: '/private/task', deviceId: 'own-device', aid: 'own-app', clientEnvId: 'own-env' }
+  for (const [requested, expected] of [[undefined, 5], ['3', 3], ['low', 3]] as const) {
+    const body = buildWorkBody('summarize the conversation', { ...options, reasoningEffort: requested })
+    const option = record(body.option)!
+    assert.equal(record(option.model_config)?.reasoning_effort, expected)
+    assert.equal(record(option.conversation_init_ext)?.reasoning_effort, String(expected))
+    assert.equal(record(option.aggregate_params)?.reasoning_effort, String(expected))
+  }
+})
+
 test('the last menu effort is the default while explicit named efforts keep their protocol meaning', () => {
   const configured = { ...model, reasoningLevels: [{ id: '3', name: '低', level: 3 }, { id: '5', name: '高', level: 5 }, { id: '8', name: '中', level: 8 }] }
   const options = { model: configured, runtimeRoot: '/private/task', deviceId: 'own-device', aid: 'own-app', clientEnvId: 'own-env' }

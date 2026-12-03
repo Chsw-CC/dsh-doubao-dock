@@ -103,6 +103,14 @@ export interface CheckinStatus {
   attempts?: number
   code?: string
 }
+/** Read-only daily observation, independent of claim attempts and retry barriers. */
+export interface CheckinCheck {
+  date: string
+  checkedAt: string
+  status: 'pending' | 'already' | 'unavailable' | 'error'
+  message?: string
+  code?: string
+}
 export interface DockState {
   version: 2
   accounts: Account[]
@@ -117,5 +125,6 @@ export interface DockState {
   quota: Record<string, QuotaSummary>
   autoCheckin: boolean
   checkins: Record<string, CheckinStatus>
+  checkinChecks: Record<string, CheckinCheck>
 }
-export interface PublicAccount extends Omit<Account, 'session'> { sessionHint: string; health?: Health; quota?: QuotaSummary; checkin?: CheckinStatus }
+export interface PublicAccount extends Omit<Account, 'session'> { sessionHint: string; health?: Health; quota?: QuotaSummary; checkin?: CheckinStatus; checkinCheck?: CheckinCheck }

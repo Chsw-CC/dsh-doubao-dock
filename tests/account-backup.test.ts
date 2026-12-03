@@ -19,7 +19,7 @@ const verified = (id: string): VerifiedAccountImport => ({ ...entry(id), identit
 function fixture(t: TestContext, verify: (account: Account) => Promise<SessionIdentity> = async account => ({ userId: account.session.query?.device_id })) {
   const directory = mkdtempSync(join(tmpdir(), 'doubao-backup-test-')), store = new DockStore(directory)
   let login: LoginStatus = { state: 'idle', message: 'test' }, persist: BrowserLoginOptions['onSession'] | undefined
-  const service = new DockService({ store, createClient: account => ({ getIdentity: () => verify(account) }) as DoubaoClient, createLogin: options => {
+  const service = new DockService({checkinStatusBrowser:async()=>({status:'pending'}), store, createClient: account => ({ getIdentity: () => verify(account) }) as DoubaoClient, createLogin: options => {
     persist = options.onSession
     return { status: () => login, start: () => { login = { state: 'waiting', message: 'test' }; return login }, cancel: async () => { login = { state: 'cancelled', message: 'test' }; return login } } as BrowserLoginManager
   } })
@@ -254,7 +254,7 @@ test('export file byte limits include the trailing newline used by the browser d
 test('the original raw cookie import route still delegates to the login manager and stores its verified identity', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'doubao-raw-import-test-')), store = new DockStore(directory)
   let received: unknown
-  const service = new DockService({ store, createLogin: options => ({
+  const service = new DockService({checkinStatusBrowser:async()=>({status:'pending'}), store, createLogin: options => ({
     status: () => ({ state: 'idle', message: 'test' }), cancel: async () => ({ state: 'cancelled', message: 'test' }),
     importCookie: async (cookie: string, identity: Omit<DoubaoSessionSecret, 'cookie' | 'capturedAt'>) => {
       received = { cookie, ...identity }; await options.onSession({ cookie, ...identity, capturedAt: new Date().toISOString() }, { userId: 'raw-verified' })

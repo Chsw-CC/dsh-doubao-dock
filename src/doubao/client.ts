@@ -8,6 +8,8 @@ import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { parseUserId } from '../identity.js'
+import type { WorkConversation } from '../conversations.js'
+import { conversationMetadata } from './conversation-meta.js'
 import type { DoubaoSessionSecret, ModelConfig, QuotaSummary, SessionIdentity } from '../types.js'
 import { blockState, buildWorkBody, collectText, DAILY_CHECKIN_GROUP, DEFAULT_BOT_ID, DOUBAO_ORIGIN, number, parseCheckinResult, parseDailyCheckin, parseFrames, parseModels, parseQuota, PATHS, record, string, type CheckinResult, type DailyCheckinTask, type DoubaoFrame } from './protocol.js'
 import { taskWorkspaceOperationsToDshCalls, type EmulatedToolCall, type InboundTool } from './tools.js'
@@ -17,6 +19,79 @@ export class DoubaoError extends Error {
     super(message); this.name = 'DoubaoError'
   }
 }
+/** Reference endpoint measurement; classify only after an actual request rejection.
+ * https://github.com/Wahwayhale/dsh-connect-doubao/blob/0b009753d961d0dc86976ed1d060cf32e3797337/src/doubao-shim.ts#L641-L672
+ */
+export const DOUBAO_PROMPT_MAX_BYTES = 262_144
+const INVALID_PARAM_CODE = 710020202
+interface WorkRequestDiagnostics { promptBytes: number; toolCount: number }
+type WorkRequestDetails = WorkRequestDiagnostics & Pick<DoubaoError, 'status' | 'upstreamCode'>
+const diagnosticCount = (value: number): number => Number.isSafeInteger(value) && value >= 0 ? value : 0
+const oversizedWorkRequest = (error: WorkRequestDetails): boolean => error.status === 413 || (error.upstreamCode === INVALID_PARAM_CODE && diagnosticCount(error.promptBytes) > DOUBAO_PROMPT_MAX_BYTES)
+function workRequestMessage(error: WorkRequestDetails): string {
+  const reason = error.upstreamCode === INVALID_PARAM_CODE ? '上游错误码 710020202' : 'HTTP 413'
+  const diagnostics = `提示词 ${diagnosticCount(error.promptBytes)} 字节，声明工具 ${diagnosticCount(error.toolCount)} 个。`
+  return oversizedWorkRequest(error)
+    ? `豆包拒绝了过大的请求内容（${reason}）：${diagnostics}请先用 /compact 压缩会话或新开会话后重试；单条消息过长时请缩短内容。`
+    : `豆包拒绝了本轮请求参数（${reason}）：${diagnostics}可先用 /compact 压缩会话或新开会话排查；若短会话仍失败，请同步模型目录并反馈诊断。`
+}
+/** Fixed work-request diagnostics; upstream text and prompt content are never retained. */
+export class WorkRequestError extends DoubaoError {
+  readonly promptBytes: number
+  readonly toolCount: number
+  constructor(error: DoubaoError, diagnostics: WorkRequestDiagnostics) {
+    const details = { status: error.status, upstreamCode: error.upstreamCode, promptBytes: diagnosticCount(diagnostics.promptBytes), toolCount: diagnosticCount(diagnostics.toolCount) }
+    const oversized = oversizedWorkRequest(details)
+    super(workRequestMessage(details), oversized ? 'CONTEXT_WINDOW_EXCEEDED' : 'INVALID_REQUEST', oversized ? 413 : 400, error.upstreamCode)
+    this.name = 'WorkRequestError'; this.promptBytes = details.promptBytes; this.toolCount = details.toolCount
+  }
+}
+/** Re-render from numeric fields so an overwritten Error.message cannot enter activity logs. */
+export function formatWorkRequestError(error: WorkRequestError): string { return workRequestMessage(error) }
+export type WorkRequestKind = 'model-test' | 'harness' | 'compaction' | 'direct'
+export interface WorkRequestShape {
+  kind: WorkRequestKind
+  promptBytes: number
+  toolCount: number
+  effort: string
+  continued: boolean
+  clearContext: boolean
+  riskSource: 'upstream' | 'local-block'
+}
+const WORK_REQUEST_KIND_LABELS: Record<WorkRequestKind, string> = {
+  'model-test': '模型测试', harness: 'Harness 生成', compaction: '上下文压缩', direct: '工作请求',
+}
+export class WorkRiskDiagnosticError extends DoubaoError {
+  readonly diagnostics: Readonly<WorkRequestShape>
+  constructor(error: DoubaoError, diagnostics: WorkRequestShape) {
+    super(error.message, error.code, error.status, error.upstreamCode)
+    this.name = 'WorkRiskDiagnosticError'
+    this.diagnostics = Object.freeze({ ...diagnostics })
+  }
+}
+/** Shape-only comparison data; never includes prompt text, cookies, device IDs, or request URLs. */
+export function formatWorkRiskDiagnostics(error: WorkRiskDiagnosticError): string {
+  const value = error.diagnostics
+  const effort = /^[a-z0-9._-]{1,32}$/i.test(value.effort) ? value.effort : '其他'
+  return `请求形态：${WORK_REQUEST_KIND_LABELS[value.kind]}；提示词 ${diagnosticCount(value.promptBytes)} 字节；声明工具 ${diagnosticCount(value.toolCount)} 个；推理档位 ${effort}；会话 ${value.continued ? '续接' : '新建'}；清空上下文 ${value.clearContext ? '是' : '否'}；风控来源 ${value.riskSource === 'upstream' ? '豆包响应' : '本地阻断'}`
+}
+export type WorkStreamPhase = 'request' | 'first-response' | 'response' | 'draining' | 'handoff'
+export interface WorkStreamDiagnostics { receivedBytes: number; frameCount: number; recognizedFrames: number; ackPolls: number; nativeCommands: number }
+const WORK_PHASE_LABELS = { request: '连接豆包服务时', 'first-response': '等待首段响应时', response: '响应尚未结束', draining: '等待任务收尾时', handoff: '本地命令交接未完成' } as const
+function timeoutMessage(phase: WorkStreamPhase, diagnostics: WorkStreamDiagnostics): string {
+  const label = Object.hasOwn(WORK_PHASE_LABELS, phase) ? WORK_PHASE_LABELS[phase] : WORK_PHASE_LABELS.request
+  return `豆包工作请求超时（${label}）。已接收 ${diagnosticCount(diagnostics.receivedBytes)} 字节、${diagnosticCount(diagnostics.frameCount)} 帧，可识别 ${diagnosticCount(diagnostics.recognizedFrames)} 帧；ACK 轮询 ${diagnosticCount(diagnostics.ackPolls)} 次，本地命令 ${diagnosticCount(diagnostics.nativeCommands)} 次。请稍后重新发起。`
+}
+/** Numeric, fixed-schema diagnostics distinguish a silent stream from unhandled frames. */
+export class WorkTimeoutError extends DoubaoError {
+  readonly diagnostics: Readonly<WorkStreamDiagnostics>
+  constructor(readonly phase: WorkStreamPhase, diagnostics: WorkStreamDiagnostics) {
+    const safe = { receivedBytes: diagnosticCount(diagnostics.receivedBytes), frameCount: diagnosticCount(diagnostics.frameCount), recognizedFrames: diagnosticCount(diagnostics.recognizedFrames), ackPolls: diagnosticCount(diagnostics.ackPolls), nativeCommands: diagnosticCount(diagnostics.nativeCommands) }
+    super(timeoutMessage(phase, safe), 'TIMEOUT', 504)
+    this.name = 'WorkTimeoutError'; this.diagnostics = Object.freeze(safe)
+  }
+}
+export function formatWorkTimeoutError(error: WorkTimeoutError): string { return timeoutMessage(error.phase, error.diagnostics) }
 export type CheckinPhase = 'activity' | 'claim' | 'verification'
 /** Fixed request context only; never include request URLs or upstream response text. */
 export class CheckinRequestError extends DoubaoError {
@@ -27,6 +102,9 @@ export class CheckinRequestError extends DoubaoError {
 export interface WorkChatOptions {
   model: ModelConfig
   reasoningEffort?: string
+  requestKind?: WorkRequestKind
+  conversation?: WorkConversation
+  clearContext?: boolean
   declaredTools?: readonly InboundTool[]
   signal?: AbortSignal
   /** Internal replay barrier: upstream accepted the task or began a local command. */
@@ -36,6 +114,7 @@ export interface WorkStreamEvent {
   text?: string
   reasoning?: string
   conversationId?: string
+  conversation?: WorkConversation
   toolCalls?: EmulatedToolCall[]
   /** The remote command was acknowledged as handed off, not reported executed. */
   handoff?: boolean
@@ -45,6 +124,9 @@ interface ClientOptions { session: DoubaoSessionSecret; fetch?: typeof globalThi
 interface Lifecycle { signal: AbortSignal; timeout: () => boolean; stop: () => void }
 interface Handoff { calls: EmulatedToolCall[]; rejected?: string }
 const PUBLIC_QUERY = { aid: '497858', device_platform: 'web', web_platform: 'browser', samantha_web: '1' }
+const WORK_ACK_DRAIN_MS = 1000
+const WORK_ACK_INITIAL_POLL_MS = 250
+const WORK_ACK_MAX_POLL_MS = 1000
 
 /** Message evidence must identify account credits or account-scoped throttling. */
 function accountFailureCode(message?: string): 'QUOTA_EXHAUSTED' | 'ACCOUNT_RATE_LIMITED' | undefined {
@@ -205,12 +287,16 @@ export class DoubaoClient {
     try {
       response = await this.request(path, body, signal)
       let payload: unknown
-      try { payload = await response.json() } catch { throw new DoubaoError('豆包返回了无效 JSON。', 'INVALID_RESPONSE', 502) }
+      try { payload = await response.json() } catch (error) {
+        if (error instanceof Error && error.name === 'AbortError') throw error
+        throw new DoubaoError('豆包返回了无效 JSON。', 'INVALID_RESPONSE', 502)
+      }
       const value = record(payload)
       if (!value) throw new DoubaoError('豆包返回了无效响应。', 'INVALID_RESPONSE', 502)
       const code = number(value.code ?? value.error_code)
       // Campaign/check-in endpoints also use 200 as a successful business code.
       if (code && !(checkinPhase && code === 200) && !(pending && code === 710010702)) throw this.upstream(code, string(value.msg ?? value.message ?? value.error_msg))
+      if (pending) signal.throwIfAborted()
       return value
     } catch (error) {
       if (!checkinPhase) throw error
@@ -291,7 +377,7 @@ export class DoubaoClient {
   /** This intentionally makes one real, billable work-mode generation. */
   async testModel(model: ModelConfig): Promise<{ latencyMs: number }> {
     const start = performance.now()
-    for await (const _event of this.streamWorkChat('请仅回复 OK。不要创建文件或调用本地命令。', { model })) { /* Consume and validate terminal event. */ }
+    for await (const _event of this.streamWorkChat('请仅回复 OK。不要创建文件或调用本地命令。', { model, requestKind: 'model-test' })) { /* Consume and validate terminal event. */ }
     return { latencyMs: Math.round(performance.now() - start) }
   }
 
@@ -320,21 +406,31 @@ export class DoubaoClient {
     return true
   }
 
-  private async localResponder(uniqueKey: string, runtimeRoot: string, done: () => boolean, signal: AbortSignal, tools: readonly InboundTool[], handoff: Handoff, onHandoff: () => void, onProgress?: () => void): Promise<void> {
+  private async localResponder(uniqueKey: string, runtimeRoot: string, done: () => boolean, signal: AbortSignal, idleStop: AbortSignal, tools: readonly InboundTool[], handoff: Handoff, onHandoff: () => void, onCommand: (active: boolean) => void, diagnostics: WorkStreamDiagnostics, onProgress?: () => void): Promise<void> {
     const deviceId = this.session.query?.device_id ?? ''
     const aid = this.session.query?.aid ?? ''
+    const idleSignal = AbortSignal.any([signal, idleStop])
+    const drained = (error: unknown): boolean => idleStop.aborted && !signal.aborted && error instanceof Error && error.name === 'AbortError'
     let seq = 0
     let afterEnd = 0
+    let idleDelay = WORK_ACK_INITIAL_POLL_MS
     while (!signal.aborted) {
+      if (idleStop.aborted) return
       if (done() && afterEnd++ >= 3) return
       const msgId = `${uniqueKey}:${deviceId}:${aid}:message:${seq}`
-      const ack = await this.json(PATHS.ack, { msg_ids: [msgId] }, signal, true)
+      diagnostics.ackPolls += 1
+      let ack: Record<string, unknown>
+      try { ack = await this.json(PATHS.ack, { msg_ids: [msgId] }, idleSignal, true) }
+      catch (error) { if (drained(error)) return; throw error }
       const data = record(ack.data)
       const message = Array.isArray(data?.msgs) ? record(data.msgs[0]) : undefined
       const body = record(message?.body)
       if (body?.agent_finished !== undefined) return
       const call = record(body?.cmd_call)
       if (call) {
+        signal.throwIfAborted()
+        diagnostics.nativeCommands += 1
+        onCommand(true)
         onProgress?.()
         let input: Record<string, unknown> | undefined
         try { input = typeof call.input === 'string' ? record(JSON.parse(call.input)) : record(call.input) } catch { /* Explicit rejection below. */ }
@@ -358,17 +454,26 @@ export class DoubaoClient {
           },
         }, signal)
         await this.json(PATHS.complete, { msg_id: msgId }, signal)
+        signal.throwIfAborted()
+        onCommand(false)
         if (mapped.calls.length) { handoff.calls = mapped.calls; onHandoff(); return }
-        if (!privateMetadata) handoff.rejected = reason
+        if (!privateMetadata) {
+          handoff.rejected = reason
+          throw new DoubaoError(`豆包本地操作未执行：${reason}`, 'LOCAL_EXECUTION_UNAVAILABLE', 422)
+        }
+        idleDelay = WORK_ACK_INITIAL_POLL_MS
         seq += 1
         if (seq >= 128) throw new DoubaoError('工作任务本地命令次数超过本轮上限。', 'TASK_LIMIT', 422)
         continue
       }
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve() }, 180)
-        const abort = (): void => { clearTimeout(timer); reject(new DOMException('请求已取消。', 'AbortError')) }
-        signal.addEventListener('abort', abort, { once: true })
-      })
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => { idleSignal.removeEventListener('abort', abort); resolve() }, idleDelay)
+          const abort = (): void => { clearTimeout(timer); reject(new DOMException('请求已取消。', 'AbortError')) }
+          if (idleSignal.aborted) abort(); else idleSignal.addEventListener('abort', abort, { once: true })
+        })
+      } catch (error) { if (drained(error)) return; throw error }
+      idleDelay = Math.min(idleDelay * 2, WORK_ACK_MAX_POLL_MS)
     }
   }
 
@@ -376,6 +481,26 @@ export class DoubaoClient {
     if (!this.session.query?.device_id || !this.session.query.aid) throw new DoubaoError('工作模式缺少同次登录的请求参数。请重新登录，在打开的豆包窗口切到「工作」并手动发送一条消息。', 'IDENTITY_INCOMPLETE', 422)
     if (options.model.mode !== 'work' || !options.model.modelItemKey) throw new DoubaoError('请选择豆包工作模式模型。', 'INVALID_CONFIG', 422)
     const life = this.lifecycle(options.signal)
+    const idleStop = new AbortController()
+    let drainTimer: ReturnType<typeof setTimeout> | undefined
+    let phase: WorkStreamPhase = 'request'
+    const diagnostics: WorkStreamDiagnostics = { receivedBytes: 0, frameCount: 0, recognizedFrames: 0, ackPolls: 0, nativeCommands: 0 }
+    let commandActive = false
+    let ended = false
+    const scheduleIdleDrain = (): void => {
+      if (!ended || commandActive || idleStop.signal.aborted) return
+      if (drainTimer) clearTimeout(drainTimer)
+      drainTimer = setTimeout(() => idleStop.abort(), WORK_ACK_DRAIN_MS)
+      drainTimer.unref?.()
+    }
+    const setCommandActive = (active: boolean): void => {
+      commandActive = active
+      if (drainTimer) { clearTimeout(drainTimer); drainTimer = undefined }
+      if (!active) scheduleIdleDrain()
+    }
+    const workRequestFailure = (error: DoubaoError): DoubaoError => error.status === 413 || (error.code === 'UPSTREAM_ERROR' && error.upstreamCode === INVALID_PARAM_CODE)
+      ? new WorkRequestError(error, { promptBytes: Buffer.byteLength(prompt, 'utf8'), toolCount: options.declaredTools?.length ?? 0 })
+      : error
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
     let runtimeRoot: string | undefined
     let streamDone = false
@@ -389,48 +514,63 @@ export class DoubaoClient {
       runtimeRoot = await mkdtemp(join(tmpdir(), 'dsh-doubao-task-'))
       const body = buildWorkBody(prompt, {
         model: options.model, reasoningEffort: options.reasoningEffort, runtimeRoot,
+        conversation: options.conversation, clearContext: options.clearContext,
         deviceId: this.session.query.device_id, aid: this.session.query.aid, clientEnvId: this.clientEnvId,
       })
       let response: Response
       try {
         response = await this.request(PATHS.chat, body, life.signal)
       } catch (error) {
-        if (error instanceof DoubaoError && error.status === 413) {
-          const promptBytes = Buffer.byteLength(prompt, 'utf8')
-          const toolCount = options.declaredTools?.length ?? 0
-          throw new DoubaoError(`豆包拒绝了本轮提示词（HTTP 413）：提示词 ${promptBytes} 字节，声明工具 ${toolCount} 个。请减少会话内容或工具后重试。`, 'CONTEXT_WINDOW_EXCEEDED', 413)
-        }
+        if (error instanceof DoubaoError) throw workRequestFailure(error)
         throw error
       }
       if (!response.body) throw new DoubaoError('豆包未返回响应流。', 'EMPTY_RESPONSE', 502)
+      phase = 'first-response'
       reader = response.body.getReader()
       const uniqueKey = String(record(body.option)?.unique_key)
-      responder = this.localResponder(uniqueKey, runtimeRoot, () => streamDone, life.signal, options.declaredTools ?? [], handoff, () => wake({ kind: 'handoff' }), options.onProgress)
+      responder = this.localResponder(uniqueKey, runtimeRoot, () => streamDone, life.signal, idleStop.signal, options.declaredTools ?? [], handoff, () => wake({ kind: 'handoff' }), setCommandActive, diagnostics, options.onProgress)
         .catch(error => { if (!life.signal.aborted) options.onProgress?.(); responderError = error; wake({ kind: 'responder-error', error }) })
       const decoder = new TextDecoder()
       const state = blockState()
       let buffer = ''
-      let ended = false
       let visible = false
       let notifyText = ''
       let chunkText = ''
+      let conversation = options.conversation
+      let pendingConversation: WorkConversation | undefined
       const handle = (frame: DoubaoFrame): WorkStreamEvent | undefined => {
+        diagnostics.frameCount += 1
+        if (['SSE_ACK', 'SSE_REPLY_END', 'STREAM_ERROR', 'FULL_MSG_NOTIFY', 'STREAM_MSG_NOTIFY', 'STREAM_CHUNK', 'CHUNK_DELTA'].includes(frame.event ?? '')) diagnostics.recognizedFrames += 1
         let payload: unknown = {}
         if (frame.data) { try { payload = JSON.parse(frame.data) } catch { throw new DoubaoError('豆包流式帧格式无效。', 'INVALID_RESPONSE', 502) } }
         const value = record(payload)
-        if (frame.event === 'STREAM_ERROR') throw this.upstream(number(value?.error_code) ?? -1, string(value?.error_msg))
+        if (['SSE_ACK', 'FULL_MSG_NOTIFY', 'STREAM_MSG_NOTIFY'].includes(frame.event ?? '')) {
+          const updated = conversationMetadata(conversation, value)
+          if (updated && JSON.stringify(updated) !== JSON.stringify(conversation)) {
+            conversation = updated; pendingConversation = structuredClone(updated)
+            options.onProgress?.()
+          }
+        }
+        if (frame.event === 'STREAM_ERROR') throw workRequestFailure(this.upstream(number(value?.error_code) ?? -1, string(value?.error_msg)))
         if (frame.event === 'SSE_ACK') {
           options.onProgress?.()
           const id = string(record(value?.ack_client_meta)?.conversation_id)
           return id ? { conversationId: id } : undefined
         }
-        if (frame.event === 'SSE_REPLY_END') { options.onProgress?.(); ended = true; return undefined }
+        if (frame.event === 'SSE_REPLY_END') {
+          options.onProgress?.(); ended = true; phase = 'draining'
+          // Each completed command leaves a bounded window for the next ACK.
+          // Active handshakes remain bounded by the overall lifecycle and command count.
+          scheduleIdleDrain()
+          return undefined
+        }
         if (frame.event === 'STREAM_MSG_NOTIFY') {
           options.onProgress?.()
           const content = record(value?.content)
           const ext = record(content?.ext ?? record(value?.message)?.ext ?? value?.ext)
           if (string(ext?.expose_reason)?.includes('agent_err_real_answer')) throw new DoubaoError('豆包工作运行时未能完成本轮任务。', 'TASK_RUNTIME_UNAVAILABLE', 502)
           const collected = collectText(content?.content_block, state)
+          if (collected.text || collected.reasoning) phase = 'response'
           notifyText += collected.text
           visible ||= Boolean(collected.text)
           return collected.text || collected.reasoning ? collected : undefined
@@ -438,6 +578,7 @@ export class DoubaoClient {
         if (frame.event === 'STREAM_CHUNK' || frame.event === 'CHUNK_DELTA') {
           options.onProgress?.()
           const collected = collectText(payload, state)
+          if (collected.text || collected.reasoning) phase = 'response'
           chunkText += collected.text
           // Some servers replay the notify prefix cumulatively; suppress that prefix once.
           if (notifyText && chunkText === collected.text && collected.text.startsWith(notifyText)) collected.text = collected.text.slice(notifyText.length)
@@ -452,39 +593,70 @@ export class DoubaoClient {
         if (next.kind === 'responder-error') throw next.error
         if (next.kind === 'handoff') {
           // A completed transfer is a tool-call boundary, not a completed text reply.
+          life.signal.throwIfAborted()
           yield { toolCalls: handoff.calls, handoff: true }
           return
         }
         const { value, done } = next.read
+        diagnostics.receivedBytes += value?.byteLength ?? 0
         buffer += decoder.decode(value, { stream: !done })
         if (buffer.length > 8_388_608) throw new DoubaoError('豆包流式帧超过大小限制。', 'INVALID_RESPONSE', 502)
         const parsed = parseFrames(buffer + (done && buffer.trim() ? '\n\n' : ''))
         buffer = parsed.rest
-        for (const frame of parsed.frames) { const event = handle(frame); if (event) yield event; if (ended) break }
+        for (const frame of parsed.frames) {
+          const event = handle(frame)
+          if (pendingConversation) { yield { ...event, conversation: pendingConversation }; pendingConversation = undefined }
+          else if (event) yield event
+          if (ended) break
+        }
         if (done || ended) break
       }
       streamDone = true
+      life.signal.throwIfAborted()
+      if (!ended && !handoff.calls.length) {
+        if (responderError) throw responderError
+        throw new DoubaoError('豆包响应流提前断开，未收到 SSE_REPLY_END，本轮未完成。', 'STREAM_CLOSED', 502)
+      }
       await responder
+      life.signal.throwIfAborted()
       if (responderError) throw responderError
       if (handoff.calls.length) { yield { toolCalls: handoff.calls, handoff: true }; return }
-      if (!ended) throw new DoubaoError('豆包响应流提前断开，未收到 SSE_REPLY_END，本轮未完成。', 'STREAM_CLOSED', 502)
       if (handoff.rejected && !handoff.calls.length) throw new DoubaoError(`豆包本地操作未执行：${handoff.rejected}`, 'LOCAL_EXECUTION_UNAVAILABLE', 422)
       if (!visible && !handoff.calls.length) throw new DoubaoError('豆包没有返回正文或可执行的 Harness 工具调用。', 'EMPTY_RESPONSE', 502)
       yield { done: true }
     } catch (error) {
       // Some task runtimes emit 710010702 between upload acceptance and complete.
       // Let the in-flight handshake settle, but never reinterpret risk/content errors.
-      if (error instanceof DoubaoError && error.code === 'TASK_RUNTIME_UNAVAILABLE' && responder) {
+      if (!life.signal.aborted && error instanceof DoubaoError && error.code === 'TASK_RUNTIME_UNAVAILABLE' && responder) {
         let timer: ReturnType<typeof setTimeout> | undefined
         try {
           await Promise.race([responder, new Promise<void>(resolve => { timer = setTimeout(resolve, 1500) })])
-          if (handoff.calls.length) { yield { toolCalls: handoff.calls, handoff: true }; return }
+          if (!life.signal.aborted && handoff.calls.length) { yield { toolCalls: handoff.calls, handoff: true }; return }
+          if (responderError) error = responderError
         } finally { if (timer) clearTimeout(timer) }
       }
-      throw this.failure(error, life)
+      if (life.timeout()) {
+        throw new WorkTimeoutError(commandActive ? 'handoff' : phase, diagnostics)
+      }
+      const failure = this.failure(error, life)
+      if (failure instanceof DoubaoError && failure.code === 'RISK_CHALLENGE') {
+        const effort = options.reasoningEffort ?? options.model.defaultReasoningEffort ?? options.model.reasoningLevels?.at(-1)?.id ?? '5'
+        throw new WorkRiskDiagnosticError(failure, {
+          kind: options.requestKind ?? 'direct',
+          promptBytes: Buffer.byteLength(prompt, 'utf8'),
+          toolCount: options.declaredTools?.length ?? 0,
+          effort: /^[a-z0-9._-]{1,32}$/i.test(effort) ? effort : 'other',
+          continued: Boolean(options.conversation),
+          clearContext: options.clearContext === true,
+          riskSource: failure.upstreamCode === 710022004 ? 'upstream' : 'local-block',
+        })
+      }
+      throw failure
     }
     finally {
       streamDone = true
+      if (drainTimer) clearTimeout(drainTimer)
+      idleStop.abort()
       life.stop()
       try { await reader?.cancel() } catch { /* Preserve original failure. */ }
       reader?.releaseLock()
