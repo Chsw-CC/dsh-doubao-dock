@@ -3,13 +3,15 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium } from '@playwright/test'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
-const artifacts = join(root, 'test-results', 'market')
-const assets = join(root, 'docs', 'assets')
+// Keep report/manifest paths relative to the project while optionally redirecting generated files.
+const outputRoot = process.env.DOUBAO_SCREENSHOT_OUTPUT_DIR ? resolve(process.env.DOUBAO_SCREENSHOT_OUTPUT_DIR) : root
+const artifacts = join(outputRoot, 'test-results', 'market')
+const assets = join(outputRoot, 'docs', 'assets')
 for (const directory of [artifacts, assets]) mkdirSync(directory, { recursive: true })
 const server = spawn(process.execPath, ['--import', 'tsx', 'scripts/preview.ts', '--demo'], {
   cwd: root, env: { ...process.env, PORT: '0' }, stdio: ['ignore', 'pipe', 'pipe'],
@@ -79,16 +81,16 @@ try {
     }
     return route.continue()
   })
-  const openingCheck = page.waitForResponse(response => response.url().endsWith('/accounts/check') && response.request().method() === 'POST')
   await page.goto(url)
-  assert.equal((await openingCheck).ok(), true, 'Opening settings must complete its automatic account check')
   await page.getByRole('heading', { name: '账号池', exact: true }).waitFor()
-  await page.waitForFunction(() => !document.querySelector('.dbd-pool-toolbar button')?.disabled && [...document.querySelectorAll('.dbd-pool-credits summary strong')].length === 2 && [...document.querySelectorAll('.dbd-pool-credits summary strong')].every(element => element.textContent === '3,280'))
-  assert.equal(requests.accountChecks, 1)
+  await page.waitForFunction(() => !document.querySelector('.dbd-pool-toolbar button')?.disabled && document.querySelector('.dbd-account[data-active=true] .dbd-pool-credits summary strong')?.textContent === '3,280')
+  assert.equal(requests.accountChecks, 0, 'Opening settings must reuse the demo accounts’ recent health checks')
   assert.equal(requests.checkins, 0, 'Opening settings must not claim check-in rewards')
   assert.equal(await page.getByRole('switch', { name: '账号自动切换', exact: true }).getAttribute('aria-checked'), 'false')
   await page.getByRole('button', { name: '刷新额度', exact: true }).click()
   await page.getByRole('status').filter({ hasText: '工作额度已刷新' }).waitFor()
+  assert.equal(await page.locator('.dbd-pool-credits summary strong').count(), 2)
+  assert.deepEqual(await page.locator('.dbd-pool-credits summary strong').allTextContents(), ['3,280', '3,280'])
   await page.getByRole('button', { name: '关闭提示', exact: true }).click()
   await page.evaluate(() => document.fonts.ready)
   const overviewBuffer = await page.locator('#root').screenshot({ path: join(artifacts, 'source-overview.png') })
@@ -176,7 +178,7 @@ try {
   await page.getByRole('status').filter({ hasText: '多账号签到完成：新增领取 2 个' }).waitFor()
   await page.waitForFunction(() => document.querySelectorAll('.dbd-checkin-pill[data-success="true"]').length === 2 && [...document.querySelectorAll('.dbd-pool-credits summary strong')].every(element => element.textContent === '3,300') && !document.querySelector('.dbd-pool-toolbar button')?.disabled)
   assert.equal(requests.checkins, 1, 'Only the explicit click may claim demo check-in rewards')
-  assert.equal(requests.accountChecks, 1, 'Switching settings tabs must not repeat the opening account check')
+  assert.equal(requests.accountChecks, 0, 'Switching settings tabs must retain the recent account-check cache')
   await captureFeature('checkin-demo.png')
   await page.getByRole('button', { name: '切换主题 ◐', exact: true }).click()
   await captureFeature('dark-demo.png')

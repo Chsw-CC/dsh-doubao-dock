@@ -34,7 +34,7 @@ export interface AdapterDeps {
   /** Select a different account only for an explicit failure before upstream progress. */
   switchAccount?: (failed: Account, attemptedIds: ReadonlySet<string>, error: unknown, expectedRevision?: number) => Account | undefined
   attachments?: () => unknown
-  onError?: (error: unknown) => void
+  onError?: (error: unknown, account?: Account) => void
   createClient?: (account: Account) => DoubaoClient
 }
 
@@ -124,9 +124,9 @@ export class DoubaoAdapter extends LlmAdapterBase {
     this.clients.set(signature, client)
     return client
   }
-  private reportFailure(error: unknown, signal?: AbortSignal): void {
+  private reportFailure(error: unknown, signal?: AbortSignal, account?: Account): void {
     if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) return
-    try { void Promise.resolve(this.deps.onError?.(error)).catch(() => {}) } catch { /* Diagnostics are best effort. */ }
+    try { void Promise.resolve(this.deps.onError?.(error, account ? structuredClone(account) : undefined)).catch(() => {}) } catch { /* Diagnostics are best effort. */ }
   }
   private failureChunk(error: unknown, signal?: AbortSignal): HostChunk {
     const aborted = signal?.aborted || (error instanceof Error && error.name === 'AbortError')
@@ -179,7 +179,7 @@ export class DoubaoAdapter extends LlmAdapterBase {
         } catch { /* An optional routing failure must preserve the original upstream error. */ }
       }
       if (!nextCalled && !options.signal?.aborted) { try { binding?.recordFailure?.(failure) } catch { /* Pool diagnostics must not replace generation errors. */ } }
-      this.reportFailure(failure, options.signal)
+      this.reportFailure(failure, options.signal, current)
       yield options.signal?.aborted ? this.failureChunk(new DOMException('请求已取消。', 'AbortError'), options.signal) : terminal
       return
     }

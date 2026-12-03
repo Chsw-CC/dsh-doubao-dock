@@ -28,6 +28,8 @@ interface FixtureOptions {
   closeOnClick?: boolean
   deferClaim?: boolean
   abortOnClick?: AbortController
+  abortOnClaim?: AbortController
+  abortOnClose?: AbortController
   clickPoint?: { x: unknown; y: unknown }
   buttonOccluded?: boolean
   wrongOrigin?: boolean
@@ -79,6 +81,7 @@ function fixture(options: FixtureOptions = {}) {
       if (method === 'Fetch.failRequest') { blocked++; return {} }
       if (method === 'Fetch.continueRequest') {
         allowed++
+        if (options.abortOnClaim) { options.abortOnClaim.abort(); return {} }
         if (!options.suppressClaimFinish) response('claim-1', options.claim ?? { code: 0, data: { checked_in: true, idempotent: false, reward_status: 3, reward_amount: 200 } }, options.claimHttpStatus ?? 200, options.rawClaim)
         if (!options.suppressConfirmation) activity(options.after ?? task(true))
         return {}
@@ -121,7 +124,7 @@ function fixture(options: FixtureOptions = {}) {
       return {}
     },
   }
-  const runtime: CheckinBrowserRuntime = { cdp, sessionId: 'owned-page', targetId: 'owned-target', isClosed: () => browserClosed, close: async () => { closed++; if (options.cleanupError) throw new Error('fixture-private cleanup path') } }
+  const runtime: CheckinBrowserRuntime = { cdp, sessionId: 'owned-page', targetId: 'owned-target', isClosed: () => browserClosed, close: async () => { closed++; options.abortOnClose?.abort(); if (options.cleanupError) throw new Error('fixture-private cleanup path') } }
   const run = (extra: Partial<BrowserCheckinOptions> = {}) => checkinWithBrowser({ session, expectedUserId: 'fixture-user', directory: '/never-open-a-real-profile', timeoutMs: 1500, launch: async () => runtime, ...extra })
   return { run, commands, stats: () => ({ identities, clicks, allowed, blocked, closed }) }
 }
@@ -205,6 +208,31 @@ test('early user clicks are blocked and duplicate requests never produce a secon
   const duplicate = fixture({ duplicate: true })
   assert.equal((await duplicate.run()).status, 'success')
   assert.equal(duplicate.stats().allowed, 1); assert.equal(duplicate.stats().blocked, 1); assert.equal(duplicate.stats().clicks, 1)
+})
+
+test('the submission barrier is persisted once before releasing the only valid claim', async () => {
+  const f = fixture({ duplicate: true })
+  let barriers = 0
+  assert.equal((await f.run({ onClaimSubmitted: () => {
+    barriers++
+    assert.equal(f.stats().allowed, 0)
+    assert.equal(f.commands.some(command => command.method === 'Fetch.continueRequest'), false)
+  } })).status, 'success')
+  assert.equal(barriers, 1)
+  assert.equal(f.stats().allowed, 1); assert.equal(f.stats().blocked, 1); assert.equal(f.stats().closed, 1)
+})
+
+test('a failed submission barrier blocks the claim and never exposes the storage error', async () => {
+  const f = fixture()
+  let barriers = 0
+  await assert.rejects(f.run({ onClaimSubmitted: () => {
+    barriers++
+    assert.equal(f.stats().allowed, 0)
+    throw new Error('fixture-private storage directory')
+  } }), errorCode('CHECKIN_PERSIST_FAILED'))
+  assert.equal(barriers, 1)
+  assert.equal(f.stats().allowed, 0); assert.equal(f.stats().blocked, 1); assert.equal(f.stats().closed, 1)
+  assert.equal(f.commands.some(command => command.method === 'Fetch.continueRequest'), false)
 })
 
 test('ambiguous visible buttons fail without any write', async () => {
@@ -329,6 +357,28 @@ test('parent abort, browser close, timeout and launch failure do not leak or ret
   await assert.rejects(timed.run({ timeoutMs: 20 }), errorCode('TIMEOUT'))
   assert.equal(timed.stats().allowed, 0); assert.equal(timed.stats().closed, 1)
   await assert.rejects(f.run({ launch: async () => { throw new Error('fixture-private URL=a_bogus') } }), errorCode('BROWSER_PROTOCOL'))
+})
+
+test.each([false, true])('cancelling a forwarded claim preserves the unconfirmed outcome even when cleanup fails: %s', async cleanupError => {
+  const controller = new AbortController(), f = fixture({ abortOnClaim: controller, cleanupError })
+  await assert.rejects(f.run({ signal: controller.signal }), error => {
+    assert.ok(errorCode('CHECKIN_UNCONFIRMED')(error))
+    assert.match((error as AuthError).message, /勿重复提交/)
+    if (cleanupError) assert.match((error as AuthError).message, /清理失败/)
+    return true
+  })
+  assert.equal(controller.signal.aborted, true)
+  assert.equal(f.stats().clicks, 1); assert.equal(f.stats().allowed, 1); assert.equal(f.stats().closed, 1)
+})
+
+test.each([false, true])('cancelling during browser cleanup preserves an already confirmed reward: %s', async cleanupError => {
+  const controller = new AbortController(), f = fixture({ abortOnClose: controller, cleanupError })
+  const result = await f.run({ signal: controller.signal })
+  assert.equal(result.status, 'success'); assert.equal(result.reward, 200)
+  if (cleanupError) assert.match(result.message ?? '', /结果已确认.*清理失败/)
+  assert.equal(controller.signal.aborted, true)
+  assert.equal(f.stats().identities, 3)
+  assert.equal(f.stats().clicks, 1); assert.equal(f.stats().allowed, 1); assert.equal(f.stats().closed, 1)
 })
 
 

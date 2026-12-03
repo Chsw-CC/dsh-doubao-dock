@@ -5,6 +5,7 @@ import{tmpdir}from'node:os'
 import{join}from'node:path'
 import{DockStore}from'../src/store.js'
 import{validateModels,validateSession}from'../src/validation.js'
+import type{ActivityMetadata}from'../src/types.js'
 function scratch(t:TestContext){const dir=mkdtempSync(join(tmpdir(),'doubao-store-test-'));t.onTestFinished(()=>rmSync(dir,{recursive:true,force:true}));return dir}
 const session={cookie:'sessionid=test-only-not-a-real-session; sid_tt=test',userAgent:'Test Browser/1',query:{aid:'test',device_id:'test-device'},capturedAt:'2026-11-28T10:00:00Z'}
 const model={id:'work-5',name:'工作模型',modelItemKey:'5',mode:'work',source:'manual',enabled:true,contextWindow:128000,maxTokens:8192,images:false,reasoning:true,tools:true,thinking:'auto'}
@@ -142,4 +143,262 @@ test('persisted automatic failure attempts and stop codes survive a restart',t=>
  assert.deepEqual(new DockStore(dir).snapshot().checkins[account.id],failed,'a restart must not reset the retry budget or a credential stop')
  store.saveSession({...session,cookie:'sessionid=retry-with-new-session',capturedAt:'2026-11-29T02:00:00.000Z'},{userId:'retry-state-checkin'},undefined,'browser')
  assert.equal(store.snapshot().checkins[account.id],undefined,'renewed credentials allow a fresh attempt')
+})
+
+test('validated login health survives a restart without exposing saved session credentials',t=>{
+ const dir=scratch(t),store=new DockStore(dir)
+ const states=['available','credentials','rate_limited','network','error','unknown']as const
+ const accounts=states.map((state,index)=>store.saveSession({...session,cookie:`sessionid=health-secret-${index}`},{userId:`health-user-${index}`},state,'browser'))
+ store.mutate(d=>{for(const[index,state]of states.entries())d.health[accounts[index].id]={state,checkedAt:'2026-11-29T09:00:00+08:00',latencyMs:index/2,message:`检查结果 ${index}`}})
+ const restored=new DockStore(dir)
+ for(const[index,state]of states.entries()){
+  const expected={state,checkedAt:'2026-11-29T01:00:00.000Z',latencyMs:index/2,message:`检查结果 ${index}`}
+  assert.deepEqual(restored.snapshot().health[accounts[index].id],expected)
+  assert.deepEqual(restored.publicAccounts()[index].health,expected)
+ }
+ const publicData=JSON.stringify(restored.publicAccounts())
+ assert.ok(!publicData.includes('health-secret-'));assert.ok(!publicData.includes(session.userAgent))
+})
+
+test('invalid and orphaned login health is ignored and optional health fields are sanitized',t=>{
+ const dir=scratch(t),store=new DockStore(dir),checkedAt='2026-11-29T01:00:00.000Z'
+ const accounts=Array.from({length:8},(_,index)=>store.saveSession({...session,cookie:`sessionid=invalid-health-${index}`},{userId:`invalid-health-${index}`},`账号 ${index}`,'browser'))
+ const raw=JSON.parse(readFileSync(store.file,'utf8'))
+ raw.health={
+  [accounts[0].id]:{state:'available',checkedAt,latencyMs:8,message:'登录有效'},
+  [accounts[1].id]:{state:'invented-status',checkedAt},
+  [accounts[2].id]:{state:'available'},
+  [accounts[3].id]:{state:'available',checkedAt:'not-a-time'},
+  [accounts[4].id]:[],
+  [accounts[5].id]:null,
+  [accounts[6].id]:{state:'available',checkedAt:123},
+  [accounts[7].id]:{state:'network',checkedAt,latencyMs:-1,message:'x'.repeat(501),session:{cookie:session.cookie}},
+  orphan:{state:'available',checkedAt},
+ }
+ writeFileSync(store.file,JSON.stringify(raw))
+ const restored=new DockStore(dir)
+ assert.equal(restored.snapshot().accounts.length,8)
+ assert.deepEqual(Object.keys(restored.snapshot().health),[accounts[0].id,accounts[7].id])
+ assert.deepEqual(restored.snapshot().health[accounts[0].id],{state:'available',checkedAt,latencyMs:8,message:'登录有效'})
+ assert.deepEqual(restored.snapshot().health[accounts[7].id],{state:'network',checkedAt})
+ assert.ok(!JSON.stringify(restored.publicAccounts()).includes(session.cookie))
+ for(const invalid of [null,[],'invalid']){
+  raw.health=invalid;writeFileSync(store.file,JSON.stringify(raw))
+  assert.deepEqual(new DockStore(dir).snapshot().health,{})
+ }
+})
+
+test('quota caches restore real amounts, percentages and unknown balances without exposing extra fields',t=>{
+ const dir=scratch(t),store=new DockStore(dir),updatedAt='2026-12-03T09:00:00+08:00'
+ const accounts=Array.from({length:3},(_,index)=>store.saveSession({...session,cookie:`sessionid=quota-cache-${index}`},{userId:`quota-cache-${index}`},`账号 ${index}`,'browser'))
+ const raw=JSON.parse(readFileSync(store.file,'utf8'))
+ raw.quota={
+  [accounts[0].id]:{planName:'标准套餐',available:0,expiringSoon:30.22,updatedAt,windows:[{name:'套餐积分',total:100.5,used:100.5,remaining:0,unit:'积分',resetAt:'2026-12-04T09:00:00+08:00',cookie:session.cookie}],session,query:session.query},
+  [accounts[1].id]:{updatedAt,windows:[{name:'5 小时额度',total:100,used:25,remaining:75,unit:'%'}]},
+  [accounts[2].id]:{updatedAt,windows:[{name:'尚未返回数值'}]},
+ }
+ const before=JSON.stringify(raw);writeFileSync(store.file,before)
+ const restored=new DockStore(dir),quotas=restored.snapshot().quota
+ assert.deepEqual(quotas[accounts[0].id],{planName:'标准套餐',available:0,expiringSoon:30.22,updatedAt:'2026-12-03T01:00:00.000Z',windows:[{name:'套餐积分',total:100.5,used:100.5,remaining:0,unit:'积分',resetAt:'2026-12-04T01:00:00.000Z'}]})
+ assert.deepEqual(quotas[accounts[1].id],{updatedAt:'2026-12-03T01:00:00.000Z',windows:[{name:'5 小时额度',total:100,used:25,remaining:75,unit:'%'}]})
+ assert.deepEqual(quotas[accounts[2].id],{updatedAt:'2026-12-03T01:00:00.000Z',windows:[{name:'尚未返回数值'}]},'unknown balances must not become zero or be derived from percentage windows')
+ assert.deepEqual(restored.publicAccounts().map(account=>account.quota),accounts.map(account=>quotas[account.id]))
+ assert.equal(readFileSync(store.file,'utf8'),before,'loading a quota cache must not rewrite the existing configuration')
+ const publicData=JSON.stringify(restored.publicAccounts())
+ assert.ok(!publicData.includes(session.cookie));assert.ok(!publicData.includes(session.userAgent));assert.ok(!publicData.includes('device_id'))
+})
+
+test('invalid and orphaned quota caches are isolated and optional fields use a bounded allowlist',t=>{
+ const store=new DockStore(scratch(t)),updatedAt='2026-12-03T01:00:00.000Z'
+ const accounts=Array.from({length:9},(_,index)=>store.saveSession({...session,cookie:`sessionid=invalid-quota-${index}`},{userId:`invalid-quota-${index}`},`账号 ${index}`,'browser'))
+ const raw=JSON.parse(readFileSync(store.file,'utf8'))
+ raw.quota={
+  [accounts[0].id]:null,
+  [accounts[1].id]:[],
+  [accounts[2].id]:{windows:[]},
+  [accounts[3].id]:{updatedAt:'not-a-date',windows:[]},
+  [accounts[4].id]:{updatedAt:123,windows:[]},
+  [accounts[5].id]:{updatedAt,windows:{}},
+  [accounts[6].id]:{updatedAt,windows:[]},
+  [accounts[7].id]:{updatedAt,available:-1,expiringSoon:'20',planName:'x'.repeat(201),session,windows:[null,[],{}, {name:123},{name:'unsafe\nname'},{name:'x'.repeat(201)},{name:'合法窗口',remaining:-1,total:'100',used:null,unit:'x'.repeat(41),resetAt:'not-a-date',cookie:session.cookie},{name:'百分比',remaining:0,total:100,used:100,unit:'%',resetAt:123}]},
+  [accounts[8].id]:{updatedAt,available:null,expiringSoon:-1,planName:'unsafe\u007fplan',windows:Array.from({length:205},(_,index)=>({name:'窗口 '+index}))},
+  orphan:{updatedAt,available:999,windows:[]},
+ }
+ writeFileSync(store.file,JSON.stringify(raw))
+ const restored=new DockStore(store.directory),quotas=restored.snapshot().quota
+ assert.equal(restored.snapshot().accounts.length,accounts.length)
+ assert.deepEqual(Object.keys(quotas),accounts.slice(6).map(account=>account.id))
+ assert.deepEqual(quotas[accounts[6].id],{updatedAt,windows:[]})
+ assert.deepEqual(quotas[accounts[7].id],{updatedAt,windows:[{name:'合法窗口'},{name:'百分比',remaining:0,total:100,used:100,unit:'%'}]})
+ assert.deepEqual(quotas[accounts[8].id],{updatedAt,windows:Array.from({length:200},(_,index)=>({name:'窗口 '+index}))})
+ for(const invalid of [null,[],'invalid']){
+  raw.quota=invalid;writeFileSync(store.file,JSON.stringify(raw))
+  assert.deepEqual(new DockStore(store.directory).snapshot().quota,{})
+ }
+})
+
+test.for(['renew','import']as const)('replacing credentials by %s clears restored login health', (operation,t)=>{
+ const dir=scratch(t),store=new DockStore(dir),account=store.saveSession(session,{userId:'health-renewal'},'主账号','browser')
+ store.mutate(d=>{d.health[account.id]={state:'available',checkedAt:'2026-11-29T01:00:00.000Z'};d.quota[account.id]={available:42,windows:[],updatedAt:'2026-11-29T01:00:00.000Z'}})
+ const restored=new DockStore(dir)
+ assert.ok(restored.snapshot().health[account.id])
+ assert.ok(restored.snapshot().quota[account.id])
+ const renewed={...session,cookie:'sessionid=health-renewed-session',capturedAt:'2026-11-29T02:00:00.000Z'}
+ if(operation==='renew')restored.saveSession(renewed,{userId:'health-renewal'},undefined,'browser')
+ else restored.importAccounts([{label:'主账号',session:renewed,identity:{userId:'health-renewal'}}])
+ assert.equal(restored.snapshot().health[account.id],undefined)
+ assert.equal(new DockStore(dir).snapshot().health[account.id],undefined)
+ assert.equal(restored.snapshot().quota[account.id],undefined)
+ assert.equal(new DockStore(dir).snapshot().quota[account.id],undefined)
+ assert.equal(restored.account()?.session.cookie,renewed.cookie)
+})
+
+test('structured activity snapshots and confirmed batch rewards survive renames, removal and restart',t=>{
+ const dir=scratch(t),store=new DockStore(dir)
+ const first=store.saveSession(session,{userId:'activity-first'},'开发账号','browser')
+ const second=store.saveSession({...session,cookie:'sessionid=activity-second'},{userId:'activity-second'},'备用账号','browser')
+ const batch:ActivityMetadata={category:'checkin',title:'自动签到',detail:'新增领取 1 个，失败 1 个。',outcome:'partial',source:'auto',reward:20,items:[
+  {id:'claimed',accountId:first.id,accountLabel:'开发账号',outcome:'success',detail:'已确认新增领取。',reward:20},
+  {id:'failed',accountId:second.id,accountLabel:'备用账号',outcome:'error',detail:'登录已过期。',errorCode:'SESSION_EXPIRED',suggestion:'重新登录后检查签到状态。'},
+ ]}
+ store.activity('checkin.auto','error',batch)
+ store.activity('models.test','success',{category:'model',title:'测试工作模型',detail:'测试通过。',outcome:'success',source:'manual',accountId:first.id,accountLabel:'开发账号',modelName:'工作模型',durationMs:820.5,followup:'model'})
+ store.activity('account.autoswitch','success',{category:'account',outcome:'success',source:'auto',accountId:second.id,accountLabel:'备用账号',fromId:first.id,toId:second.id,fromLabel:'开发账号',toLabel:'备用账号',switchReason:'账号额度不足',requestResult:'未记录后续请求结果。'})
+ const expected=store.snapshot().activities
+ batch.detail='调用方后来修改了文案';batch.items![0].detail='调用方后来修改了子项';batch.items!.push({outcome:'already',reward:999})
+ assert.deepEqual(store.snapshot().activities,expected,'stored metadata must not retain the caller’s mutable objects')
+ store.rename(first.id,'新名称')
+ store.mutate(d=>{d.accounts=[];d.activeAccountId=null})
+ const restored=new DockStore(dir)
+ assert.deepEqual(restored.snapshot().activities,expected)
+ assert.equal(restored.snapshot().activities[0].fromLabel,'开发账号')
+ assert.equal(restored.snapshot().activities[1].accountLabel,'开发账号')
+ assert.equal(restored.snapshot().activities[2].items?.[0].reward,20)
+})
+
+test('legacy activities load alongside sanitized metadata and damaged entries are isolated',t=>{
+ const store=new DockStore(scratch(t));store.saveSession(session,{userId:'activity-legacy'},'保留账号','browser')
+ const raw=JSON.parse(readFileSync(store.file,'utf8')),time='2026-12-03T01:00:00.000Z'
+ raw.activities=[
+  {id:'legacy-success',time,action:'models.save',status:'success'},
+  null,[],{time,action:'models.save',status:'success'},
+  {id:'invalid-action',time,action:'conversation.content',status:'success'},
+  {id:'invalid-status',time,action:'models.save',status:'pending'},
+  {id:'invalid-time',time:'not-a-time',action:'models.save',status:'success'},
+  {id:'bad-optionals',time:'2026-12-03T09:00:00+08:00',action:'quota.refresh',status:'error',detail:'网络检查失败。',accountLabel:42,durationMs:-1,session:{cookie:session.cookie}},
+ ]
+ const before=JSON.stringify(raw);writeFileSync(store.file,before)
+ const restored=new DockStore(store.directory)
+ assert.equal(restored.snapshot().accounts.length,1)
+ assert.deepEqual(restored.snapshot().activities,[
+  {id:'legacy-success',time,action:'models.save',status:'success'},
+  {id:'bad-optionals',time,action:'quota.refresh',status:'error',detail:'网络检查失败。'},
+ ])
+ assert.equal(readFileSync(store.file,'utf8'),before,'loading must not rewrite the existing configuration')
+})
+
+test('activity writes use an allowlist and cannot override identity or serialize secret objects',t=>{
+ const store=new DockStore(scratch(t)),secret:Record<string,unknown>={cookie:session.cookie,userAgent:session.userAgent,query:session.query}
+ secret.circular=secret
+ const metadata={id:'forged-id',time:'forged-time',action:'conversation.prompt',status:'error',category:'model',outcome:'success',accountLabel:'测试账号',session:secret,query:session.query,request:{content:'private conversation'},deviceId:'private-device',items:[{id:'only-safe-fields',outcome:'success',reward:20,session:secret,cookie:session.cookie,query:session.query}]}
+ Object.defineProperty(metadata,'cookie',{enumerable:true,get(){throw Error('secret property must not be read')}})
+ store.activity('models.save','success',metadata as unknown as ActivityMetadata)
+ const activity=store.snapshot().activities[0]
+ assert.notEqual(activity.id,'forged-id');assert.notEqual(activity.time,'forged-time')
+ assert.equal(activity.action,'models.save');assert.equal(activity.status,'success')
+ const expected={...activity,items:[{id:'only-safe-fields',outcome:'success',reward:20}]}
+ assert.deepEqual(activity,expected)
+ assert.deepEqual(Object.keys(activity).sort(),['id','time','action','status','category','outcome','accountLabel','items'].sort())
+ const persisted=JSON.parse(readFileSync(store.file,'utf8')).activities
+ assert.deepEqual(persisted,[activity]);assert.deepEqual(new DockStore(store.directory).snapshot().activities,[activity])
+ const exposed=JSON.stringify(persisted)
+ for(const privateValue of [session.cookie,session.userAgent,'private conversation','private-device','device_id','query','cookie'])assert.ok(!exposed.includes(privateValue))
+})
+
+test('invalid optional activity fields and unsafe text are dropped consistently on write and reload',t=>{
+ const store=new DockStore(scratch(t))
+ store.activity('quota.refresh','error',{
+  category:'unknown',outcome:'unknown',source:'background',followup:'account',title:'x'.repeat(161),detail:'unsafe\nline',
+  accountId:'bad\u007fid',accountLabel:'  正常名称  ',modelName:'x'.repeat(101),durationMs:Infinity,reward:NaN,repeatCount:1.5,
+  errorCode:'bad code',suggestion:'unsafe\u0085suggestion',fromId:[],toId:{cookie:session.cookie},fromLabel:'x'.repeat(81),toLabel:'\t',switchReason:'x'.repeat(301),requestResult:secretResult(),
+  items:[null,[],{}, {outcome:'pending'},{outcome:'error',accountId:'bad\ridentity',accountLabel:'失败账号',errorCode:'BAD\nCODE',detail:{cookie:session.cookie},reward:20},{outcome:'already',accountLabel:'已签到',reward:20},{outcome:'unavailable',reward:0},{outcome:'success',accountLabel:'  正常子项  ',detail:'  领取已确认  ',reward:-1}],
+ }as unknown as ActivityMetadata)
+ const activity=store.snapshot().activities[0]
+ assert.deepEqual(activity,{id:activity.id,time:activity.time,action:'quota.refresh',status:'error',accountLabel:'正常名称',items:[{outcome:'error',accountLabel:'失败账号'},{outcome:'already',accountLabel:'已签到'},{outcome:'unavailable'},{outcome:'success',accountLabel:'正常子项',detail:'领取已确认'}]})
+ assert.deepEqual(new DockStore(store.directory).snapshot().activities,[activity])
+ function secretResult(){return{session:session.cookie}}
+})
+
+test('activity numeric bounds preserve explicit zero and reject invalid repeat counts',t=>{
+ const store=new DockStore(scratch(t))
+ store.activity('models.test','success',{durationMs:0,reward:0,repeatCount:1,items:[{outcome:'success',reward:0}]})
+ const zero=store.snapshot().activities[0]
+ assert.equal(zero.durationMs,0);assert.equal(zero.reward,0);assert.equal(zero.repeatCount,1);assert.equal(zero.items?.[0].reward,0)
+ for(const invalid of [-1,0,1.5,Infinity,NaN,Number.MAX_SAFE_INTEGER+1]){
+  store.activity('models.test','error',{durationMs:invalid<0?invalid:Infinity,reward:NaN,repeatCount:invalid})
+  assert.equal(store.snapshot().activities[0].repeatCount,undefined)
+  assert.equal(store.snapshot().activities[0].durationMs,undefined)
+  assert.equal(store.snapshot().activities[0].reward,undefined)
+ }
+ assert.deepEqual(new DockStore(store.directory).snapshot().activities,store.snapshot().activities)
+})
+
+test('activity logs remain newest-first, bounded to 200 records and 50 batch items',t=>{
+ const store=new DockStore(scratch(t)),history=Array.from({length:220},(_,index)=>({id:'history-'+index,time:'2026-12-03T01:00:00.000Z',action:'models.save',status:'success' as const}))
+ store.mutate(d=>{d.activities=history})
+ store.activity('checkin.manual','success',{category:'checkin',items:Array.from({length:55},(_,index)=>({id:'item-'+index,outcome:'success' as const,reward:index}))})
+ const activities=store.snapshot().activities
+ assert.equal(activities.length,200);assert.equal(activities[0].action,'checkin.manual')
+ assert.equal(activities[1].id,'history-0');assert.equal(activities[199].id,'history-198')
+ assert.equal(activities[0].items?.length,50);assert.equal(activities[0].items?.[49].id,'item-49')
+ const raw=JSON.parse(readFileSync(store.file,'utf8'));raw.activities.push(...history);writeFileSync(store.file,JSON.stringify(raw))
+ assert.deepEqual(new DockStore(store.directory).snapshot().activities,activities)
+})
+
+test('large 50-account activity batches stay within their byte budget and never block account renames',t=>{
+ const store=new DockStore(scratch(t)),budget=1024*1024
+ const accounts=Array.from({length:50},(_,index)=>store.saveSession({...session,cookie:'sessionid=activity-budget-'+index},{userId:'activity-budget-'+index},'预算账号 '+index,'browser'))
+ const sessions=store.snapshot().accounts.map(account=>account.session)
+ const items=accounts.map((account,index)=>({accountId:account.id,accountLabel:'预算账号 '+index,outcome:'error' as const,errorCode:'SESSION_EXPIRED',detail:'错'.repeat(500),suggestion:'查'.repeat(500)}))
+ for(let index=0;index<30;index++)assert.doesNotThrow(()=>store.activity('checkin.auto','error',{category:'checkin',source:'auto',outcome:'error',title:'签到批次 '+index,items}))
+ const activities=store.snapshot().activities
+ const logBytes=(records:unknown)=>Buffer.byteLength(JSON.stringify({activities:records},null,2)+'\n','utf8')
+ assert.ok(activities.length>0&&activities.length<30)
+ assert.ok(logBytes(activities)<=budget,'the budget must include pretty-printed UTF-8 and indentation')
+ assert.ok(logBytes(Array.from({length:30},()=>activities[0]))>4_000_000,'without pruning this fixture would exceed the whole configuration limit')
+ assert.deepEqual(activities.map(activity=>activity.title),Array.from({length:activities.length},(_,index)=>'签到批次 '+(29-index)))
+ assert.doesNotThrow(()=>store.rename(accounts[0].id,'正常改名'))
+ let restored=new DockStore(store.directory)
+ assert.equal(restored.account(accounts[0].id)?.label,'正常改名')
+ assert.equal(restored.snapshot().accounts.length,50)
+ assert.deepEqual(restored.snapshot().accounts.map(account=>account.session),sessions)
+ assert.deepEqual(restored.snapshot().activities,activities)
+ const raw=JSON.parse(readFileSync(store.file,'utf8'))
+ raw.activities=Array.from({length:12},(_,index)=>({...activities[0],id:'legacy-large-'+index,title:'旧签到批次 '+index}))
+ const legacy=JSON.stringify(raw,null,2)+'\n'
+ assert.ok(Buffer.byteLength(legacy,'utf8')>budget&&Buffer.byteLength(legacy,'utf8')<4_000_000)
+ writeFileSync(store.file,legacy)
+ restored=new DockStore(store.directory)
+ const trimmed=restored.snapshot().activities
+ assert.ok(trimmed.length>0&&trimmed.length<12)
+ assert.ok(logBytes(trimmed)<=budget)
+ assert.deepEqual(trimmed.map(activity=>activity.id),Array.from({length:trimmed.length},(_,index)=>'legacy-large-'+index))
+ assert.doesNotThrow(()=>restored.rename(accounts[0].id,'再次正常改名'))
+ const restarted=new DockStore(store.directory)
+ assert.equal(restarted.account(accounts[0].id)?.label,'再次正常改名')
+ assert.deepEqual(restarted.snapshot().accounts.map(account=>account.session),sessions)
+ assert.deepEqual(restarted.snapshot().activities,trimmed)
+})
+
+test('unsupported activity identities and malformed metadata cannot corrupt stored logs',t=>{
+ const store=new DockStore(scratch(t))
+ store.activity('models.save','success')
+ const before=readFileSync(store.file,'utf8')
+ for(const action of ['conversation.prompt','models.save\nprivate','models.'+'x'.repeat(81)])store.activity(action,'success')
+ store.activity('models.save','pending' as 'success')
+ assert.equal(readFileSync(store.file,'utf8'),before)
+ for(const metadata of [null,[],'invalid'])store.activity('models.save','success',metadata as unknown as ActivityMetadata)
+ assert.equal(store.snapshot().activities.length,4)
+ for(const activity of store.snapshot().activities)assert.deepEqual(Object.keys(activity).sort(),['id','time','action','status'].sort())
+ assert.deepEqual(new DockStore(store.directory).snapshot().activities,store.snapshot().activities)
 })

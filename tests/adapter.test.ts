@@ -220,6 +220,35 @@ function scriptedClient(script: (options: WorkChatOptions) => AsyncGenerator<Wor
 }
 const alternate: Account = { ...account, id: 'two', label: 'Two', session: { ...session, cookie: 'sessionid=alternate-session' } }
 
+test.each([false, true])('authentication failures report the request-bound account after a manual switch (pool binding: %s)', async usePool => {
+  let active = account, release: (() => void) | undefined
+  const original = new DoubaoError('登录已失效', 'AUTH', 401)
+  const reported: Array<{ error: unknown; account?: Account }> = []
+  const adapter = createDoubaoAdapter({
+    getAccount: () => active, getModels: () => [model],
+    ...(usePool ? { bindAccountPool: () => {
+      const selected = structuredClone(active)
+      return { resolve: () => selected, next: () => undefined }
+    } } : {}),
+    createClient: () => scriptedClient(async function* () {
+      await new Promise<void>(resolve => { release = resolve })
+      throw original
+    }),
+    onError: (error, failed) => { reported.push({ error, account: failed }) },
+  })
+  const pending = collect(adapter.stream({ model: model.id }))
+  assert.ok(release)
+  active = alternate
+  release()
+  const chunks = await pending
+  assert.equal(reported.length, 1)
+  assert.equal(reported[0].error, original)
+  assert.deepEqual(reported[0].account, account)
+  assert.notEqual(reported[0].account, account, 'reporting receives an isolated session snapshot')
+  const last = chunks.at(-1)
+  assert.ok(last?.type === 'finish' && last.reason.failure?.code === 'AUTH')
+})
+
 test('explicit account exhaustion fails over only after the old attempt is cleaned and keeps one successful Host finish', async () => {
   const order: string[] = [], revisions: number[] = [], reported: unknown[] = []
   let revision = 7

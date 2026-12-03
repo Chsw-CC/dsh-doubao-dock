@@ -6,7 +6,7 @@
 
 **Bring Doubao Work models to DeepSeek Harness.**
 
-Browser sign-in · Account pool and automatic switching · Model settings and tests · Credits and manual check-in
+Browser sign-in · Account pool and automatic switching · Model settings and tests · Credits and automatic check-in
 
 [![npm version](https://img.shields.io/npm/v/dsh-doubao-dock?logo=npm)](https://www.npmjs.com/package/dsh-doubao-dock)
 [![npm downloads](https://img.shields.io/npm/dt/dsh-doubao-dock?logo=npm)](https://www.npmjs.com/package/dsh-doubao-dock)
@@ -55,7 +55,7 @@ Before installing, you need:
 
 - **DeepSeek Harness** with third-party bundle support. Host interfaces were checked against `0.2.2-rc.5`; see the [compatibility notes (Chinese)](docs/DEVELOPMENT.md#环境准备).
 - A Doubao account with access to **Work mode**.
-- **Chrome or Edge on the computer running the plugin**, for sign-in in a separate window and manual check-in in headless mode.
+- **Chrome or Edge on the computer running the plugin**, for sign-in in a separate window and check-in in headless mode.
 
 ### Install in Harness
 
@@ -120,7 +120,7 @@ For fallback across accounts, turn on **自动切换 (Automatic switching)** und
 
 Use **账号 (Accounts)** to add, rename, switch, or remove accounts, and check sign-in status and available allowance. Browser sign-in uses a separate Chrome / Edge profile without reading or modifying your existing browser or Doubao client profiles. Signing in to the same user again updates the existing session.
 
-Each time you open plugin settings, if accounts are saved and no sign-in is in progress, the plugin runs one read-only check across all accounts to update sign-in status and attempt to refresh balances. Switching tabs or refreshing state in the background does not repeat the check. You can also choose **检查全部账号 (Check all accounts)** to check manually. Account checks do not trigger check-in or send model conversations.
+When you open plugin settings with saved accounts and no sign-in in progress, the plugin runs a read-only check only for accounts that have never been checked or whose last check was at least 24 hours ago, updating sign-in status and attempting to refresh balances. Results are saved locally per account, so reopening settings or restarting the plugin does not reset the interval. Switching tabs or refreshing state in the background does not repeat the check. You can choose **检查全部账号 (Check all accounts)** at any time to check manually; signing in again or importing a session makes that account due for another check. Authentication failures from actual model requests also update the corresponding account's status directly. Account checks do not trigger check-in or send model conversations.
 
 **Automatic switching is off by default.** While off, requests use the manually selected current account. While on, new conversation requests use only selected pool members: the current account takes priority if it is a member; otherwise, the plugin chooses an available member in account-list order. Keep at least one member selected. Newly added or imported accounts stay outside the pool until selected.
 
@@ -155,19 +155,25 @@ The entry to the right of the message input shows the current account's credits.
 
 This balance belongs to your manually selected current account. With automatic switching enabled, a conversation may use a different pool member without changing that manual selection.
 
-### Manual check-in
+### Manual and automatic check-in
 
 The Accounts tab offers **一键签到 (Check in all)**. Clicking it processes all saved accounts in order, skips accounts already checked in today, and continues after an individual failure. Each account needing a check uses a disposable headless Chrome or Edge process without opening browser windows; Chrome or Edge must still be installed locally. The official Doubao activity page generates its signed request. The plugin checks account identity before and after the claim and confirms the activity state; its temporary browser profile is removed when the run ends. Expired sessions or verification requirements prompt you to sign in again without opening another window automatically.
 
 “Today” follows Beijing time (`Asia/Shanghai`, UTC+8). When check-in finishes, the result summarizes how many accounts claimed a new reward, were already checked in, had no available activity, or failed. Failure reasons also appear in the result message and the corresponding account row.
 
-Check-in runs only when you click the button. Automatic and scheduled check-in remain disabled. If a result is uncertain, check the official page before retrying.
+**Automatic check-in is off by default** and can be enabled on the Accounts tab. Enabling it immediately checks for unclaimed daily rewards. The plugin also checks at startup and once per minute while running; after sign-in, any missed daily claim is picked up by the next check at the latest. It covers all saved accounts, regardless of account pool membership, and skips accounts already checked in that day using Beijing time. Automatic claims use the same sequential, isolated headless browser sessions.
+
+Temporary failures are retried at least one hour apart, with at most three automatic attempts per account per day. Expired sessions, risk-control challenges, missing request identity, unconfirmed results, and reward delivery failures require manual review instead of automatic resubmission. Turning the switch off stops further automatic work and cancels ongoing automatic check-in; manual check-in is unaffected.
+
+Harness and the plugin must remain running. Check-in cannot run while the host is stopped or the computer is shut down or asleep; the plugin checks for missing daily claims when it resumes. If a result is uncertain, check the official page before retrying manually.
 
 As of December 2, 2026, two accounts have completed new 200-credit claims through the plugin's production check-in flow and passed the balance readback. The headless browser preserves matching User-Agent and Client Hints and uses native browser pointer events for the official page button. See the [verification record (Chinese)](docs/CHECKIN-VERIFICATION.md).
 
 ### Activity and diagnostics
 
-**活动记录 (Activity)** keeps the latest 200 local operation results across restarts. Filter by result, refresh, or clear the records. They do not contain cookies, device parameters, or conversation content.
+**活动记录 (Activity)** groups local operation results by Beijing time and keeps up to 200 records across restarts, within a 1 MiB log budget that removes the oldest entries first. Successful operations use compact rows; failures show safe reasons, advice, and expandable details. The **仅看异常 (Exceptions only)** switch includes failed and partially completed batches. Refresh, clear, and copy failure details are available.
+
+Records preserve account-name snapshots after an account is renamed or removed. Check-in and bulk quota refreshes retain per-account outcomes; already-claimed and unavailable rewards are not counted as new claims. Logs exclude cookies, User-Agent, device parameters, conversation content, and raw upstream exceptions.
 
 **诊断 (Diagnostics)** summarizes plugin, account, and model status and lets you copy redacted diagnostics. When reporting an issue, include the Harness version, plugin version, reproduction steps, and diagnostic information.
 
@@ -176,7 +182,7 @@ As of December 2, 2026, two accounts have completed new 200-credit claims throug
 - **Supported:** Text workflows, streaming replies, visible reasoning, and Harness tool handoff. Harness handles tool execution and approval; the plugin passes requests and results for tools declared in the current turn.
 - **Unavailable:** Image input, image generation, Doubao client CUA, and cloud computers.
 - **Account pool:** Automatic switching requires opting in. It tries another selected account only for explicit account allowance or rate-limit errors before any upstream progress is observed.
-- **Check-in:** Multi-account manual claims are available; automatic and scheduled check-in remain disabled. Check the official page before retrying an unconfirmed result.
+- **Check-in:** Manual claims and opt-in automatic check-in cover all saved accounts. Automatic check-in requires the host to be running. Check the official page before retrying an unconfirmed result or responding to a verification requirement.
 - **Locally stored sessions:** Session files and account backups are unencrypted. See [Security](SECURITY.md) for permissions and data handling boundaries.
 
 The Doubao Work protocol is not a stable public API. Upstream changes may affect sign-in or model calls. A listed model does not guarantee account access, and balances and multipliers are not a live bill. Use accounts you own or are authorized to access.

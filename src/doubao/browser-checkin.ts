@@ -1,4 +1,4 @@
-/** User-triggered check-in in a disposable browser; never reads an existing profile. */
+/** Opt-in check-in in a disposable browser; never reads an existing profile. */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -29,6 +29,8 @@ export interface BrowserCheckinOptions {
   directory: string
   signal?: AbortSignal
   timeoutMs?: number
+  /** @internal Persist a review barrier synchronously before the single claim is released. */
+  onClaimSubmitted?: () => void
   /** @internal Deterministic offline browser tests. */
   launch?: (options: { directory: string; signal: AbortSignal }) => Promise<CheckinBrowserRuntime>
 }
@@ -158,9 +160,16 @@ export async function checkinWithBrowser(options: BrowserCheckinOptions): Promis
           valid = url.origin === DOUBAO_ORIGIN && url.pathname === PATHS.checkin && request?.method === 'POST' && record(JSON.parse(String(request.postData)))?.scene === DAILY_CHECKIN_GROUP
         } catch { /* Malformed or unrelated writes are blocked. */ }
         if (valid && armed && forwarded === 0 && !signal.aborted) {
-          forwarded++; armed = false
-          claimNetworkId = typeof params.networkId === 'string' ? params.networkId : undefined
-          if (!claimNetworkId) { failure = unconfirmed(); launchTask(call('Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' }).then(() => {})); return }
+          armed = false
+          const networkId = typeof params.networkId === 'string' ? params.networkId : undefined
+          if (!networkId) { failure = unconfirmed(); launchTask(call('Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' }).then(() => {})); return }
+          try { options.onClaimSubmitted?.() }
+          catch {
+            failure = fail('CHECKIN_PERSIST_FAILED', '无法保存签到提交状态，已停止本次领取，请检查本机配置后重试。')
+            launchTask(call('Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' }).then(() => {}))
+            return
+          }
+          forwarded++; claimNetworkId = networkId
           launchTask(call('Fetch.continueRequest', { requestId: params.requestId }).then(() => {}))
         } else {
           if (forwarded === 0) failure = unconfirmed()
@@ -358,7 +367,11 @@ export async function checkinWithBrowser(options: BrowserCheckinOptions): Promis
       await delay(100, undefined, { signal })
     }
   } catch (error) {
-    if (options.signal?.aborted) throw fail('ABORTED', '签到已取消；若已点击签到，请先在豆包官方页面确认结果。', 499)
+    if (options.signal?.aborted) {
+      // A forwarded request may still complete upstream after its browser closes.
+      if (forwarded && !verifiedResult) throw unconfirmed()
+      throw fail('ABORTED', '签到已取消；若已点击签到，请先在豆包官方页面确认结果。', 499)
+    }
     if (controller.signal.aborted) { if (forwarded) throw unconfirmed(); throw fail('TIMEOUT', '等待豆包签到页面超时，请检查网络后再试。', 504) }
     if (error instanceof AuthError) throw error
     throw fail('BROWSER_PROTOCOL', '独立浏览器签到未完成，请在豆包官方页面检查。')
@@ -368,6 +381,7 @@ export async function checkinWithBrowser(options: BrowserCheckinOptions): Promis
       runtime.cdp.onEvent = undefined
       try { await runtime.close() }
       catch {
+        if (options.signal?.aborted && forwarded && !verifiedResult) throw fail('CHECKIN_UNCONFIRMED', '签到已取消且独立浏览器临时目录清理失败；尚未确认签到及奖励结果，请在豆包官方页面检查，勿重复提交。')
         if (!verifiedResult) throw fail('BROWSER_CLEANUP_FAILED', '后台签到浏览器已退出，但临时目录清理失败；请在官方页面核对签到状态。')
         verifiedResult.message = '签到结果已确认，但独立签到浏览器临时目录清理失败；请检查本机目录后再操作。'
       }

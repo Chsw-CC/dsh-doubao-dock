@@ -214,13 +214,13 @@ test('batch refresh discards results for a replaced session or removed account',
  assert.ok(result.errors[replaced.id]);assert.ok(result.errors[removed.id])
 })
 
-test('production manual check-in uses a browser while scheduling stays off at startup and login',async t=>{
+test('production check-in stays opt-in at startup and login, then enabling uses only its browser transport',async t=>{
  vi.useFakeTimers({toFake:['Date','setInterval','clearInterval'],now:new Date('2026-11-29T01:00:00Z')})
  t.onTestFinished(()=>{vi.useRealTimers()})
  const dir=mkdtempSync(join(tmpdir(),'doubao-checkin-disabled-')),store=new DockStore(dir)
  const account=store.saveSession(session,{userId:'disabled-checkin'},'保留账号','browser')
  const history={date:'2026-11-29',checkedAt:'2026-11-29T01:00:00.000Z',status:'success' as const,reward:20}
- store.mutate(d=>{d.autoCheckin=true;d.models=[model];d.checkins[account.id]=history})
+ store.mutate(d=>{d.models=[model];d.checkins[account.id]=history})
  const savedAccounts=store.snapshot().accounts
  let browserCheckins=0,nodeCheckins=0,discoveries=0,persist:((secret:typeof session,identity:{userId:string})=>void|Promise<void>)|undefined
  const service=new DockService({store,checkinBrowser:async()=>{browserCheckins++;return{status:'success',reward:20}},createClient:()=>({
@@ -246,17 +246,21 @@ test('production manual check-in uses a browser while scheduling stays off at st
  assert.equal(discoveries,1,'normal model discovery after login remains available')
  assert.equal(browserCheckins,0,'signing in cannot launch a check-in browser')
  assert.equal(nodeCheckins,0,'signing in cannot submit a Node claim')
- store.mutate(d=>{d.autoCheckin=true})
+ const enabled=await service.dispatch('POST','/checkin/settings',{enabled:true})
+ assert.equal(enabled.autoCheckin,true);assert.equal(vi.getTimerCount(),1)
+ assert.equal(new DockStore(dir).snapshot().autoCheckin,true)
  await service.runAutoCheckin()
- assert.equal(service.state().autoCheckin,false,'a stale or externally restored preference cannot unlock scheduling')
- assert.equal(browserCheckins,0);assert.equal(nodeCheckins,0)
+ assert.equal(browserCheckins,2,'enabling checks all saved accounts, including the new login')
+ assert.equal(nodeCheckins,0,'production automation never uses the Node claim transport')
  const result=await service.dispatch('POST','/checkin',{id:account.id})as{checkin:{status:string;reward:number}}
- assert.equal(result.checkin.status,'success');assert.equal(result.checkin.reward,20)
- assert.equal(browserCheckins,1,'an explicit manual action starts the browser transport')
+ assert.equal(result.checkin.status,'already');assert.equal(result.checkin.reward,20)
+ assert.equal(browserCheckins,2,'the persisted automatic result also deduplicates manual check-in')
  assert.equal(nodeCheckins,0,'production manual check-in never falls back to the Node claim transport')
+ await service.dispatch('POST','/checkin/settings',{enabled:false})
+ assert.equal(vi.getTimerCount(),0,'turning scheduling off removes its timer')
 })
 
-test('production HTTP manual check-in uses its selected browser session while automatic check-in stays disabled',async t=>{
+test('production HTTP check-in validates settings and shares confirmed manual results with opt-in automation',async t=>{
  const dir=mkdtempSync(join(tmpdir(),'doubao-checkin-disabled-http-')),store=new DockStore(dir)
  let clients=0,browserCheckins=0,nodeCheckins=0,quotaReads=0
  const account=store.saveSession(session,{userId:'disabled-http'},'已保存账号','browser')
@@ -272,15 +276,15 @@ test('production HTTP manual check-in uses its selected browser session while au
  t.onTestFinished(async()=>{await service.dispose();await new Promise<void>(resolve=>server.close(()=>resolve()));rmSync(dir,{recursive:true,force:true})})
  const address=server.address();assert.ok(address&&typeof address==='object')
  const url=`http://127.0.0.1:${address.port}${ROUTE_PREFIX}`
- for(const[path,body]of[['/checkin/settings',{enabled:true}]]as const){
+ for(const[path,body]of[['/checkin/settings',{enabled:'true'}]]as const){
   const response=await fetch(url+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)})
-  assert.equal(response.status,403);assert.match(response.headers.get('content-type')??'',/application\/json/)
+  assert.equal(response.status,400);assert.match(response.headers.get('content-type')??'',/application\/json/)
   const result=await response.json()as{ok:boolean;code:string;error:string}
-  assert.equal(result.ok,false);assert.equal(result.code,'CHECKIN_DISABLED');assert.match(result.error,/暂时停用/)
+  assert.equal(result.ok,false);assert.match(result.error,/布尔值/)
   assert.doesNotMatch(JSON.stringify(result),/private-test-cookie|Test Agent/)
  }
- assert.equal(clients,0,'disabled automation routes never instantiate an upstream client')
- assert.equal(browserCheckins,0,'disabled automation routes never open a browser')
+ assert.equal(clients,0,'invalid automation settings never instantiate an upstream client')
+ assert.equal(browserCheckins,0,'invalid automation settings never open a browser')
  const disabled=await fetch(url+'/checkin/settings',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({enabled:false})})
  assert.equal(disabled.status,200)
  const state=await disabled.json()as{checkinEnabled:boolean;autoCheckin:boolean}
@@ -300,6 +304,13 @@ test('production HTTP manual check-in uses its selected browser session while au
  assert.equal(repeated.checkin.status,'already')
  assert.equal(browserCheckins,1,'the same-day persisted result prevents a second browser operation')
  assert.equal(quotaReads,1)
+ const enabled=await fetch(url+'/checkin/settings',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({enabled:true})})
+ assert.equal(enabled.status,200)
+ assert.equal((await enabled.json()as{autoCheckin:boolean}).autoCheckin,true)
+ await service.runAutoCheckin()
+ assert.equal(new DockStore(dir).snapshot().autoCheckin,true)
+ assert.equal(browserCheckins,1,'enabling after manual success does not claim again')
+ assert.equal(nodeCheckins,0)
 })
 
 test('production one-click check-in processes every saved account sequentially and isolates partial failures',async t=>{
@@ -335,18 +346,18 @@ test('production one-click check-in processes every saved account sequentially a
  assert.ok(!JSON.stringify(result).includes('private-checkin-message'))
  assert.equal(store.account()?.id,activeAccountId,'bulk sign-in never switches the active work account')
  assert.equal(nodeClaims,0)
- await assert.rejects(service.dispatch('POST','/checkin/settings',{enabled:true}),error=>{assert.equal((error as{code:string}).code,'CHECKIN_DISABLED');return true})
  await service.runAutoCheckin();assert.equal(order.length,3,'a manual batch never enables scheduled check-in')
 })
 
-test('preview and internal options cannot unlock production automation or bypass the required account',async t=>{
+test('enabling automation without accounts cannot bypass account requirements or launch a browser',async t=>{
  const dir=mkdtempSync(join(tmpdir(),'doubao-checkin-no-test-client-'))
  let browserCheckins=0
  const service=new DockService({store:new DockStore(dir),preview:true,checkinForTests:true,checkinBrowser:async()=>{browserCheckins++;throw new Error('missing accounts must not open a browser')}})
  t.onTestFinished(async()=>{await service.dispose();rmSync(dir,{recursive:true,force:true})})
  assert.equal(service.state().checkinEnabled,true);assert.equal(service.state().autoCheckin,false)
  await assert.rejects(service.dispatch('POST','/checkin/all',{}),/请先登录豆包账号/)
- await assert.rejects(service.dispatch('POST','/checkin/settings',{enabled:true}),error=>{assert.equal((error as{code:string}).code,'CHECKIN_DISABLED');return true})
+ assert.equal((await service.dispatch('POST','/checkin/settings',{enabled:true})).autoCheckin,true)
+ await service.runAutoCheckin()
  await assert.rejects(service.dispatch('POST','/checkin',{}),/请先登录/)
  assert.equal(browserCheckins,0)
 })
@@ -584,7 +595,7 @@ test('removing an account deletes its check-in status and disposal prevents late
 
 test('turning automatic check-in off cancels pending results and leaves queued accounts untouched',async t=>{
  const complete:Array<(value:{status:'success'})=>void>=[]
- const{store,service,calls}=checkinSetup(t,()=>new Promise(resolve=>{complete.push(resolve)}))
+ const{store,service,calls}=checkinSetup(t,(_account,signal)=>new Promise((resolve,reject)=>{complete.push(resolve);signal?.addEventListener('abort',()=>reject(new DOMException('cancelled','AbortError')),{once:true})}))
  for(let i=0;i<9;i++)store.saveSession({...session,cookie:`sessionid=stop-checkin-${i}`},{userId:`stop-checkin-${i}`},`账号 ${i}`,'browser')
  store.mutate(d=>{d.autoCheckin=true})
  const automatic=service.runAutoCheckin();await Promise.resolve()

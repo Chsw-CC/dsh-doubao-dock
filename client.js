@@ -8,6 +8,7 @@ window.__ModuleLoader__.load({
     const { useState, useEffect, useRef, useCallback } = React
     const ROUTE = '/plugins/dsh-doubao-dock'
     const ACCOUNT_BACKUP_MAX_BYTES = 2 * 1024 * 1024
+    const ACCOUNT_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000
     const MIN_CONTEXT_WINDOW = 81920
     const MAX_CONTEXT_WINDOW = 1000000
     const CSS = `
@@ -204,8 +205,8 @@ window.__ModuleLoader__.load({
 .dbd-modal-backdrop{padding:16px}}
 @media(prefers-reduced-motion:reduce){.dbd *{animation:none!important;transition:none!important}}
 .dbd-chip{position:relative;display:inline-flex;align-items:center;color:var(--dsw-alias-label-primary,#20262c);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif}
-.dbd-chip-trigger{display:inline-flex;align-items:center;gap:7px;min-height:34px;padding:5px 10px;border:0;border-radius:9px;background:var(--dsw-alias-bg-layer-1,#f1f2f4);color:inherit;white-space:nowrap;cursor:pointer}
-.dbd-chip-trigger:hover,.dbd-chip-trigger[aria-expanded=true]{background:var(--dsw-alias-interactive-bg-hover,#e9ebef)}
+.dbd-chip-trigger{display:inline-flex;align-items:center;gap:7px;min-height:34px;padding:5px 10px;border:0;border-radius:9px;background:transparent;color:inherit;white-space:nowrap;cursor:pointer}
+.dbd-chip-trigger:hover,.dbd-chip-trigger[aria-expanded=true]{background:transparent}
 .dbd-chip-trigger:focus-visible,.dbd-credit-pop button:focus-visible{outline:3px solid #8fb1ff;outline-offset:2px}
 .dbd-chip-mark{color:#6b7280;font-size:15px}
 .dbd-credit-pop{position:absolute;right:0;bottom:calc(100% + 12px);z-index:1000;width:360px;max-width:min(360px,calc(100vw - 28px));padding:18px 20px;border:1px solid var(--dsw-alias-border-l1,#e1e4e8);border-radius:16px;background:var(--dsw-alias-bg-base,#f2f3f7);color:var(--dsw-alias-label-primary,#20262c);box-shadow:0 16px 42px #0003}
@@ -235,8 +236,8 @@ window.__ModuleLoader__.load({
 .dbd-credit-empty{padding:12px 0;color:var(--dsw-alias-label-secondary,#808891);font-size:12px}
 .dbd-credit-manage{display:inline-flex!important;margin-left:auto;color:var(--dsw-alias-label-primary,#30363d)!important}
 :root[data-theme="dark"] .dbd-chip{color:var(--dsw-alias-label-primary,#e6e9ed)}
-:root[data-theme="dark"] .dbd-chip-trigger{background:var(--dsw-alias-bg-layer-1,#292d33)}
-:root[data-theme="dark"] .dbd-chip-trigger:hover,:root[data-theme="dark"] .dbd-chip-trigger[aria-expanded=true]{background:#353a42}
+:root[data-theme="dark"] .dbd-chip-trigger{background:transparent}
+:root[data-theme="dark"] .dbd-chip-trigger:hover,:root[data-theme="dark"] .dbd-chip-trigger[aria-expanded=true]{background:transparent}
 :root[data-theme="dark"] .dbd-credit-pop{background:var(--dsw-alias-bg-layer-1,#252a30)}
 :root[data-theme="dark"] .dbd-credit-head button:hover:not(:disabled),:root[data-theme="dark"] .dbd-credit-account:hover:not(:disabled){background:#ffffff0d}
 @media(max-width:600px){.dbd-credit-pop{right:-8px;width:340px;padding:15px 16px}
@@ -253,7 +254,8 @@ window.__ModuleLoader__.load({
 .dbd-credit-pop svg{flex:none}
 .dbd-credit-pop button:focus-visible{outline:3px solid #8fb1ff;outline-offset:2px}
 @media(prefers-color-scheme:dark){:root:not([data-theme="light"]) .dbd-chip{color:var(--dsw-alias-label-primary,#e6e9ed)}
-:root:not([data-theme="light"]) .dbd-chip-trigger,:root:not([data-theme="light"]) .dbd-credit-pop{background:var(--dsw-alias-bg-layer-1,#252a30);color:var(--dsw-alias-label-primary,#e6e9ed)}
+:root:not([data-theme="light"]) .dbd-chip-trigger{background:transparent;color:var(--dsw-alias-label-primary,#e6e9ed)}
+:root:not([data-theme="light"]) .dbd-credit-pop{background:var(--dsw-alias-bg-layer-1,#252a30);color:var(--dsw-alias-label-primary,#e6e9ed)}
 :root:not([data-theme="light"]) .dbd-credit-manage{color:var(--dsw-alias-label-primary,#e6e9ed)!important}}
 @media(prefers-reduced-motion:reduce){.dbd-credit-pop *{animation:none!important;transition:none!important}}
 /* Keep account identity together and leave the action column easy to scan. */
@@ -417,8 +419,81 @@ window.__ModuleLoader__.load({
 .dbd .dbd-diagnostic-card{background:var(--dsw-alias-bg-layer-2,var(--dbd-row));padding:15px;border-radius:10px}
 .dbd .dbd-record{padding:12px 14px}
 .dbd .dbd-records{background:var(--dsw-alias-bg-layer-2,var(--dbd-row))}
+/* Activity prototype: readable outcomes, account context and inline drill-down. */
+.dbd .dbd-activity-heading{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.dbd .dbd-activity-alert{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border:0;border-radius:5px;background:color-mix(in srgb,var(--dbd-error) 8%,var(--dbd-bg));color:var(--dbd-error);font-size:11px}
+
+
+
+
+
+
+
+
+.dbd .dbd-activity-day+.dbd-activity-day{margin-top:19px}
+.dbd .dbd-activity-day-title{display:flex;gap:8px;align-items:center;margin-bottom:8px;font-size:11px;font-weight:500;color:var(--dsw-alias-label-secondary,var(--dbd-muted))}
+.dbd .dbd-activity-day-title span{color:var(--dbd-muted);font-weight:400}
+.dbd .dbd-activity-list{border:1px solid var(--dsw-alias-border-l1,var(--dbd-line));border-radius:10px;background:var(--dsw-alias-bg-layer-2,var(--dbd-bg));overflow:hidden}
+.dbd .dbd-activity-event{display:grid;grid-template-columns:25px minmax(0,1fr);gap:10px;padding:14px}
+.dbd .dbd-activity-event+.dbd-activity-event{border-top:1px solid var(--dsw-alias-border-l1,var(--dbd-line))}
+.dbd .dbd-activity-icon{width:25px;height:25px;display:grid;place-items:center;border-radius:7px;background:var(--dbd-panel);color:var(--dsw-alias-label-secondary,var(--dbd-muted))}
+.dbd .dbd-activity-icon[data-outcome=success]{color:var(--dbd-success);background:color-mix(in srgb,var(--dbd-success) 8%,var(--dbd-bg))}
+.dbd .dbd-activity-icon[data-outcome=error],.dbd .dbd-activity-icon[data-outcome=partial]{color:var(--dbd-error);background:color-mix(in srgb,var(--dbd-error) 8%,var(--dbd-bg))}
+.dbd .dbd-activity-event-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:25px}
+.dbd .dbd-activity-event-title{font-size:12px;font-weight:500;color:var(--dbd-ink);overflow-wrap:anywhere}
+.dbd .dbd-activity-status{font-size:11px;color:var(--dbd-muted);white-space:nowrap}
+.dbd .dbd-activity-status[data-outcome=success]{color:var(--dbd-success)}
+.dbd .dbd-activity-status[data-outcome=error],.dbd .dbd-activity-status[data-outcome=partial]{color:var(--dbd-error)}
+.dbd .dbd-activity-time{margin-left:auto;font-size:11px;font-variant-numeric:tabular-nums;color:var(--dbd-muted);white-space:nowrap}
+.dbd .dbd-activity-description{margin-top:4px;font-size:12px;overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary,var(--dbd-muted))}
+.dbd .dbd-activity-meta{display:flex;align-items:center;gap:5px 10px;flex-wrap:wrap;margin-top:6px;font-size:11px;color:var(--dbd-muted)}
+.dbd .dbd-activity-meta>span{display:inline-flex;align-items:center;gap:4px;overflow-wrap:anywhere;min-width:0}
+.dbd .dbd-activity-source{border:1px solid var(--dsw-alias-border-l1,var(--dbd-line));border-radius:4px;padding:0 5px}
+.dbd .dbd-activity-details{margin-top:8px;font-size:11px}
+.dbd .dbd-activity-details>summary{display:flex;align-items:center;gap:4px;width:fit-content;color:var(--dbd-accent);list-style:none;cursor:pointer;min-height:24px}
+.dbd .dbd-activity-details>summary::-webkit-details-marker{display:none}
+.dbd .dbd-activity-details>summary svg{transition:transform .15s}
+.dbd .dbd-activity-details[open]>summary svg{transform:rotate(90deg)}
+.dbd .dbd-activity-detail-panel{margin-top:8px;background:var(--dbd-panel);border-radius:7px;padding:12px;min-width:0;overflow-wrap:anywhere}
+.dbd .dbd-activity-child{padding:9px 0}
+.dbd .dbd-activity-child:first-child{padding-top:0}
+.dbd .dbd-activity-child+.dbd-activity-child{border-top:1px solid var(--dsw-alias-border-l1,var(--dbd-line))}
+.dbd .dbd-activity-child-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:3px}
+.dbd .dbd-activity-child-name{font-weight:500;color:var(--dbd-ink)}
+.dbd .dbd-activity-child p{font-size:11px;color:var(--dsw-alias-label-secondary,var(--dbd-muted))}
+.dbd .dbd-activity-suggestion{margin-top:5px!important;color:var(--dsw-alias-label-secondary,var(--dbd-muted))}
+.dbd .dbd-activity-detail-line{display:flex;align-items:flex-start;gap:8px;margin-bottom:7px;font-size:11px}
+.dbd .dbd-activity-detail-line>span:first-child{min-width:64px;color:var(--dbd-muted);flex:none}
+.dbd .dbd-activity-detail-line>span:last-child{min-width:0}
+.dbd .dbd-activity-detail-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}
+.dbd .dbd-activity-detail-actions .dbd-btn,.dbd .dbd-activity-child .dbd-btn{min-height:27px;padding:2px 9px;font-size:11px}
+.dbd .dbd-activity-child .dbd-btn{margin-top:7px}
+.dbd .dbd-activity-history-note{font-size:11px;color:var(--dbd-muted);margin-top:8px}
+.dbd .dbd-activity-copy{display:block;width:100%;min-height:130px;margin-top:8px;background:var(--dbd-bg);color:var(--dbd-ink);border:1px solid var(--dbd-line);border-radius:6px;padding:8px;font-size:11px;resize:vertical}
+.dbd .dbd-activity-copy-status{color:var(--dbd-accent);font-size:11px}
+@container dbd-settings (max-width:650px){.dbd .dbd-activity-event{padding:12px;gap:8px}.dbd .dbd-activity-detail-panel{padding:10px}}
+@container dbd-settings (max-width:390px){.dbd .dbd-activity-event-head{gap:4px 7px}.dbd .dbd-activity-time{flex-basis:100%;margin-left:0}.dbd .dbd-activity-detail-line{flex-wrap:wrap;gap:2px}.dbd .dbd-activity-detail-line>span:first-child{min-width:0;flex-basis:100%}}
+@media(pointer:coarse){.dbd .dbd-activity-details>summary{min-height:44px}.dbd .dbd-activity-detail-actions .dbd-btn,.dbd .dbd-activity-child .dbd-btn{min-height:40px}}
+/* Compact successes and an aligned action column for records needing attention. */
+.dbd .dbd-activity-event[data-compact=true]{padding-top:10px;padding-bottom:10px;align-items:center}
+.dbd .dbd-activity-event[data-compact=true] .dbd-activity-event-head{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;column-gap:18px}
+.dbd .dbd-activity-compact-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;grid-column:1}
+.dbd .dbd-activity-compact-context{grid-column:2;text-align:right;color:var(--dsw-alias-label-secondary,var(--dbd-muted));font-size:11px;overflow-wrap:anywhere}
+.dbd .dbd-activity-event[data-compact=true] .dbd-activity-time{grid-column:3}
+.dbd .dbd-activity-event[data-compact=true] .dbd-activity-time{flex-basis:auto;margin-left:auto}
+.dbd .dbd-activity-body{display:grid;grid-template-columns:minmax(0,1fr) 142px;column-gap:18px;min-width:0}
+.dbd .dbd-activity-body>.dbd-activity-event-head,.dbd .dbd-activity-body>.dbd-activity-description,.dbd .dbd-activity-body>.dbd-activity-meta,.dbd .dbd-activity-body>.dbd-activity-next-hint{grid-column:1}
+.dbd .dbd-activity-description[data-issue=true]{color:var(--dbd-ink)}
+.dbd .dbd-activity-next-hint{font-size:11px;color:var(--dsw-alias-label-secondary,var(--dbd-muted));margin-top:6px!important;overflow-wrap:anywhere}
+.dbd .dbd-activity-side{grid-column:2;grid-row:1/5;display:flex;flex-direction:column;align-items:flex-end;justify-content:flex-start;gap:12px;padding-top:4px;min-width:0}
+.dbd .dbd-activity-side .dbd-activity-time{margin:0;flex-basis:auto}
+.dbd .dbd-activity-side .dbd-btn{min-height:30px;padding:4px 11px;font-size:11px;max-width:100%}
+.dbd .dbd-activity-body>.dbd-activity-details{grid-column:1/-1;margin-top:4px}
+.dbd .dbd-activity-body>.dbd-activity-details>summary{margin-left:auto;min-height:26px}
+@container dbd-settings (max-width:560px){.dbd .dbd-activity-body{grid-template-columns:minmax(0,1fr);column-gap:0}.dbd .dbd-activity-side{grid-column:1;grid-row:auto;flex-direction:row;align-items:center;justify-content:space-between;gap:12px;padding-top:9px}.dbd .dbd-activity-side .dbd-btn{min-height:32px}.dbd .dbd-activity-body>.dbd-activity-details>summary{margin-left:0}.dbd .dbd-activity-event[data-compact=true] .dbd-activity-event-head{grid-template-columns:minmax(0,1fr) auto;column-gap:10px}.dbd .dbd-activity-event[data-compact=true] .dbd-activity-compact-context{grid-column:1/-1;grid-row:2;text-align:left}.dbd .dbd-activity-event[data-compact=true] .dbd-activity-time{grid-column:2;grid-row:1}}
+@media(pointer:coarse){.dbd .dbd-activity-side .dbd-btn{min-height:40px}.dbd .dbd-activity-body>.dbd-activity-details>summary{min-height:40px}}
 .dbd-chip{font-size:12px}
-.dbd-chip-trigger{font-size:12px;min-height:30px;border:1px solid var(--dsw-alias-border-l2,var(--dbd-border));background:var(--dsw-alias-bg-layer-1,var(--dbd-layer));border-radius:8px}
+.dbd-chip-trigger{font-size:12px;min-height:30px;border:0;background:transparent;border-radius:8px}
 .dbd-credit-pop{font-size:12px;border-radius:12px;background:var(--dsw-alias-bg-overlay,var(--dbd-overlay))!important}
 @container dbd-settings (max-width:640px){.dbd .dbd-top{gap:10px}
 .dbd .dbd-brand{gap:12px}
@@ -805,7 +880,8 @@ window.__ModuleLoader__.load({
       const [modal, setModal] = useState(null)
       const [search, setSearch] = useState('')
       const [modelFilter, setModelFilter] = useState('all')
-      const [activityFilter, setActivityFilter] = useState('all')
+      const [activityOnlyErrors, setActivityOnlyErrors] = useState(false)
+      const [activityCopy, setActivityCopy] = useState(null)
       const [diagnostic, setDiagnostic] = useState(null)
       const mounted = useRef(true)
       const busyRef = useRef(false)
@@ -899,7 +975,7 @@ window.__ModuleLoader__.load({
       const run = async (path, data, success, replaceModels = false, signal) => {
         if (busyRef.current || (path === '/login/start' && isLoggingIn(loginRef.current))) return null
         busyRef.current = true; stateRevision.current += 1; setBusy(path); setFlash(null)
-        if (path.startsWith('/quota') || path === '/accounts/check' || path === '/checkin/all') quotaRevision.current += 1
+        if (path.startsWith('/quota') || path === '/accounts/check' || path === '/checkin/all' || path === '/checkin/settings') quotaRevision.current += 1
         const reportSuccess = (result) => { if (success) { const feedback = typeof success === 'function' ? success(result) : success; setFlash(typeof feedback === 'string' ? { text: feedback, error: false } : feedback) } }
         try {
           const result = await request(path, data, signal)
@@ -908,11 +984,11 @@ window.__ModuleLoader__.load({
           if (result.login?.state === 'error') throw new Error(result.login.message || '登录验证失败，请重新登录。')
           // Confirmed transitions need no state read; polling loads the saved account.
           if ((path === '/login/start' && isLoggingIn(result.login)) || (path === '/login/cancel' && result.login?.state === 'cancelled')) { reportSuccess(result); return result }
-          const next = (path === '/quotas/refresh' || path === '/checkin/all' || path === '/accounts/auto-switch') && Array.isArray(result.accounts) ? result : await request('/state', undefined, signal)
+          const next = (path === '/quotas/refresh' || path === '/checkin/all' || path === '/checkin/settings' || path === '/accounts/auto-switch') && Array.isArray(result.accounts) ? result : await request('/state', undefined, signal)
           if (!mounted.current || signal?.aborted) return null
           applyState(next, replaceModels)
-          if (path.startsWith('/accounts/') || path.startsWith('/quota') || path === '/checkin/all') accountsChanged()
-          if ((path === '/accounts/check' || path === '/quotas/refresh' || path === '/checkin/all') && Array.isArray(next.accounts)) { setQuota(next.accounts.find((account) => account.id === next.activeAccountId)?.quota || null); setQuotaError(next.errors?.[next.activeAccountId] || '') }
+          if (path.startsWith('/accounts/') || path.startsWith('/quota') || path === '/checkin/all' || path === '/checkin/settings') accountsChanged()
+          if ((path === '/accounts/check' || path === '/quotas/refresh' || path === '/checkin/all' || path === '/checkin/settings') && Array.isArray(next.accounts)) { setQuota(next.accounts.find((account) => account.id === next.activeAccountId)?.quota || null); setQuotaError(next.errors?.[next.activeAccountId] || '') }
           if (result.quota) { setQuota(result.quota); setQuotaError('') }
           reportSuccess(result)
           return result
@@ -923,8 +999,14 @@ window.__ModuleLoader__.load({
         if (!state || openingCheckStarted.current) return
         openingCheckStarted.current = true
         if (!state.accounts.length || isLoggingIn(loginRef.current)) return
+        const now = Date.now()
+        const needsCheck = state.accounts.some((account) => {
+          const age = now - Date.parse(account.health?.checkedAt || '')
+          return !account.health || account.health.state === 'unknown' || !Number.isFinite(age) || age < 0 || age >= ACCOUNT_CHECK_INTERVAL_MS
+        })
+        if (!needsCheck) return
         const controller = new AbortController()
-        void run('/accounts/check', {}, null, false, controller.signal)
+        void run('/accounts/check', { automatic: true }, null, false, controller.signal)
         return () => controller.abort()
       }, [Boolean(state)])
       const saveAccount = async (data, setError) => {
@@ -1078,7 +1160,9 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dbd-actions dbd-pool-toolbar' },
           h(Button, { disabled: !!busy || !state.accounts.length, busy: busy === '/accounts/check', onClick: () => run('/accounts/check', {}, '只读检查已完成，请查看各账号状态。') }, '检查全部账号'),
           state.checkinEnabled === true && state.accounts.length > 0 ? h(Button, { disabled: !!busy || isLoggingIn(login), busy: busy === '/checkin/all', 'aria-busy': busy === '/checkin/all', onClick: checkinAll }, busy === '/checkin/all' ? '逐个签到中…' : '一键签到') : null,
-          h(Button, { icon: 'refresh', disabled: !!busy || !state.accounts.length || quotaLoading, busy: busy === '/quotas/refresh', onClick: refreshQuota }, '刷新额度')),
+          h(Button, { icon: 'refresh', disabled: !!busy || !state.accounts.length || quotaLoading, busy: busy === '/quotas/refresh', onClick: refreshQuota }, '刷新额度'),
+          state.checkinEnabled === true ? h('label', { className: 'dbd-account-switch-label' }, '自动签到', h('button', { type: 'button', role: 'switch', className: 'dbd-auto-switch', 'aria-label': '自动签到', 'aria-checked': state.autoCheckin === true, 'aria-busy': busy === '/checkin/settings', 'aria-describedby': 'dbd-auto-checkin-hint', disabled: !!busy || isLoggingIn(login) || !state.accounts.length, onClick: () => { if (busyRef.current || isLoggingIn(loginRef.current) || !state.accounts.length) return null; const enabled = state.autoCheckin !== true; return run('/checkin/settings', { enabled }, enabled ? '已开启自动签到，将自动补签今日未完成的账号。' : '已关闭自动签到。') } })) : null),
+        state.checkinEnabled === true ? h('p', { id: 'dbd-auto-checkin-hint', className: 'dbd-routing-note', 'data-enabled': state.autoCheckin === true }, '默认关闭。开启后立即补签今日未完成的账号；插件运行期间按北京时间每日为全部账号签到，已签到账号自动跳过。') : null,
         state.accounts.length ? h('div', { className: 'dbd-account-list' }, state.accounts.map((account) => {
           const active = account.id === state.activeAccountId, health = account.health || { state: 'unknown' }
           const accountQuota = active ? activeQuota : account.quota
@@ -1117,7 +1201,7 @@ window.__ModuleLoader__.load({
             h(Button, { disabled: !!busy || !state.accounts.length, busy: busy === '/accounts/export' && !exportingAccountId, onClick: () => exportAccounts() }, '导出全部')),
           h('span', { className: 'dbd-account-tools-note' }, h(Icon, { name: 'shield', size: 12 }), '会话仅保存在本机')),
         isLoggingIn(login) || login.state === 'error' || login.state === 'cancelled' ? h('div', { className: `dbd-notice dbd-login-status ${login.state === 'error' ? 'dbd-notice-warning' : ''}`, role: 'status' }, h(Icon, { name: isLoggingIn(login) ? 'refresh' : 'info', size: 17, className: isLoggingIn(login) ? 'dbd-spinning' : '' }), h('div', { className: 'dbd-login-hint' }, h('strong', null, isLoggingIn(login) ? '在浏览器中完成豆包登录' : login.state === 'cancelled' ? '登录已取消' : '登录未完成'), h('p', null, login.message || '请在独立窗口扫码或使用手机号登录。'), isLoggingIn(login) ? h('p', null, '登录后切到「工作」模式；如提示缺少工作请求信息，请在该窗口手动发送一条消息。') : null), isLoggingIn(login) ? h(Button, { disabled: !!busy, onClick: () => run('/login/cancel', {}, '登录已取消。') }, '取消登录') : h(Button, { disabled: !!busy, onClick: startLogin }, '重新登录')) : null,
-        h('div', { className: 'dbd-footnote' }, h(Icon, { name: 'info', size: 13 }), h('span', null, '点击积分可查看套餐明细。检查账号和刷新额度不会发送模型对话；模型测试会发送实际请求，可能消耗工作额度。账号备份含明文登录凭据，请妥善保管。')))
+        h('div', { className: 'dbd-footnote' }, h(Icon, { name: 'info', size: 13 }), h('span', null, '自动登录检查按账号每 24 小时最多一次，也可随时手动检查。点击积分可查看套餐明细。检查账号和刷新额度不会发送模型对话；模型测试会发送实际请求，可能消耗工作额度。账号备份含明文登录凭据，请妥善保管。')))
       const modelsPanel = () => {
         const filtered = models.filter((model) => `${model.name} ${model.id} ${model.modelItemKey}`.toLowerCase().includes(search.toLowerCase()) && (modelFilter === 'all' || model.enabled))
         const enabledModels = models.filter((model) => model.enabled)
@@ -1154,11 +1238,114 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dbd-savebar' }, h('span', { className: 'dbd-savebar-text', role: 'status', 'aria-label': '模型保存状态', 'aria-live': 'polite', 'aria-atomic': true, 'data-dirty': dirty, 'data-state': modelSaveStatus?.state || 'idle' }, modelSaveStatus ? h(Icon, { name: modelSaveStatus.state === 'success' ? 'check' : modelSaveStatus.state === 'saving' ? 'refresh' : 'info', size: 14, className: modelSaveStatus.state === 'saving' ? 'dbd-spinning' : '' }) : null, h('span', null, modelSaveStatus?.text || (dirty ? '● 有尚未保存的修改' : ''))), h('div', { className: 'dbd-actions' }, h(Button, { disabled: !!busy || !dirty, onClick: () => { setModels(state.models.map((model) => ({ ...model }))); setModelSaveStatus(null); setFlash({ text: '未保存的模型修改已放弃。', error: false }) } }, '放弃修改'), h(Button, { variant: 'primary', icon: 'check', className: !dirty && ['success', 'warning'].includes(modelSaveStatus?.state) ? 'dbd-btn-saved' : '', disabled: !!busy || !dirty, busy: busy === '/models/save', 'aria-busy': busy === '/models/save', onClick: saveModels }, busy === '/models/save' ? '保存中…' : !dirty && ['success', 'warning'].includes(modelSaveStatus?.state) ? '已保存' : '保存模型配置'))))
       }
       const activitiesPanel = () => {
-        const records = state.activities.filter((record) => activityFilter === 'all' || record.status === activityFilter)
+        const outcomeNames = { success: '已完成', error: '失败', partial: '部分完成', info: '已记录', already: '当日已签', unavailable: '无可领取活动' }
+        const categoryOf = (record) => record.category || ({ models: 'model', checkin: 'checkin', account: 'account', quota: 'quota', connection: 'connection' }[String(record.action || '').split('.')[0]] || 'account')
+        const activities = (Array.isArray(state.activities) ? state.activities : []).filter((record) => record && typeof record === 'object').map((record) => ({ ...record, items: Array.isArray(record.items) ? record.items.filter((item) => item && typeof item === 'object') : [] }))
+        const outcomeOf = (record) => {
+          const outcome = ['success', 'error', 'partial', 'info'].includes(record.outcome) ? record.outcome : record.status === 'error' ? 'error' : 'success'
+          if (['error', 'partial'].includes(outcome)) return outcome
+          if (record.status === 'error') return 'error'
+          const failed = (record.items || []).filter((item) => item.outcome === 'error').length
+          return failed ? failed === record.items.length ? 'error' : 'partial' : outcome
+        }
+        const records = activities.filter((record) => !activityOnlyErrors || ['error', 'partial'].includes(outcomeOf(record))).map((record) => ({ record, items: record.items }))
+        const validDate = (value) => { if (!['string', 'number'].includes(typeof value) || value === '') return null; const date = new Date(value); return Number.isFinite(date.getTime()) ? date : null }
+        const dayKey = (value) => { const date = validDate(value); return date ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date) : 'unknown' }
+        const formatTime = (value, full = false) => { const date = validDate(value); return !date ? '未记录' : full ? date.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + ' · 北京时间' : date.toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit' }) }
+        const today = dayKey(Date.now()), yesterday = dayKey(Date.now() - 86400000)
+        const groups = []
+        for (const entry of records) {
+          const key = dayKey(entry.record.time)
+          let group = groups.find((item) => item.key === key)
+          if (!group) { group = { key, label: key === today ? '今天' : key === yesterday ? '昨天' : key === 'unknown' ? '时间未记录' : key, entries: [] }; groups.push(group) }
+          group.entries.push(entry)
+        }
+        const errorCount = activities.filter((record) => ['error', 'partial'].includes(outcomeOf(record))).length
+        const openModelSettings = () => { setTab('models'); setFlash(null) }
+        const copyRecord = async (record) => {
+          const pick = (value, keys) => Object.fromEntries(keys.filter((key) => value[key] !== undefined).map((key) => [key, value[key]]))
+          const content = pick(record, ['id', 'time', 'action', 'status', 'category', 'title', 'detail', 'outcome', 'source', 'accountId', 'accountLabel', 'modelName', 'durationMs', 'reward', 'repeatCount', 'errorCode', 'suggestion', 'fromId', 'toId', 'fromLabel', 'toLabel', 'switchReason', 'requestResult'])
+          if (record.items.length) content.items = record.items.map((item) => pick(item, ['id', 'accountId', 'accountLabel', 'outcome', 'detail', 'reward', 'errorCode', 'suggestion']))
+          const text = JSON.stringify(content, null, 2)
+          try { if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) throw new Error('clipboard unavailable'); await navigator.clipboard.writeText(text); if (mounted.current) setActivityCopy({ id: record.id, ok: true, text: '' }) }
+          catch { if (mounted.current) setActivityCopy({ id: record.id, ok: false, text }) }
+        }
+        const detailLine = (label, value) => value ? h('div', { className: 'dbd-activity-detail-line', key: label }, h('span', null, label), h('span', null, value)) : null
+        const renderEvent = ({ record, items }) => {
+          const outcome = outcomeOf(record), category = categoryOf(record), isBatch = record.items.length > 0, isCheckinBatch = isBatch && category === 'checkin'
+          const hasSwitch = record.action === 'account.autoswitch' && (record.fromLabel || record.toLabel)
+          const isIssue = ['error', 'partial'].includes(outcome)
+          const isCompact = !isIssue && ['success', 'info', 'already', 'unavailable'].includes(outcome) && !(record.items || []).some((item) => item.outcome === 'error')
+          const time = h('time', { className: 'dbd-activity-time', dateTime: validDate(record.time)?.toISOString(), title: formatTime(record.time, true) }, formatTime(record.time))
+          const icon = isIssue ? 'info' : hasSwitch ? 'refresh' : 'check'
+          if (isCompact) {
+            const context = []
+            let status = record.action === 'checkin.unavailable' ? '无可领取活动' : outcomeNames[outcome] || '已记录'
+            if (isBatch) {
+              context.push(items.length === 1 ? items[0].accountLabel || record.accountLabel || '1 个账号' : record.items.length + ' 个账号')
+              if (isCheckinBatch) {
+                if (items.every((item) => item.outcome === 'already')) status = '当日已签'
+                else if (items.every((item) => item.outcome === 'unavailable')) status = '无可领取活动'
+                const claimed = items.filter((item) => item.outcome === 'success')
+                const known = claimed.filter((item) => Number.isFinite(item.reward))
+                if (known.length) {
+                  const reward = known.reduce((sum, item) => sum + item.reward, 0)
+                  if (reward > 0) context.push((known.length === claimed.length ? '+' : '已确认 +') + reward + ' 积分')
+                }
+                if (claimed.length && items.some((item) => item.outcome === 'already')) context.push(items.filter((item) => item.outcome === 'already').length + ' 个当日已签')
+                if (items.some((item) => item.outcome === 'unavailable') && !items.every((item) => item.outcome === 'unavailable')) context.push(items.filter((item) => item.outcome === 'unavailable').length + ' 个无活动')
+              }
+            } else {
+              if (record.accountLabel) context.push(record.accountLabel)
+              if (record.modelName) context.push(record.modelName)
+              if (outcome === 'success' && Number.isFinite(record.reward) && record.reward > 0) context.push('+' + record.reward + ' 积分')
+            }
+            return h('article', { className: 'dbd-activity-event', key: record.id, 'data-activity-id': record.id, 'data-compact': true, 'aria-label': (record.title || actionNames[record.action] || record.action) + '，' + status },
+              h('span', { className: 'dbd-activity-icon', 'data-outcome': outcome, role: 'img', 'aria-label': status }, h(Icon, { name: icon, size: 14 })),
+              h('div', { className: 'dbd-activity-event-head' }, h('div', { className: 'dbd-activity-compact-title' }, h('strong', { className: 'dbd-activity-event-title' }, record.title || actionNames[record.action] || record.action), status !== '已完成' ? h('span', { className: 'dbd-activity-status' }, status) : null), context.length ? h('span', { className: 'dbd-activity-compact-context' }, context.join(' · ')) : null, time))
+          }
+          const failures = (record.items || []).filter((item) => item.outcome === 'error')
+          const focusedFailure = items.find((item) => item.outcome === 'error') || failures[0] || record
+          const errorCode = focusedFailure.errorCode || record.errorCode
+          const actor = focusedFailure.accountLabel || record.accountLabel
+          const reason = errorCode === 'SESSION_EXPIRED' ? (category === 'checkin' ? '登录已过期，签到未完成。' : '登录已过期，操作未完成。') : errorCode === 'NETWORK_TIMEOUT' ? (category === 'quota' ? '网络连接超时，额度未更新。' : '网络连接超时，操作未完成。') : focusedFailure.detail || record.detail || '操作未完成，请展开详情检查。'
+          const failureReason = (isBatch ? '批次异常 · ' : '') + (actor ? actor + '：' : '') + reason
+          const suggestion = errorCode === 'SESSION_EXPIRED' ? (category === 'checkin' ? '重新登录后，再检查签到状态。' : '重新登录后，再执行此操作。') : errorCode === 'NETWORK_TIMEOUT' ? (category === 'quota' ? '检查网络后，可在账号页重新刷新额度。' : '检查网络后，再执行此操作。') : focusedFailure.suggestion || record.suggestion
+          const title = isCheckinBatch ? (record.source === 'auto' ? '自动签到' : '一键签到') : isIssue ? actionNames[record.action] || record.title || record.action : record.title || actionNames[record.action] || record.action
+          const count = (value) => (record.items || []).filter((item) => item.outcome === value).length
+          const batchSummary = isBatch ? ['共 ' + record.items.length + ' 个账号', count('success') ? (isCheckinBatch ? '新增领取 ' : '成功 ') + count('success') : '', count('already') ? '当日已签 ' + count('already') : '', count('unavailable') ? '无活动 ' + count('unavailable') : '', count('error') ? '失败 ' + count('error') : ''].filter(Boolean).join(' · ') : ''
+          const target = record.followup || (isIssue ? category === 'model' ? 'model' : 'account' : null)
+          const actionLabel = '检查模型配置'
+          return h('article', { className: 'dbd-activity-event', key: record.id, 'data-activity-id': record.id, 'data-compact': false, 'aria-label': title },
+            h('span', { className: 'dbd-activity-icon', 'data-outcome': outcome }, h(Icon, { name: icon, size: 14 })),
+            h('div', { className: 'dbd-activity-body' },
+              h('div', { className: 'dbd-activity-event-head' }, h('strong', { className: 'dbd-activity-event-title' }, title), h('span', { className: 'dbd-activity-status', 'data-outcome': outcome }, outcomeNames[outcome] || '已记录')),
+              h('p', { className: 'dbd-activity-description', 'data-issue': isIssue }, isIssue ? failureReason : (record.fromLabel || '原账号') + ' → ' + (record.toLabel || '备用账号') + ' · ' + (record.switchReason || '自动选择账号')),
+              h('div', { className: 'dbd-activity-meta' },
+                batchSummary ? h('span', null, batchSummary) : null,
+                record.modelName ? h('span', null, record.modelName) : null,
+                record.source ? h('span', null, record.source === 'auto' ? '自动触发' : '手动操作') : null,
+                record.repeatCount > 1 ? h('span', null, '已连续发生 ' + record.repeatCount + ' 次') : null),
+              isIssue && suggestion ? h('p', { className: 'dbd-activity-next-hint' }, suggestion) : null,
+              h('div', { className: 'dbd-activity-side' }, time, target === 'model' ? h(Button, { onClick: openModelSettings }, actionLabel) : null),
+              h('details', { className: 'dbd-activity-details' },
+                h('summary', null, h(Icon, { name: 'chevron', size: 12 }), isBatch ? '查看 ' + record.items.length + ' 个账号明细' : hasSwitch ? '查看切换经过' : '技术详情'),
+                h('div', { className: 'dbd-activity-detail-panel' },
+                  isBatch ? items.map((item) => h('div', { className: 'dbd-activity-child', key: item.id || item.accountId || item.accountLabel, 'data-outcome': item.outcome },
+                    h('div', { className: 'dbd-activity-child-head' }, h('span', { className: 'dbd-activity-child-name' }, item.accountLabel || '未记录账号'), h('span', { className: 'dbd-activity-status', 'data-outcome': item.outcome === 'already' || item.outcome === 'unavailable' ? 'info' : item.outcome }, outcomeNames[item.outcome] || '已记录')),
+                    item.outcome === 'error' ? h(React.Fragment, null, h('p', null, item.detail), item.errorCode ? h('p', { className: 'dbd-activity-suggestion' }, '错误代码：' + item.errorCode) : null, item.suggestion ? h('p', { className: 'dbd-activity-suggestion' }, item.suggestion) : null) : isCheckinBatch && item.outcome === 'success' && Number.isFinite(item.reward) && item.reward > 0 ? h('p', null, '+' + item.reward + ' 积分') : null)) : null,
+                  hasSwitch ? h(React.Fragment, null, detailLine('本次请求', (record.fromLabel || '原账号') + ' → ' + (record.toLabel || '备用账号')), detailLine('切换原因', record.switchReason || '未记录'), detailLine('后续结果', record.requestResult || '未记录后续结果'), h('p', { className: 'dbd-activity-history-note' }, '自动选择只影响本次请求，不改变手动选择的当前账号。')) : null,
+                  !isBatch && !hasSwitch ? h(React.Fragment, null, detailLine('关联账号', record.accountLabel || '未记录账号'), detailLine('关联模型', record.modelName), detailLine('完整记录', record.detail), detailLine('错误代码', record.errorCode), detailLine('发生次数', record.repeatCount > 1 ? record.repeatCount + ' 次（同类记录已合并）' : null)) : null,
+                  detailLine('记录时间', formatTime(record.time, true)),
+                  h('div', { className: 'dbd-activity-detail-actions' }, h(Button, { icon: 'copy', onClick: () => copyRecord(record), 'aria-label': '复制活动详情：' + (record.title || actionNames[record.action] || record.action) }, '复制详情'), activityCopy?.id === record.id ? h('span', { className: 'dbd-activity-copy-status', role: 'status' }, activityCopy.ok ? '活动详情已复制' : '请选择下方内容手动复制') : null),
+                  activityCopy?.id === record.id && !activityCopy.ok ? h('textarea', { className: 'dbd-activity-copy', readOnly: true, 'aria-label': '可手动复制的活动详情', value: activityCopy.text }) : null))))
+        }
         return h(React.Fragment, null,
-          h('div', { className: 'dbd-section-head' }, h('div', null, h('h2', null, '活动记录'), h('p', { className: 'dbd-description' }, '记录本机操作结果，不记录 Cookie、设备参数或对话内容。')), h('div', { className: 'dbd-actions' }, h(Button, { icon: 'refresh', disabled: !!busy, onClick: async () => { if (busyRef.current) return; busyRef.current = true; setBusy('refresh'); setFlash(null); try { const next = await request('/state'); if (mounted.current) { applyState(next); setFlash({ text: '活动记录已刷新。', error: false }) } } catch (e) { if (mounted.current) setFlash({ text: e.message, error: true }) } finally { busyRef.current = false; if (mounted.current) setBusy('') } } }, '刷新'), h(Button, { disabled: !!busy || !state.activities.length, onClick: () => { if (window.confirm('清空本机全部活动记录？此操作无法撤销。')) void run('/activities/clear', {}, '活动记录已清空。') } }, '清空记录'))),
-          h('div', { className: 'dbd-toolbar' }, h('span', { className: 'dbd-description' }, `共 ${state.activities.length} 条记录`), h('select', { 'aria-label': '筛选活动结果', value: activityFilter, onChange: (e) => setActivityFilter(e.target.value) }, h('option', { value: 'all' }, '全部结果'), h('option', { value: 'success' }, '成功'), h('option', { value: 'error' }, '异常'))),
-          records.length ? h('div', { className: 'dbd-records' }, records.map((record) => h('div', { className: 'dbd-record', key: record.id }, h('span', { className: 'dbd-record-icon', 'data-status': record.status }, h(Icon, { name: record.status === 'success' ? 'check' : 'info', size: 13 })), h('div', null, h('div', { className: 'dbd-record-title' }, actionNames[record.action] || record.action), record.detail ? h('div', { className: 'dbd-record-detail' }, typeof record.detail === 'string' ? record.detail : JSON.stringify(record.detail)) : null), h('span', { className: 'dbd-record-time' }, prettyTime(record.time))))) : h(Empty, { icon: 'activity', title: '这里会记录你的操作', text: activityFilter === 'all' ? '账号登录、模型配置和连接检查完成后会显示在这里。' : '当前筛选条件下没有记录。' }))
+          h('div', { className: 'dbd-section-head' }, h('div', null,
+            h('div', { className: 'dbd-activity-heading' }, h('h2', null, '活动记录'), errorCount ? h('span', { className: 'dbd-activity-alert' }, h(Icon, { name: 'info', size: 12 }), errorCount + ' 条异常') : null),
+            h('p', { className: 'dbd-description' }, '查看账号、签到和模型操作的具体结果。仅本机记录，不含登录凭据或对话内容。')),
+            h('div', { className: 'dbd-actions' }, h('label', { className: 'dbd-filter-switch-label' }, '仅看异常', h('button', { type: 'button', role: 'switch', className: 'dbd-filter-switch', 'aria-label': '仅看异常', 'aria-checked': activityOnlyErrors, onClick: () => setActivityOnlyErrors((value) => !value) })), h(Button, { icon: 'refresh', disabled: !!busy, onClick: async () => { if (busyRef.current) return; busyRef.current = true; setBusy('refresh'); setFlash(null); try { const next = await request('/state'); if (mounted.current) { applyState(next); setFlash({ text: '活动记录已刷新。', error: false }) } } catch (e) { if (mounted.current) setFlash({ text: e.message, error: true }) } finally { busyRef.current = false; if (mounted.current) setBusy('') } } }, '刷新'), h(Button, { disabled: !!busy || !activities.length, onClick: () => { if (window.confirm('清空本机全部活动记录？此操作无法撤销。')) { setActivityCopy(null); void run('/activities/clear', {}, '活动记录已清空。') } } }, '清空记录'))),
+          records.length ? groups.map((group) => h('section', { className: 'dbd-activity-day', key: group.key, 'aria-label': group.label + '的活动记录' }, h('h3', { className: 'dbd-activity-day-title' }, group.label, h('span', null, group.entries.length + ' 条')), h('div', { className: 'dbd-activity-list' }, group.entries.map(renderEvent)))) : h(Empty, { icon: 'activity', title: activityOnlyErrors ? '暂无异常记录' : '这里会记录你的操作', text: activityOnlyErrors ? '当前没有失败或部分完成的操作。' : '账号登录、签到和模型配置完成后会显示在这里。' }))
       }
       const diagnosticsPanel = () => h(React.Fragment, null,
         h('div', { className: 'dbd-section-head' }, h('div', null, h('h2', null, '状态与诊断'), h('p', { className: 'dbd-description' }, '查看本机配置和已记录状态，复制不含登录凭据的诊断信息。')), h(Button, { icon: 'copy', disabled: !!busy, busy: busy === 'diagnostics', onClick: copyDiagnostic }, '复制脱敏诊断')),

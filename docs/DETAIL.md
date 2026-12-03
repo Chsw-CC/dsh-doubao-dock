@@ -6,7 +6,7 @@ Use your own Doubao Work account to choose models, receive streamed replies and 
 
 - **Keep accounts organized:** review status and credits together, switch manually, configure an account pool, and import or export backups.
 - **Choose models with confidence:** sync the online catalog, enable and configure what you need, and test models individually or in a batch.
-- **Take fewer detours:** check credits and switch accounts beside the message input; start check-in for all saved accounts from settings.
+- **Take fewer detours:** check credits and switch accounts beside the message input; check in all saved accounts from settings or opt into automatic check-in.
 
 > Screenshots show the current source preview with demo data. Some features are not yet released; availability depends on your installed version. A valid Doubao Work account with the required permissions is needed.
 
@@ -24,7 +24,9 @@ Add, rename, switch, or remove accounts; expand credit balances for allowance de
 
 **Automatic account switching is off by default.** Enable it and select pool members; the manual account takes priority when included, while new accounts stay outside the pool until selected. Another member is tried only after an explicit account quota or account-level rate-limit error before any upstream processing progress is observed, at most once per account per request. Started responses, expired sessions, verification, and network errors do not trigger switching and resending. Automatic routing preserves your manual selection; checks and check-in still cover all saved accounts.
 
-**Check in all is triggered by your click.** It processes accounts sequentially in isolated headless Chrome / Edge processes without opening windows. Completed accounts are skipped, and one failure does not block the rest. Automatic and scheduled check-in are disabled. Eligibility and rewards depend on Doubao. If a result is unconfirmed, check the official page before retrying. See the [verification record (Chinese)](CHECKIN-VERIFICATION.md).
+**Check in all is triggered by your click.** It processes accounts sequentially in isolated headless Chrome / Edge processes without opening windows. Completed accounts are skipped, and one failure does not block the rest. Eligibility and rewards depend on Doubao. See the [verification record (Chinese)](CHECKIN-VERIFICATION.md).
+
+**Automatic check-in is off by default.** Enable it on the Accounts tab to check immediately, at plugin startup, and once per minute while running. After sign-in, any missed daily claim is picked up by the next check at the latest. All saved accounts are included, with completed accounts skipped using Beijing time. Manual and automatic claims share one sequential browser queue; turning automatic check-in off leaves manual work running. Temporary failures are retried at least one hour apart, with at most three automatic attempts per account per day. Expired sessions, risk-control challenges, missing request identity, unconfirmed results, and reward delivery failures require manual review. The host must be running; checks resume after the host restarts or the computer wakes. Check the official page before retrying an unconfirmed result.
 
 ## Model settings and scope
 

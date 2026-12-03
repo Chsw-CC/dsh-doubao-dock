@@ -2,10 +2,13 @@ import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
 import {mkdirSync,readFileSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
-import {join} from 'node:path'
+import {join,resolve} from 'node:path'
 import {chromium} from '@playwright/test'
 const root=fileURLToPath(new URL('..',import.meta.url))
-const artifacts=join(root,'test-results','ui')
+// Override every generated image directory when validating without changing checked-in assets.
+const outputRoot=process.env.DOUBAO_SCREENSHOT_OUTPUT_DIR?resolve(process.env.DOUBAO_SCREENSHOT_OUTPUT_DIR):root
+const artifacts=join(outputRoot,'test-results','ui')
+const assets=join(outputRoot,'docs','assets')
 mkdirSync(artifacts,{recursive:true})
 const server=spawn(process.execPath,['--import','tsx','scripts/preview.ts','--demo'],{cwd:root,env:{...process.env,PORT:'0'},stdio:['ignore','pipe','pipe']})
 let browser,page
@@ -21,9 +24,10 @@ try{
  browser=await chromium.launch({...(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{channel:'chrome'}),headless:true})
  const context=await browser.newContext({viewport:{width:1280,height:1080},permissions:['clipboard-read','clipboard-write']})
  page=await context.newPage();page.setDefaultTimeout(8000);const errors=[],confirmations=[],checkinRequests=[],localLoginRequests=[],transferPosts={exports:0,imports:0}
+ let accountCheckRequests=0
  let dismissNextConfirmation=false
  page.on('pageerror',error=>errors.push(error.message))
- page.on('request',request=>{const path=new URL(request.url()).pathname;if(path.startsWith('/plugins/dsh-doubao-dock/checkin'))checkinRequests.push({method:request.method(),path});if(path.startsWith('/plugins/dsh-doubao-dock/login/local/'))localLoginRequests.push({method:request.method(),path});if(request.method()==='POST'){if(request.url().endsWith('/accounts/export'))transferPosts.exports++;if(request.url().endsWith('/accounts/import-file'))transferPosts.imports++}})
+ page.on('request',request=>{const path=new URL(request.url()).pathname;if(path.startsWith('/plugins/dsh-doubao-dock/checkin'))checkinRequests.push({method:request.method(),path});if(path.startsWith('/plugins/dsh-doubao-dock/login/local/'))localLoginRequests.push({method:request.method(),path});if(request.method()==='POST'){if(path.endsWith('/accounts/check'))accountCheckRequests++;if(request.url().endsWith('/accounts/export'))transferPosts.exports++;if(request.url().endsWith('/accounts/import-file'))transferPosts.imports++}})
  page.on('dialog',dialog=>{if(dialog.type()==='confirm'){confirmations.push(dialog.message());if(dismissNextConfirmation){dismissNextConfirmation=false;return dialog.dismiss()}}return dialog.accept()})
  await page.goto(url)
  await page.getByRole('heading',{name:'账号池',exact:true}).waitFor()
@@ -35,6 +39,8 @@ try{
  assert.equal(await page.locator('.dbd-pool-toolbar').getByRole('button',{name:'刷新额度',exact:true}).count(),1,'the shared allowance refresh stays in the account toolbar')
  assert.equal(await page.getByRole('button',{name:'一键签到',exact:true}).count(),1)
  assert.equal(await page.getByRole('checkbox',{name:'自动签到',exact:true}).count(),0)
+ assert.equal(await page.getByRole('switch',{name:'自动签到',exact:true}).getAttribute('aria-checked'),'false')
+ assert.equal(await page.getByRole('switch',{name:'自动签到',exact:true}).getAttribute('aria-describedby'),'dbd-auto-checkin-hint')
  assert.equal(await page.getByText('今日未签到',{exact:true}).count(),0)
  const tabOverflow=await page.locator('.dbd-tabs').evaluate(el=>({x:getComputedStyle(el).overflowX,y:getComputedStyle(el).overflowY}))
  assert.deepEqual(tabOverflow,{x:'auto',y:'hidden'})
@@ -49,6 +55,7 @@ try{
  await page.getByRole('button',{name:'刷新额度',exact:true}).click()
  await page.getByRole('status').filter({hasText:'工作额度已刷新'}).waitFor()
  const initialQuotaState=await page.request.get(url+'/plugins/dsh-doubao-dock/state').then(response=>response.json())
+ assert.equal(accountCheckRequests,0,'opening settings must reuse the demo accounts’ recent health checks')
  for(const account of initialQuotaState.accounts){
   const accountQuota=page.locator(`.dbd-account[data-account-id="${account.id}"] > .dbd-pool-credits`)
   assert.equal(await accountQuota.count(),1)
@@ -60,21 +67,22 @@ try{
  assert.equal(await page.getByRole('dialog',{name:'从豆包客户端读取',exact:true}).count(),0)
  checks.push('account page omits the removed native desktop account reading entry')
  if(process.argv.includes('--screenshots')){
-  mkdirSync(join(root,'docs/assets'),{recursive:true})
+  mkdirSync(assets,{recursive:true})
   const docsPage=await context.newPage()
   try{
-   const openingAccountCheck=docsPage.waitForResponse(response=>response.url().endsWith('/accounts/check')&&response.request().method()==='POST')
+   let reopeningAccountChecks=0
+   docsPage.on('request',request=>{if(request.url().endsWith('/accounts/check')&&request.method()==='POST')reopeningAccountChecks++})
    await docsPage.goto(url)
    await docsPage.getByRole('heading',{name:'账号池',exact:true}).waitFor()
-   assert.equal((await openingAccountCheck).ok(),true)
    await docsPage.waitForFunction(()=>Array.from(document.querySelectorAll('.dbd-pool-toolbar button')).some(button=>button.textContent.trim()==='检查全部账号'&&!button.disabled))
    await docsPage.waitForFunction(()=>{const balances=Array.from(document.querySelectorAll('.dbd-account > .dbd-pool-credits summary strong'));return balances.length===2&&balances.every(balance=>balance.textContent==='3,280')})
+   assert.equal(reopeningAccountChecks,0,'reopening settings must retain the recent account-check cache')
    await docsPage.evaluate(()=>document.fonts.ready)
-   await docsPage.screenshot({path:join(root,'docs/assets/accounts-demo.png'),fullPage:true})
+   await docsPage.screenshot({path:join(assets,'accounts-demo.png'),fullPage:true})
    await docsPage.getByRole('button',{name:'切换主题 ◐',exact:true}).click()
-   await docsPage.screenshot({path:join(root,'docs/assets/dark-demo.png'),fullPage:true})
+   await docsPage.screenshot({path:join(assets,'dark-demo.png'),fullPage:true})
    await docsPage.setViewportSize({width:390,height:844})
-   await docsPage.screenshot({path:join(root,'docs/assets/mobile-demo.png'),fullPage:true})
+   await docsPage.screenshot({path:join(assets,'mobile-demo.png'),fullPage:true})
    await docsPage.setViewportSize({width:1280,height:1080})
    await docsPage.getByRole('button',{name:'切换主题 ◐',exact:true}).click()
    await docsPage.getByRole('tab',{name:/^模型/}).click()
@@ -87,7 +95,7 @@ try{
    // Fit the document in the viewport so sticky controls cannot cover full-page captures.
    const height=await docsPage.locator('body').evaluate(el=>el.scrollHeight)
    await docsPage.setViewportSize({width:1280,height})
-   await docsPage.screenshot({path:join(root,'docs/assets/models-demo.png'),fullPage:true})
+   await docsPage.screenshot({path:join(assets,'models-demo.png'),fullPage:true})
   }finally{await docsPage.close()}
  }
  await page.getByRole('button',{name:'切换至 日常开发',exact:true}).click()
@@ -536,7 +544,52 @@ checks.push('model checkboxes support label clicks and keyboard selection; draft
  await page.getByLabel('搜索模型名称').fill('')
  await page.screenshot({path:join(artifacts,'doubao-model-test-desktop.png'),fullPage:true})
  await page.getByRole('tab',{name:'活动记录',exact:true}).click()
- assert.ok(await page.locator('.dbd-record').count()>0)
+ assert.ok(await page.locator('.dbd-activity-event').count()>0)
+ const activityPanel=page.locator('#dbd-panel-activities')
+ const activitySnapshot=await page.request.get(url+'/plugins/dsh-doubao-dock/state').then(response=>response.json())
+ const [activityPrimary,activityBackup]=activitySnapshot.accounts
+ const activityNow=new Date().toISOString()
+ const activityFixture={...structuredClone(activitySnapshot),activities:[
+  {id:'ui-activity-partial',time:activityNow,action:'checkin.manual',status:'error',category:'checkin',source:'manual',outcome:'partial',title:'一键签到',items:[{accountId:activityPrimary.id,accountLabel:activityPrimary.label,outcome:'success',reward:20,detail:'签到已确认。'},{accountId:activityBackup.id,accountLabel:activityBackup.label,outcome:'error',errorCode:'SESSION_EXPIRED',detail:'豆包未接受当前登录会话，请重新登录。'}]},
+  {id:'ui-activity-error',time:activityNow,action:'quota.refresh',status:'error',category:'quota',outcome:'error',accountId:activityBackup.id,accountLabel:activityBackup.label,detail:'请求已取消或超时，请检查网络后重试。',errorCode:'TIMEOUT'},
+  {id:'ui-activity-switch',time:activityNow,action:'account.autoswitch',status:'success',outcome:'success',category:'account',source:'auto',accountId:activityBackup.id,accountLabel:activityBackup.label,fromLabel:activityPrimary.label,toLabel:activityBackup.label,switchReason:'账号额度不足',requestResult:'未记录后续结果'},
+  {id:'ui-activity-model',time:activityNow,action:'models.test',status:'success',outcome:'success',category:'model',accountId:activityPrimary.id,accountLabel:activityPrimary.label,modelName:activitySnapshot.models[0].name,durationMs:286,detail:'测试通过。'},
+  {id:'ui-activity-legacy',time:activityNow,action:'models.save',status:'success'},
+ ]}
+ const activityStateRoute='**/plugins/dsh-doubao-dock/state'
+ await page.route(activityStateRoute,route=>route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(activityFixture)}))
+ await activityPanel.getByRole('button',{name:'刷新',exact:true}).click()
+ await page.waitForFunction(()=>document.querySelectorAll('#dbd-panel-activities .dbd-activity-event').length===5)
+ assert.equal(await activityPanel.locator('input,select,.dbd-activity-filters,.dbd-activity-count').count(),0)
+ assert.equal(await activityPanel.getByRole('button',{name:/^(检查登录|去账号页处理)$/}).count(),0)
+ for(const id of ['ui-activity-switch','ui-activity-model','ui-activity-legacy']){
+  const event=activityPanel.locator(`[data-activity-id="${id}"]`)
+  assert.equal(await event.getAttribute('data-compact'),'true')
+  assert.equal(await event.locator('button,details,.dbd-activity-description,.dbd-activity-meta').count(),0)
+ }
+ const activityOnlyErrors=activityPanel.getByRole('switch',{name:'仅看异常',exact:true})
+ assert.equal(await activityOnlyErrors.getAttribute('aria-checked'),'false')
+ await activityOnlyErrors.click();await page.waitForFunction(()=>document.querySelectorAll('#dbd-panel-activities .dbd-activity-event').length===2)
+ assert.equal(await activityOnlyErrors.getAttribute('aria-checked'),'true')
+ const partialActivity=activityPanel.locator('[data-activity-id="ui-activity-partial"]')
+ assert.equal(await partialActivity.getAttribute('data-compact'),'false')
+ assert.ok((await partialActivity.locator('.dbd-activity-description').innerText()).includes(activityBackup.label))
+ await partialActivity.locator('summary').click()
+ assert.equal(await partialActivity.locator('.dbd-activity-child').count(),2)
+ assert.equal(await activityPanel.getByRole('button',{name:/^(检查登录|去账号页处理)$/}).count(),0)
+ await partialActivity.getByRole('button',{name:/复制活动详情/}).click()
+ const copiedActivity=await page.evaluate(()=>navigator.clipboard.readText())
+ assert.ok(copiedActivity.includes('SESSION_EXPIRED'));assert.ok(!copiedActivity.includes('sessionid='));assert.ok(!copiedActivity.includes('"demo"'))
+ await activityOnlyErrors.focus();await page.keyboard.press('Space');await page.waitForFunction(()=>document.querySelectorAll('#dbd-panel-activities .dbd-activity-event').length===5)
+ await page.keyboard.press('Enter');await page.waitForFunction(()=>document.querySelectorAll('#dbd-panel-activities .dbd-activity-event').length===2)
+ await activityOnlyErrors.click();await page.waitForFunction(()=>document.querySelectorAll('#dbd-panel-activities .dbd-activity-event').length===5)
+ assert.equal(await page.locator('.dbd-chip-trigger').evaluate(el=>getComputedStyle(el).borderWidth),'0px')
+ await page.locator('#root').screenshot({path:join(artifacts,'doubao-activities-desktop.png'),animations:'disabled'})
+ await page.unroute(activityStateRoute)
+ await activityPanel.getByRole('button',{name:'刷新',exact:true}).click()
+ await page.waitForFunction(()=>!document.querySelector('[data-activity-id="ui-activity-partial"]'))
+ checks.push('activity successes stay compact, failures keep safe details, no search/dropdowns/account buttons, and the exceptions Switch supports mouse, Space and Enter')
+ checks.push('partial activity batches retain both account results, copied details contain no credentials or demo markers, and the composer entry stays borderless')
  await page.getByRole('tab',{name:'诊断',exact:true}).click()
  await page.getByRole('button',{name:'复制脱敏诊断',exact:true}).click()
  const report=await page.getByLabel('脱敏诊断信息',{exact:true}).innerText()
@@ -710,8 +763,40 @@ checks.push('model checkboxes support label clicks and keyboard selection; draft
  await autoSwitch.click()
  await page.waitForFunction(()=>document.querySelector('[role="switch"][aria-label="账号自动切换"]')?.getAttribute('aria-checked')==='false')
  checks.push('unified check-in covers every saved account while routing is enabled for a strict subset, without changing pool membership')
+ const autoCheckin=page.getByRole('switch',{name:'自动签到',exact:true})
+ const autoCheckinRoute='**/plugins/dsh-doubao-dock/checkin/settings'
+ let autoCheckinPosts=0,releaseAutoCheckin
+ const autoCheckinGate=new Promise(resolve=>{releaseAutoCheckin=resolve})
+ await page.route(autoCheckinRoute,async route=>{autoCheckinPosts++;await autoCheckinGate;await route.continue()})
+ const autoCheckinHandle=await autoCheckin.elementHandle()
+ const autoCheckinRequest=page.waitForRequest(request=>request.url().endsWith('/checkin/settings'))
+ const autoCheckinResponse=page.waitForResponse(response=>response.url().endsWith('/checkin/settings'))
+ await autoCheckin.click()
+ assert.deepEqual((await autoCheckinRequest).postDataJSON(),{enabled:true})
+ assert.equal(await autoCheckin.isDisabled(),true)
+ assert.equal(await autoCheckin.getAttribute('aria-checked'),'false','a pending automatic check-in preference must show the last confirmed value')
+ await autoCheckinHandle.evaluate(button=>{button.click();button.click()})
+ assert.equal(autoCheckinPosts,1,'pending automatic check-in settings must block duplicate requests')
+ releaseAutoCheckin();assert.equal((await autoCheckinResponse).ok(),true)
+ await page.waitForFunction(()=>document.querySelector('[role="switch"][aria-label="自动签到"]')?.getAttribute('aria-checked')==='true')
+ assert.equal((await page.request.get(url+'/plugins/dsh-doubao-dock/state').then(response=>response.json())).autoCheckin,true)
+ await page.unroute(autoCheckinRoute)
+ await page.reload();await autoCheckin.waitFor()
+ assert.equal(await autoCheckin.getAttribute('aria-checked'),'true','automatic check-in preferences must survive reloading settings')
+ await page.route(autoCheckinRoute,route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({ok:false,error:'自动签到设置保存失败，请重试。'})}))
+ const rejectedAutoCheckin=page.waitForResponse(response=>response.url().endsWith('/checkin/settings'))
+ await autoCheckin.click();assert.equal((await rejectedAutoCheckin).status(),503)
+ await page.getByRole('alert').filter({hasText:'自动签到设置保存失败'}).waitFor()
+ assert.equal(await autoCheckin.getAttribute('aria-checked'),'true','failed automatic check-in saves must retain the confirmed preference')
+ await page.unroute(autoCheckinRoute)
+ const autoCheckinDisableRequest=page.waitForRequest(request=>request.url().endsWith('/checkin/settings'))
+ await autoCheckin.press('Space')
+ assert.deepEqual((await autoCheckinDisableRequest).postDataJSON(),{enabled:false})
+ await page.waitForFunction(()=>document.querySelector('[role="switch"][aria-label="自动签到"]')?.getAttribute('aria-checked')==='false')
+ assert.equal((await page.request.get(url+'/plugins/dsh-doubao-dock/state').then(response=>response.json())).autoCheckin,false)
+ checks.push('automatic check-in uses confirmed persisted preferences, prevents duplicate writes, preserves state after failed saves and supports keyboard switching')
  await page.getByRole('heading',{name:'账号池',exact:true}).scrollIntoViewIfNeeded()
- await page.screenshot({path:join(artifacts,'doubao-manual-checkin-accounts.png'),fullPage:true})
+ await page.screenshot({path:join(artifacts,'doubao-manual-checkin-accounts.png'),fullPage:true,animations:'disabled'})
  await page.getByRole('button',{name:'切换主题 ◐',exact:true}).click()
  const dark=await page.locator('.dbd').evaluate(el=>getComputedStyle(el).getPropertyValue('--dbd-bg').trim())
  assert.ok(dark)
@@ -775,8 +860,8 @@ checks.push('model checkboxes support label clicks and keyboard selection; draft
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth),false,'open mobile credit panel must not create horizontal overflow')
  await page.keyboard.press('Escape')
  checks.push('modal escape, dark theme and mobile layout')
- assert.deepEqual(checkinRequests,[{method:'POST',path:'/plugins/dsh-doubao-dock/checkin/all'},{method:'POST',path:'/plugins/dsh-doubao-dock/checkin/all'}],'only explicit one-click actions may submit check-ins; no automatic or single-account UI claim is allowed')
- checks.push('browser interactions issue exactly two direct batch requests without confirmation and zero single-account or automatic claims')
+ assert.deepEqual(checkinRequests,[{method:'POST',path:'/plugins/dsh-doubao-dock/checkin/all'},{method:'POST',path:'/plugins/dsh-doubao-dock/checkin/all'},...Array.from({length:3},()=>({method:'POST',path:'/plugins/dsh-doubao-dock/checkin/settings'}))],'only explicit one-click actions and automatic check-in preference changes may post check-in requests from the UI')
+ checks.push('browser interactions issue exactly two direct batch requests without confirmation, three explicit automatic preference changes and zero single-account claims')
  assert.deepEqual(errors,[])
  assert.deepEqual(localLoginRequests,[])
  checks.push('all browser interactions issue zero native desktop account reading requests')

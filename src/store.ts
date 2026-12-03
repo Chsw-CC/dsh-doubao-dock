@@ -2,9 +2,10 @@ import { existsSync,mkdirSync,readFileSync,renameSync,writeFileSync,chmodSync,rm
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import type { DockState, Account, PublicAccount, DoubaoSessionSecret, SessionIdentity, CheckinStatus, VerifiedAccountImport } from './types.js'
+import type { DockState, Account, PublicAccount, DoubaoSessionSecret, SessionIdentity, Health, QuotaSummary, CheckinStatus, VerifiedAccountImport, Activity, ActivityMetadata, ActivityItem } from './types.js'
 import { text,validateSession,validateModels,object,InputError } from './validation.js'
 export function configDirectory(env:NodeJS.ProcessEnv=process.env):string{return env.DOUBAO_DOCK_HOME||join(env.APPDATA||env.XDG_CONFIG_HOME||join(homedir(),'.config'),'dsh-doubao-dock')}
+const ACTIVITY_LOG_MAX_BYTES=1024*1024
 function empty():DockState{return{version:2,accounts:[],activeAccountId:null,autoSwitch:false,accountPoolIds:[],models:[],activities:[],health:{},quota:{},autoCheckin:false,checkins:{}}}
 export class DockStore {
   private data:DockState
@@ -22,8 +23,10 @@ export class DockStore {
         this.data.accountPoolIds=Array.isArray(raw.accountPoolIds)?[...new Set(raw.accountPoolIds.filter((id):id is string=>typeof id==='string'&&accounts.some(account=>account.id===id)))]:[]
         this.data.autoSwitch=raw.autoSwitch===true&&this.data.accountPoolIds.length>0
         this.data.autoCheckin=raw.autoCheckin===true
+        if(raw.health&&typeof raw.health==='object'&&!Array.isArray(raw.health))for(const account of accounts){const health=readHealth((raw.health as Record<string,unknown>)[account.id]);if(health)this.data.health[account.id]=health}
+        if(raw.quota&&typeof raw.quota==='object'&&!Array.isArray(raw.quota))for(const account of accounts){const quota=readQuota((raw.quota as Record<string,unknown>)[account.id]);if(quota)this.data.quota[account.id]=quota}
         if(raw.checkins&&typeof raw.checkins==='object'&&!Array.isArray(raw.checkins))for(const account of accounts){const status=readCheckin((raw.checkins as Record<string,unknown>)[account.id]);if(status)this.data.checkins[account.id]=status}
-        if(Array.isArray(raw.activities))this.data.activities=raw.activities.slice(0,200).flatMap(row=>{try{const a=object(row);if(!/^(account|models|connection|login|quota|system|checkin)\.[a-z]+$/.test(String(a.action))||!['success','error'].includes(String(a.status)))return[];return[{id:text(a.id,'ID'),time:text(a.time,'时间'),action:String(a.action),status:a.status as 'success'|'error'}]}catch{return[]}})
+        if(Array.isArray(raw.activities))this.data.activities=boundedActivities(raw.activities.slice(0,200).flatMap(row=>{const activity=readActivity(row);return activity?[activity]:[]}))
       }catch{throw new Error('豆包驿站配置无法读取。为保护原数据，已停止加载；请备份并检查 state.json 后重试。')}
     }
   }
@@ -70,7 +73,103 @@ export class DockStore {
     })
   }
   rename(id:string,label:unknown):void{const value=text(label,'账号名称',80);this.mutate(d=>{const a=d.accounts.find(a=>a.id===id);if(!a)throw new InputError('账号不存在');a.label=value})}
-  activity(action:string,status:'success'|'error'):void{this.mutate(d=>{d.activities.unshift({id:randomUUID(),time:new Date().toISOString(),action,status});d.activities.length=Math.min(d.activities.length,200)})}
+  activity(action:string,status:'success'|'error',metadata?:ActivityMetadata):void{
+    const activity=readActivity({id:randomUUID(),time:new Date().toISOString(),action,status},metadata)
+    if(!activity)return
+    this.mutate(d=>{d.activities=boundedActivities([activity,...d.activities])})
+  }
+}
+function boundedActivities(activities:readonly Activity[]):Activity[]{
+  const result:Activity[]=[]
+  let bytes=Buffer.byteLength('{\n  "activities": [\n  ]\n}\n','utf8')
+  for(const activity of activities.slice(0,200)){
+    const serialized=JSON.stringify(activity,null,2)
+    // Each record gains four indentation spaces per line inside state.activities.
+    // Reserve a comma and newline for every entry, including the last one.
+    const size=Buffer.byteLength(serialized,'utf8')+4*serialized.split('\n').length+2
+    if(bytes+size>ACTIVITY_LOG_MAX_BYTES)break
+    bytes+=size;result.push(activity)
+  }
+  return result
+}
+const ACTIVITY_TEXT_LIMITS={title:160,detail:500,accountId:200,accountLabel:80,modelName:100,errorCode:80,suggestion:500,fromId:200,toId:200,fromLabel:80,toLabel:80,switchReason:300,requestResult:500}as const
+const ACTIVITY_ITEM_TEXT_LIMITS={id:200,accountId:200,accountLabel:80,detail:500,errorCode:80,suggestion:500}as const
+function activityText(value:unknown,max:number):string|undefined{
+  if(typeof value!=='string'||/[\u0000-\u001f\u007f-\u009f]/.test(value))return undefined
+  const result=value.trim()
+  return result&&result.length<=max?result:undefined
+}
+function activityEnum<T extends string>(value:unknown,allowed:readonly T[]):T|undefined{return typeof value==='string'&&allowed.includes(value as T)?value as T:undefined}
+function activityNumber(value:unknown):number|undefined{return typeof value==='number'&&Number.isFinite(value)&&value>=0?value:undefined}
+function activityObject(value:unknown):Record<string,unknown>|undefined{return value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:undefined}
+function readActivityItem(value:unknown):ActivityItem|undefined{
+  const row=activityObject(value)
+  if(!row)return undefined
+  const outcome=activityEnum(row.outcome,['success','already','unavailable','error']as const)
+  if(!outcome)return undefined
+  const result:ActivityItem={outcome}
+  for(const key of Object.keys(ACTIVITY_ITEM_TEXT_LIMITS)as Array<keyof typeof ACTIVITY_ITEM_TEXT_LIMITS>){
+    const text=activityText(row[key],ACTIVITY_ITEM_TEXT_LIMITS[key])
+    if(text!==undefined&&(key!=='errorCode'||/^[A-Z_0-9]{1,80}$/.test(text)))result[key]=text
+  }
+  const reward=activityNumber(row.reward)
+  if(outcome==='success'&&reward!==undefined)result.reward=reward
+  return result
+}
+function readActivityMetadata(value:unknown):ActivityMetadata{
+  const row=activityObject(value),result:ActivityMetadata={}
+  if(!row)return result
+  for(const key of Object.keys(ACTIVITY_TEXT_LIMITS)as Array<keyof typeof ACTIVITY_TEXT_LIMITS>){
+    const text=activityText(row[key],ACTIVITY_TEXT_LIMITS[key])
+    if(text!==undefined&&(key!=='errorCode'||/^[A-Z_0-9]{1,80}$/.test(text)))result[key]=text
+  }
+  const category=activityEnum(row.category,['checkin','account','model','quota','connection']as const)
+  const outcome=activityEnum(row.outcome,['success','error','partial','info']as const)
+  const source=activityEnum(row.source,['manual','auto']as const)
+  if(category)result.category=category
+  if(outcome)result.outcome=outcome
+  if(source)result.source=source
+  if(row.followup==='model')result.followup='model'
+  for(const key of ['durationMs','reward']as const){const value=activityNumber(row[key]);if(value!==undefined)result[key]=value}
+  if(typeof row.repeatCount==='number'&&Number.isSafeInteger(row.repeatCount)&&row.repeatCount>=1)result.repeatCount=row.repeatCount
+  if(Array.isArray(row.items))result.items=row.items.slice(0,50).flatMap(item=>{const parsed=readActivityItem(item);return parsed?[parsed]:[]})
+  return result
+}
+function readActivity(value:unknown,metadata:unknown=value):Activity|undefined{
+  try{
+    const row=activityObject(value)
+    if(!row)return undefined
+    const id=activityText(row.id,200),time=activityText(row.time,64),action=activityText(row.action,80),status=activityEnum(row.status,['success','error']as const)
+    if(!id||!time||!Number.isFinite(Date.parse(time))||!action||!/^(account|models|connection|login|quota|system|checkin)\.[a-z]+$/.test(action)||!status)return undefined
+    return{id,time:new Date(time).toISOString(),action,status,...readActivityMetadata(metadata)}
+  }catch{return undefined}
+}
+function readHealth(value:unknown):Health|undefined{
+  if(!value||typeof value!=='object'||Array.isArray(value))return undefined
+  const row=value as Record<string,unknown>
+  if(typeof row.state!=='string'||!['available','credentials','rate_limited','network','error','unknown'].includes(row.state)||typeof row.checkedAt!=='string'||!Number.isFinite(Date.parse(row.checkedAt)))return undefined
+  return{state:row.state as Health['state'],checkedAt:new Date(row.checkedAt).toISOString(),
+    ...(typeof row.latencyMs==='number'&&Number.isFinite(row.latencyMs)&&row.latencyMs>=0?{latencyMs:row.latencyMs}:{}),
+    ...(typeof row.message==='string'&&row.message.length<=500?{message:row.message}:{})}
+}
+function readQuota(value:unknown):QuotaSummary|undefined{
+  const row=activityObject(value)
+  if(!row||!Array.isArray(row.windows)||typeof row.updatedAt!=='string'||!Number.isFinite(Date.parse(row.updatedAt)))return undefined
+  const result:QuotaSummary={windows:[],updatedAt:new Date(row.updatedAt).toISOString()}
+  const planName=activityText(row.planName,200)
+  if(planName!==undefined)result.planName=planName
+  for(const key of ['available','expiringSoon']as const){const amount=activityNumber(row[key]);if(amount!==undefined)result[key]=amount}
+  for(const rawWindow of row.windows.slice(0,200)){
+    const window=activityObject(rawWindow),name=activityText(window?.name,200)
+    if(!window||name===undefined)continue
+    const parsed:QuotaSummary['windows'][number]={name}
+    for(const key of ['remaining','used','total']as const){const amount=activityNumber(window[key]);if(amount!==undefined)parsed[key]=amount}
+    const unit=activityText(window.unit,40)
+    if(unit!==undefined)parsed.unit=unit
+    if(typeof window.resetAt==='string'&&Number.isFinite(Date.parse(window.resetAt)))parsed.resetAt=new Date(window.resetAt).toISOString()
+    result.windows.push(parsed)
+  }
+  return result
 }
 function readCheckin(value:unknown):CheckinStatus|undefined{
   if(!value||typeof value!=='object'||Array.isArray(value))return undefined

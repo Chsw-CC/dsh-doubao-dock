@@ -50,7 +50,48 @@ export interface Health {
   latencyMs?: number
   message?: string
 }
-export interface Activity { id: string; time: string; action: string; status: 'success' | 'error'; detail?: string }
+export type ActivityCategory = 'checkin' | 'account' | 'model' | 'quota' | 'connection'
+export type ActivityOutcome = 'success' | 'error' | 'partial' | 'info'
+export interface ActivityItem {
+  id?: string
+  accountId?: string
+  accountLabel?: string
+  outcome: 'success' | 'already' | 'unavailable' | 'error'
+  detail?: string
+  /** Only newly confirmed claims contribute to activity rewards. */
+  reward?: number
+  errorCode?: string
+  suggestion?: string
+}
+export interface Activity {
+  id: string
+  time: string
+  action: string
+  status: 'success' | 'error'
+  category?: ActivityCategory
+  title?: string
+  detail?: string
+  outcome?: ActivityOutcome
+  source?: 'manual' | 'auto'
+  accountId?: string
+  /** A label snapshot remains readable after an account is renamed or removed. */
+  accountLabel?: string
+  modelName?: string
+  durationMs?: number
+  reward?: number
+  repeatCount?: number
+  errorCode?: string
+  suggestion?: string
+  fromId?: string
+  toId?: string
+  fromLabel?: string
+  toLabel?: string
+  switchReason?: string
+  requestResult?: string
+  items?: ActivityItem[]
+  followup?: 'model'
+}
+export type ActivityMetadata = Omit<Activity, 'id' | 'time' | 'action' | 'status'>
 export interface CheckinStatus {
   /** Calendar day in Asia/Shanghai, independently of the host's timezone. */
   date: string
