@@ -8,7 +8,7 @@ Use your own Doubao Work account to choose models, receive streamed replies and 
 - **Choose models with confidence:** sync the online catalog, enable and configure what you need, and test models individually or in a batch.
 - **Take fewer detours:** check credits and switch accounts beside the message input; check in all saved accounts from settings or opt into automatic check-in.
 
-> Screenshots show the current source preview with demo data. Some features are not yet released; availability depends on your installed version. A valid Doubao Work account with the required permissions is needed.
+> Screenshots use demo data from version 0.4.0; availability depends on your installed version. A valid Doubao Work account with the required permissions is needed.
 
 ## Start in three steps
 

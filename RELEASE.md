@@ -46,6 +46,8 @@ https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/main/market-index.j
 
 ## 给维护者
 
+`dsh-doubao-dock@0.4.0` 于 2026-12-03 准备发布，新增默认关闭的自动签到和包含逐账号结果的活动记录，并调整每日登录检查缓存、签到取消与恢复、额度缓存恢复。npm 与 GitHub Release 尚待发布并核实；准备期间插件索引继续指向已发布版本，完成后再按 npm 的真实发布时间更新索引。
+
 `dsh-doubao-dock@0.3.2` 已于 2026-12-03 发布到 npm 与 GitHub Releases，修复签到页面的跳转恢复和启动阶段对短暂中间页的等待。
 
 `dsh-doubao-dock@0.3.0` 已于 2026-12-02 发布到 npm 与 GitHub Releases，新增可选账号池自动切换和多账号手动一键签到，并同步设置页、截图及文档。

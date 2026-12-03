@@ -6,7 +6,7 @@ import { CheckinRequestError, DoubaoClient } from './doubao/client.js'
 import { checkinWithBrowser } from './doubao/browser-checkin.js'
 import { ACCOUNT_BACKUP_FORMAT, ACCOUNT_IMPORT_MAX_BYTES, InputError, object, text, validateAccountBackup, validateModels } from './validation.js'
 import type { Account, AccountBackup, ActivityItem, ActivityMetadata, CheckinStatus, Health, ModelConfig, QuotaSummary, VerifiedAccountImport } from './types.js'
-export const VERSION='0.3.2'
+export const VERSION='0.4.0'
 export const ROUTE_PREFIX='/plugins/dsh-doubao-dock'
 export const CHECKIN_TIMEZONE='Asia/Shanghai'
 export const ACCOUNT_CHECK_INTERVAL_MS=24*60*60*1000
