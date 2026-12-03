@@ -1,4 +1,4 @@
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 import assert from 'node:assert/strict'
 import { AuthError } from '../src/auth.js'
 import { checkinWithBrowser, type BrowserCheckinOptions, type CheckinBrowserRuntime, type CheckinCdp } from '../src/doubao/browser-checkin.js'
@@ -30,12 +30,18 @@ interface FixtureOptions {
   abortOnClick?: AbortController
   clickPoint?: { x: unknown; y: unknown }
   buttonOccluded?: boolean
+  wrongOrigin?: boolean
+  wrongOriginOnce?: boolean
+  wrongOriginAtIdentity?: number
+  redirectAtNavigation?: number
+  transientRedirectAtNavigation?: number
+  afterRecovery?: unknown
   pointerFailure?: 'mousePressed' | 'mouseReleased'
 }
 function fixture(options: FixtureOptions = {}) {
   const commands: Array<{ method: string; params: Record<string, unknown>; sessionId?: string }> = []
   const bodies = new Map<string, string>()
-  let identities = 0, clicks = 0, allowed = 0, blocked = 0, closed = 0, browserClosed = false, count = 0
+  let identities = 0, clicks = 0, allowed = 0, blocked = 0, closed = 0, browserClosed = false, count = 0, navigations = 0, wrongOriginChecks = 0, pageReadyChecks = 0
   const result = (value: unknown) => ({ result: { value } })
   const emit = (method: string, params: Record<string, unknown>, pageSession = 'owned-page') => cdp.onEvent?.({ method, params, sessionId: pageSession })
   const response = (id: string, payload: unknown, status = 200, raw?: string) => {
@@ -58,12 +64,14 @@ function fixture(options: FixtureOptions = {}) {
       commands.push({ method, params, sessionId })
       if (method === 'Browser.getVersion') return { product: 'Chrome/152.0.0.0', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/152.0.0.0 Safari/537.36' }
       if (method === 'Page.navigate') {
+        navigations++
+        pageReadyChecks = 0
         if (options.foreignEvents) {
           emit('Network.requestWillBeSent', { requestId: 'foreign', request: { method: 'POST', url: `${DOUBAO_ORIGIN}${PATHS.campaign}`, postData: JSON.stringify({ campaign_group_code: DAILY_CHECKIN_GROUP }) } }, 'foreign-page')
           emit('Network.responseReceived', { requestId: 'foreign', response: { status: 401 } }, 'foreign-page')
           emit('Network.loadingFinished', { requestId: 'foreign' }, 'foreign-page')
         }
-        activity(options.before ?? task(false))
+        activity(navigations === 3 && options.afterRecovery ? options.afterRecovery : options.before ?? task(false))
         if (options.earlyClaim) claim('early')
         return {}
       }
@@ -90,16 +98,20 @@ function fixture(options: FixtureOptions = {}) {
         if (expression.includes('await fetch(')) {
           if (options.hangIdentity) return new Promise(() => {})
           const values = options.ids ?? ['fixture-user']
-          const userId = values[Math.min(identities++, values.length - 1)]
+          const identityNumber = ++identities
+          if (identityNumber === options.wrongOriginAtIdentity) return result({ wrongOrigin: true })
+          const userId = values[Math.min(identityNumber - 1, values.length - 1)]
           return result({ httpStatus: options.identityHttpStatus ?? 200, code: options.identityCode ?? 0, accountCode: 0, userId })
         }
         if (expression.includes('navigator.userAgentData')) return result(fixtureUaMetadata)
-        if (expression.includes('ready:location.origin')) {
+        if (expression.includes('ready:document.readyState')) {
           if (options.initialContextErrors && options.initialContextErrors-- > 0) throw new AuthError('execution context changed', 'BROWSER_PROTOCOL')
-          return result({ ready: true })
+          const wrongOrigin = options.redirectAtNavigation === navigations || options.transientRedirectAtNavigation === navigations && pageReadyChecks++ < 2
+          return result({ ready: true, activityPage: !wrongOrigin, wrongOrigin })
         }
         if (expression.includes('querySelectorAll')) {
           assert.ok(!expression.includes('.click()'), 'script clicks must never submit the claim')
+          if (options.wrongOrigin || options.wrongOriginOnce && wrongOriginChecks++ === 0) return result({ wrongOrigin: true })
           if (!expression.includes('getBoundingClientRect')) return result({ count: options.buttons ?? 1 })
           if (options.buttonOccluded) return result({ blocked: true })
           return result({ count: options.buttons ?? 1, ...(options.clickPoint ?? { x: 640, y: 450 }) })
@@ -123,13 +135,13 @@ test('browser check-in uses the selected browser identity, one official signed r
   assert.equal(ua.sessionId, 'owned-page')
   assert.equal(ua.params.userAgent, 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36 SamanthaDoubao/2.38.18')
   assert.deepEqual(ua.params.userAgentMetadata, fixtureUaMetadata)
-  assert.deepEqual(f.commands.filter(command => command.method === 'Page.navigate').map(command => command.params.url), [`${DOUBAO_ORIGIN}/pc/agent-explore`, `${DOUBAO_ORIGIN}/pc/agent-explore`])
-  assert.equal(f.commands.find(command => command.method === 'Page.navigate')?.params.url, `${DOUBAO_ORIGIN}/pc/agent-explore`)
+  assert.deepEqual(f.commands.filter(command => command.method === 'Page.navigate').map(command => command.params.url), [`${DOUBAO_ORIGIN}/pc/agent-explore?enter_method=fixed_entry`, `${DOUBAO_ORIGIN}/pc/agent-explore?enter_method=fixed_entry`])
+  assert.equal(f.commands.find(command => command.method === 'Page.navigate')?.params.url, `${DOUBAO_ORIGIN}/pc/agent-explore?enter_method=fixed_entry`)
   assert.ok(!JSON.stringify(f.commands).includes('do-not-copy-'))
   const network = f.commands.find(command => command.method === 'Network.enable')!
   assert.deepEqual(network.params, { maxTotalBufferSize: 10_000_000, maxResourceBufferSize: 2_000_000, enableDurableMessages: true })
   const cookies = f.commands.find(command => command.method === 'Network.setCookies')!.params.cookies as Array<Record<string, unknown>>
-  assert.ok(cookies.every(cookie => cookie.url === `${DOUBAO_ORIGIN}/` && !('domain' in cookie) && cookie.secure === true), 'session cookies must be host-only for the official www origin')
+  assert.ok(cookies.every(cookie => cookie.domain === '.doubao.com' && cookie.path === '/' && !('url' in cookie) && cookie.secure === true), 'session cookies must retain the verified Doubao domain scope')
   assert.ok(cookies.filter(cookie => /^(sessionid|sid_guard)$/.test(String(cookie.name))).every(cookie => cookie.httpOnly === true))
   assert.ok(cookies.filter(cookie => /^(msToken|csrf_session_id|passport_csrf_token)$/.test(String(cookie.name))).every(cookie => cookie.httpOnly === false))
   const forwarded = f.commands.find(command => command.method === 'Fetch.continueRequest')!
@@ -197,8 +209,60 @@ test('early user clicks are blocked and duplicate requests never produce a secon
 
 test('ambiguous visible buttons fail without any write', async () => {
   const f = fixture({ buttons: 2 })
-  await assert.rejects(f.run(), errorCode('CHECKIN_BUTTON_UNCONFIRMED'))
+  await assert.rejects(f.run(), (error: unknown) => errorCode('CHECKIN_BUTTON_UNCONFIRMED')(error) && error instanceof AuthError && error.message.includes('2 个'))
   assert.equal(f.stats().allowed, 0); assert.equal(f.stats().clicks, 0); assert.equal(f.stats().closed, 1)
+})
+
+test('unexpected navigation before button confirmation has a distinct error and never clicks', async () => {
+  const f = fixture({ wrongOrigin: true })
+  await assert.rejects(f.run(), errorCode('CHECKIN_PAGE_CHANGED'))
+  assert.equal(f.commands.filter(command => command.method === 'Input.dispatchMouseEvent').length, 0)
+  assert.equal(f.stats().allowed, 0); assert.equal(f.stats().clicks, 0); assert.equal(f.stats().closed, 1)
+})
+
+test('a transient page redirect is recovered by one fresh official activity read', async () => {
+  const f = fixture({ wrongOriginOnce: true })
+  assert.deepEqual(await f.run(), { status: 'success', reward: 200 })
+  assert.equal(f.commands.filter(command => command.method === 'Page.navigate').length, 3)
+  assert.equal(f.stats().clicks, 1); assert.equal(f.stats().allowed, 1); assert.equal(f.stats().closed, 1)
+})
+
+test('a redirect during the pre-click identity check is recovered before the only click', async () => {
+  const f = fixture({ wrongOriginAtIdentity: 2 })
+  assert.deepEqual(await f.run(), { status: 'success', reward: 200 })
+  assert.equal(f.commands.filter(command => command.method === 'Page.navigate').length, 3)
+  assert.equal(f.stats().clicks, 1); assert.equal(f.stats().allowed, 1); assert.equal(f.stats().closed, 1)
+})
+
+test.each([1, 2, 3])('a transient redirect during navigation %i settles before the only click', async navigation => {
+  const f = fixture({ transientRedirectAtNavigation: navigation, wrongOriginOnce: navigation === 3 })
+  assert.deepEqual(await f.run(), { status: 'success', reward: 200 })
+  assert.equal(f.commands.filter(command => command.method === 'Page.navigate').length, navigation === 3 ? 3 : 2)
+  assert.equal(f.stats().clicks, 1); assert.equal(f.stats().allowed, 1); assert.equal(f.stats().closed, 1)
+})
+
+test.each([1, 2, 3])('a persistent redirect during navigation %i waits for the page deadline and never clicks', async navigation => {
+  vi.useFakeTimers()
+  try {
+    const f = fixture({ redirectAtNavigation: navigation, wrongOriginOnce: navigation === 3 })
+    let settled = false
+    const pending = f.run({ timeoutMs: 20_000 })
+    void pending.then(() => { settled = true }, () => { settled = true })
+    const rejected = assert.rejects(pending, errorCode(navigation === 3 ? 'CHECKIN_PAGE_CHANGED' : 'BROWSER_NAVIGATION_FAILED'))
+    await vi.advanceTimersByTimeAsync(9_900)
+    assert.equal(settled, false, 'an intermediate document must not end the page readiness window early')
+    await vi.advanceTimersByTimeAsync(100)
+    await rejected
+    assert.equal(f.commands.filter(command => command.method === 'Page.navigate').length, navigation)
+    assert.equal(f.commands.filter(command => command.method === 'Input.dispatchMouseEvent').length, 0)
+    assert.equal(f.stats().allowed, 0); assert.equal(f.stats().closed, 1)
+  } finally { vi.useRealTimers() }
+})
+
+test('activity state is refreshed after page recovery before any click', async () => {
+  const f = fixture({ wrongOriginOnce: true, afterRecovery: task(true) })
+  assert.deepEqual(await f.run(), { status: 'already', reward: 200 })
+  assert.equal(f.stats().clicks, 0); assert.equal(f.stats().allowed, 0); assert.equal(f.stats().closed, 1)
 })
 
 test('occluded buttons and invalid click coordinates never send pointer input or claims', async () => {

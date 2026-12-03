@@ -8,7 +8,7 @@ import { parseUserId } from '../identity.js'
 import type { DoubaoSessionSecret } from '../types.js'
 import { DAILY_CHECKIN_GROUP, DOUBAO_ORIGIN, number, parseCheckinResult, parseDailyCheckin, PATHS, record, type CheckinResult, type DailyCheckinTask } from './protocol.js'
 
-const PAGE_URL = `${DOUBAO_ORIGIN}/pc/agent-explore`
+const PAGE_URL = `${DOUBAO_ORIGIN}/pc/agent-explore?enter_method=fixed_entry`
 const COMPATIBILITY_MARKER = 'SamanthaDoubao/2.38.18'
 interface Frame { method?: string; sessionId?: string; params?: Record<string, unknown> }
 export interface CheckinCdp {
@@ -34,6 +34,7 @@ export interface BrowserCheckinOptions {
 }
 
 function fail(code: string, message: string, status = 502): AuthError { return new AuthError(message, code, status) }
+function pageChanged(): AuthError { return fail('CHECKIN_PAGE_CHANGED', '豆包活动页重新打开后仍发生跳转，已停止签到。请在豆包官方页面核对今日状态后再试。', 409) }
 function unconfirmed(): AuthError { return fail('CHECKIN_UNCONFIRMED', '尚未确认签到及奖励结果。请在豆包官方页面检查，勿重复提交。') }
 type CheckinPhase = 'identity' | 'activity' | 'claim' | 'verification'
 function assertBusiness(payload: Record<string, unknown>, httpStatus: number, phase: CheckinPhase): void {
@@ -205,9 +206,8 @@ export async function checkinWithBrowser(options: BrowserCheckinOptions): Promis
     if (typeof version.userAgent !== 'string' || !version.userAgent.trim() || /[\r\n]/.test(version.userAgent)) throw fail('BROWSER_PROTOCOL', '无法读取独立浏览器身份。')
     const cookies = cookie.split(';').map(pair => {
       const at = pair.indexOf('='), name = pair.slice(0, at).trim()
-      // The saved cookie header omits its original host-only/domain attribute.
-      // Restore it as host-only for the sole origin used by this flow.
-      return { name, value: pair.slice(at + 1).trim(), url: `${DOUBAO_ORIGIN}/`, secure: true, httpOnly: !/(?:csrf|xsrf)/i.test(name) && /^(?:session|sid(?:_|$)|uid(?:_|$)|passport)/i.test(name), sameSite: 'Lax' }
+      // Official activity navigation requires the saved session on Doubao subdomains.
+      return { name, value: pair.slice(at + 1).trim(), domain: '.doubao.com', path: '/', secure: true, httpOnly: !/(?:csrf|xsrf)/i.test(name) && /^(?:session|sid(?:_|$)|uid(?:_|$)|passport)/i.test(name), sameSite: 'Lax' }
     })
     await call('Network.setCookies', { cookies })
     const evaluate = async (expression: string): Promise<Record<string, unknown>> => {
@@ -215,25 +215,31 @@ export async function checkinWithBrowser(options: BrowserCheckinOptions): Promis
       if (result.exceptionDetails) throw fail('BROWSER_PROTOCOL', '无法读取豆包官方页面，请在浏览器中检查。')
       return record(record(result.result)?.value) ?? {}
     }
-    const waitForPage = async (): Promise<void> => {
+    const waitForPage = async (): Promise<boolean> => {
       const readyDeadline = Date.now() + 10_000
       for (;;) {
         check()
+        let wrongPage = false
         try {
-          const state = await evaluate(`({ready:location.origin===${JSON.stringify(DOUBAO_ORIGIN)}&&location.pathname==='/pc/agent-explore'&&document.readyState!=='loading'})`)
-          if (state.ready === true) return
+          const state = await evaluate(`({ready:document.readyState!=='loading',activityPage:location.origin===${JSON.stringify(DOUBAO_ORIGIN)}&&location.pathname==='/pc/agent-explore',wrongOrigin:location.href!=='about:blank'&&(location.origin!==${JSON.stringify(DOUBAO_ORIGIN)}||location.pathname!=='/pc/agent-explore')})`)
+          if (state.ready === true && state.activityPage === true) return true
+          // A ready intermediate document can still navigate back to the activity.
+          wrongPage = state.ready === true && state.wrongOrigin === true
         } catch (error) {
           // A navigation can replace the old execution context before the
           // new document becomes ready. Retry only in this bounded window.
           if (!(error instanceof AuthError) || !['BROWSER_PROTOCOL', 'BROWSER_TIMEOUT'].includes(error.code) || Date.now() >= readyDeadline) throw error
         }
-        if (Date.now() >= readyDeadline) throw fail('BROWSER_NAVIGATION_FAILED', '豆包活动页面未能打开，请检查网络后重试。')
+        if (Date.now() >= readyDeadline) {
+          if (wrongPage) return false
+          throw fail('BROWSER_NAVIGATION_FAILED', '豆包活动页面未能打开，请检查网络后重试。')
+        }
         await delay(100, undefined, { signal })
       }
     }
     const firstNavigation = await call('Page.navigate', { url: PAGE_URL })
     if (firstNavigation.errorText) throw fail('BROWSER_NAVIGATION_FAILED', '豆包活动页面未能打开，请检查网络后重试。')
-    await waitForPage()
+    if (!await waitForPage()) throw fail('BROWSER_NAVIGATION_FAILED', '豆包活动页面发生跳转，请在豆包官方页面检查。')
     // CDP drops Sec-CH-UA-* when overriding only the UA string. Read the
     // real browser metadata from this HTTPS renderer, then pass it together
     // with the desktop-compatible UA so both signals remain consistent.
@@ -249,17 +255,19 @@ export async function checkinWithBrowser(options: BrowserCheckinOptions): Promis
     for (const [id, entry] of requests) if (entry.kind === 'activity') requests.delete(id)
     const navigation = await call('Page.navigate', { url: PAGE_URL })
     if (navigation.errorText) throw fail('BROWSER_NAVIGATION_FAILED', '豆包活动页面未能打开，请检查网络后重试。')
-    await waitForPage()
-    const identity = async (): Promise<void> => {
+    if (!await waitForPage()) throw fail('BROWSER_NAVIGATION_FAILED', '豆包活动页面发生跳转，请在豆包官方页面检查。')
+    const identity = async (): Promise<boolean> => {
       check()
-      const result = await evaluate(`(async()=>{if(location.origin!==${JSON.stringify(DOUBAO_ORIGIN)})return {wrongOrigin:true};const r=await fetch(${JSON.stringify(DOUBAO_ACCOUNT_URL)},{credentials:'include',redirect:'error'});const s=await r.text();if(s.length>1048576)return {};let p;try{p=JSON.parse(s)}catch{return {httpStatus:r.status}}const d=p&&p.data;return {httpStatus:r.status,code:p.code??p.error_code??0,accountCode:d?.error_code??0,userId:d?.user_id_str??d?.user_id??d?.uid}})()`)
+      const result = await evaluate(`(async()=>{if(location.origin!==${JSON.stringify(DOUBAO_ORIGIN)}||location.pathname!=='/pc/agent-explore')return {wrongOrigin:true};const r=await fetch(${JSON.stringify(DOUBAO_ACCOUNT_URL)},{credentials:'include',redirect:'error'});const s=await r.text();if(s.length>1048576)return {};let p;try{p=JSON.parse(s)}catch{return {httpStatus:r.status}}const d=p&&p.data;return {httpStatus:r.status,code:p.code??p.error_code??0,accountCode:d?.error_code??0,userId:d?.user_id_str??d?.user_id??d?.uid}})()`)
+      if (result.wrongOrigin === true) return false
       assertBusiness(result, number(result.httpStatus) ?? 0, forwarded ? 'verification' : 'identity')
       if (number(result.accountCode) !== 0) throw fail('SESSION_EXPIRED', '豆包未接受当前登录会话，请重新登录。', 401)
       const actual = parseUserId(result.userId)
       if (!actual) throw fail('IDENTITY_UNCONFIRMED', '无法确认当前浏览器的稳定用户身份，已停止签到。', 409)
       if (actual !== expectedUserId) throw fail('ACCOUNT_CHANGED', '后台签到浏览器中的账号与所选账号不一致，已停止签到。', 409)
+      return true
     }
-    await identity()
+    if (!await identity()) throw fail('CHECKIN_PAGE_CHANGED', '豆包活动页面发生跳转，已停止签到。请在豆包官方页面核对今日状态后再试。', 409)
     let initial: RequestRecord | undefined
     for (;;) {
       check()
@@ -271,20 +279,58 @@ export async function checkinWithBrowser(options: BrowserCheckinOptions): Promis
     if (initial.task.rewardFailed) throw fail('CHECKIN_REWARD_FAILED', '豆包签到奖励发放失败，请在官方页面查看。')
     if (initial.task.checkedInToday) return { status: 'already', ...(initial.task.reward !== undefined ? { reward: initial.task.reward } : {}) }
     const buttonExpression = (point: boolean) => `(()=>{if(location.origin!==${JSON.stringify(DOUBAO_ORIGIN)}||location.pathname!=='/pc/agent-explore')return {wrongOrigin:true};const b=[...document.querySelectorAll('button,[role="button"]')].filter(e=>e.textContent?.replace(/\\s/g,'')==='立即签到'&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden'&&getComputedStyle(e).display!=='none');if(b.length!==1)return {count:b.length};${point ? "b[0].scrollIntoView({block:'center',inline:'center',behavior:'instant'});const r=b[0].getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;if(x<0||y<0||x>=innerWidth||y>=innerHeight||!b[0].contains(document.elementFromPoint(x,y)))return {blocked:true};return {count:1,x,y}" : "return {count:1}"}})()`
+    let pageRecoveryUsed = false
+    const recoverActivityPage = async (): Promise<CheckinResult | undefined> => {
+      if (pageRecoveryUsed) throw pageChanged()
+      pageRecoveryUsed = true
+      const previousOrder = sequence
+      const navigation = await call('Page.navigate', { url: PAGE_URL })
+      if (navigation.errorText) throw fail('BROWSER_NAVIGATION_FAILED', '豆包活动页面未能重新打开，请检查网络后重试。')
+      if (!await waitForPage()) throw pageChanged()
+      if (!await identity()) throw pageChanged()
+      for (;;) {
+        check()
+        const refreshed = [...requests.values()].filter(entry => entry.kind === 'activity' && entry.order > previousOrder && entry.parsed).at(-1)
+        if (refreshed) {
+          initial = refreshed
+          if (!initial.task) return { status: 'unavailable', message: '豆包当前未向该账号提供每日签到活动。' }
+          if (initial.task.rewardFailed) throw fail('CHECKIN_REWARD_FAILED', '豆包签到奖励发放失败，请在官方页面查看。')
+          if (initial.task.checkedInToday) return { status: 'already', ...(initial.task.reward !== undefined ? { reward: initial.task.reward } : {}) }
+          return undefined
+        }
+        await delay(100, undefined, { signal })
+      }
+    }
+    let clickPosition: { x: number; y: number } | undefined
     for (;;) {
       check()
       const candidate = await evaluate(buttonExpression(false))
-      if (candidate.wrongOrigin || typeof candidate.count === 'number' && candidate.count > 1) throw fail('CHECKIN_BUTTON_UNCONFIRMED', '无法唯一确认官方签到按钮，已停止签到。', 409)
-      if (candidate.count === 1) break
-      await delay(100, undefined, { signal })
+      if (candidate.wrongOrigin) {
+        const recovered = await recoverActivityPage()
+        if (recovered) return recovered
+        continue
+      }
+      if (typeof candidate.count === 'number' && candidate.count > 1) throw fail('CHECKIN_BUTTON_UNCONFIRMED', `检测到 ${candidate.count} 个可用的「立即签到」按钮，无法唯一确认，已停止签到。`, 409)
+      if (candidate.count !== 1) { await delay(100, undefined, { signal }); continue }
+      // Recheck identity and hit-test the unique button before one native click.
+      // HTMLElement.click() emits an untrusted event, which the official request
+      // chain can reject even when the SDK signatures and Client Hints are present.
+      if (!await identity()) {
+        const recovered = await recoverActivityPage()
+        if (recovered) return recovered
+        continue
+      }
+      const point = await evaluate(buttonExpression(true))
+      if (point.wrongOrigin) {
+        const recovered = await recoverActivityPage()
+        if (recovered) return recovered
+        continue
+      }
+      if (point.blocked || point.count !== 1 || typeof point.x !== 'number' || typeof point.y !== 'number' || !Number.isFinite(point.x) || !Number.isFinite(point.y) || point.x < 0 || point.y < 0) throw fail('CHECKIN_BUTTON_UNCONFIRMED', '无法确认官方签到按钮的可点击位置，已停止签到。', 409)
+      clickPosition = { x: point.x, y: point.y }
+      break
     }
-    // Recheck identity and hit-test the unique button before one native click.
-    // HTMLElement.click() emits an untrusted event, which the official request
-    // chain can reject even when the SDK signatures and Client Hints are present.
-    await identity()
-    const point = await evaluate(buttonExpression(true))
-    if (point.wrongOrigin || point.blocked || point.count !== 1 || typeof point.x !== 'number' || typeof point.y !== 'number' || !Number.isFinite(point.x) || !Number.isFinite(point.y) || point.x < 0 || point.y < 0) throw fail('CHECKIN_BUTTON_UNCONFIRMED', '无法确认官方签到按钮的可点击位置，已停止签到。', 409)
-    const { x, y } = point
+    const { x, y } = clickPosition!
     check(); armed = true
     await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y })
     check()
@@ -304,7 +350,7 @@ export async function checkinWithBrowser(options: BrowserCheckinOptions): Promis
         const confirmed = [...requests.values()].filter(entry => entry.kind === 'activity' && entry.parsed && entry.order > (claim.responseOrder ?? Number.MAX_SAFE_INTEGER)).at(-1)
         if (confirmed) {
           if (!confirmed.task?.checkedInToday || confirmed.task.rewardFailed) throw unconfirmed()
-          await identity()
+          if (!await identity()) throw unconfirmed()
           verifiedResult = result
           return result
         }
