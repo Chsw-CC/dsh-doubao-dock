@@ -21,13 +21,15 @@ export const PATHS = {
 } as const
 // The PC campaign's task is discovered before any claim; this is not proof of eligibility.
 export const DAILY_CHECKIN_GROUP = 'pc_incentive_task_mvp_v3'
+const GROUPED_NUMBER = /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/
+const MAX_DATE_MS = 8.64e15
 
 export function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
 export const string = (value: unknown): string | undefined => typeof value === 'string' && value.length > 0 ? value : undefined
 export function number(value: unknown): number | undefined {
-  if (typeof value === 'string' && /^[\d,]+(?:\.\d+)?$/.test(value)) value = Number(value.replaceAll(',', ''))
+  if (typeof value === 'string' && GROUPED_NUMBER.test(value)) value = Number(value.replaceAll(',', ''))
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
 }
 
@@ -97,11 +99,20 @@ export function parseModels(payload: unknown): ModelConfig[] {
         // Only claim reasoning when the live menu provides its supported effort ladder.
         contextWindow: DEFAULT_CONTEXT_WINDOW, maxTokens: 8192, images: false, reasoning: levels.length > 0, tools: true, thinking: levels.length > 0 ? 'enabled' : 'disabled',
         ...(tags.length ? { badge: tags.join(' · ') } : {}),
-        ...(levels.length ? { reasoningLevels: levels.filter((level, index) => levels.findIndex(l => l.level === level.level) === index) } : {}),
+        ...(levels.length ? { reasoningLevels: uniqueReasoningLevels(levels) } : {}),
       })
     }
   }
   return rows
+}
+
+function uniqueReasoningLevels(levels: ModelConfig['reasoningLevels']): NonNullable<ModelConfig['reasoningLevels']> {
+  const seen = new Set<number>()
+  return (levels ?? []).filter(level => {
+    if (seen.has(level.level)) return false
+    seen.add(level.level)
+    return true
+  })
 }
 
 /** Quota amounts stay unknown when the server supplies neither amounts nor percentage. */
@@ -140,7 +151,7 @@ export function parseQuota(payload: unknown): QuotaSummary {
           name,
           ...(actualAmounts ? { total, used, remaining: Math.max(0, total - used), unit: '积分' }
             : percent !== undefined ? { total: 100, used: Math.min(percent, 100), remaining: Math.max(0, 100 - percent), unit: '%' } : {}),
-          ...(end && end > 0 ? { resetAt: new Date(end < 1e12 ? end * 1000 : end).toISOString() } : {}),
+          ...(end && end > 0 && (end < 1e12 ? end * 1000 : end) <= MAX_DATE_MS ? { resetAt: new Date(end < 1e12 ? end * 1000 : end).toISOString() } : {}),
         })
       }
     }
@@ -244,28 +255,74 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
 }
 
 export interface DoubaoFrame { id?: string; event?: string; data: string }
-export function parseFrames(buffer: string): { frames: DoubaoFrame[]; rest: string } {
-  const frames: DoubaoFrame[] = []
-  let rest = buffer
-  for (;;) {
-    const separator = /\r?\n\r?\n/.exec(rest)
-    if (!separator) return { frames, rest }
-    const block = rest.slice(0, separator.index)
-    rest = rest.slice(separator.index + separator[0].length)
-    const frame: DoubaoFrame = { data: '' }
-    const data: string[] = []
-    for (const line of block.split(/\r?\n/)) {
-      if (!line || line.startsWith(':')) continue
-      const colon = line.indexOf(':')
-      const field = colon < 0 ? line : line.slice(0, colon)
-      const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '')
-      if (field === 'event') frame.event = value
-      else if (field === 'id') frame.id = value
-      else if (field === 'data') data.push(value)
-    }
-    frame.data = data.join('\n')
-    if (frame.event || frame.data) frames.push(frame)
+function parseFrame(block: string): DoubaoFrame | undefined {
+  const frame: DoubaoFrame = { data: '' }
+  const data: string[] = []
+  for (const line of block.split(/\r?\n/)) {
+    if (!line || line.startsWith(':')) continue
+    const colon = line.indexOf(':')
+    const field = colon < 0 ? line : line.slice(0, colon)
+    const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '')
+    if (field === 'event') frame.event = value
+    else if (field === 'id') frame.id = value
+    else if (field === 'data') data.push(value)
   }
+  frame.data = data.join('\n')
+  return frame.event || frame.data ? frame : undefined
+}
+
+export class FrameSizeError extends Error {}
+
+/** Scan only new input and its three-character boundary; join each completed frame once. */
+export class DoubaoFrameParser {
+  private parts: string[] = []
+  private size = 0
+  private tail = ''
+  constructor(private readonly maxCharacters = Infinity) {}
+  get rest(): string { return this.parts.join('') }
+
+  push(chunk: string, final = false): DoubaoFrame[] {
+    const frames: DoubaoFrame[] = []
+    const prefix = this.tail
+    const scan = prefix + chunk
+    const separators = /\r?\n\r?\n/g
+    let start = 0
+    let separator: RegExpExecArray | null
+    while ((separator = separators.exec(scan))) {
+      const end = separator.index - prefix.length
+      this.assertSize(this.size + end - start)
+      const prior = this.parts.join('')
+      const block = end < 0 ? prior.slice(0, end) : prior + chunk.slice(start, end)
+      const frame = parseFrame(block)
+      if (frame) frames.push(frame)
+      this.parts = []; this.size = 0
+      start = end + separator[0].length
+    }
+    const remaining = chunk.slice(start)
+    const tail = (start ? remaining : prefix + remaining).slice(-3)
+    // A split delimiter may contribute up to three characters to the pending
+    // buffer; do not charge those against the completed frame's content limit.
+    const possibleSeparator = /(?:\r?\n\r?|\r)$/.exec(tail)?.[0].length ?? 0
+    this.assertSize(this.size + remaining.length - possibleSeparator)
+    if (remaining) { this.parts.push(remaining); this.size += remaining.length }
+    this.tail = tail
+    if (final) {
+      // Match the transport's historical EOF flush, including a final CR/LF
+      // that becomes part of the delimiter rather than the data field.
+      if (this.size) frames.push(...this.push('\n\n'))
+      this.parts = []; this.size = 0; this.tail = ''
+    }
+    return frames
+  }
+
+  private assertSize(size: number): void {
+    if (size > this.maxCharacters) throw new FrameSizeError('SSE frame exceeds the character limit.')
+  }
+}
+
+export function parseFrames(buffer: string): { frames: DoubaoFrame[]; rest: string } {
+  const parser = new DoubaoFrameParser()
+  return { frames: parser.push(buffer), rest: parser.rest }
 }
 
 export interface BlockState { thinkingIds: Set<string>; active?: 'text' | 'reasoning'; titles: Set<string>; summaries: Map<string, string> }

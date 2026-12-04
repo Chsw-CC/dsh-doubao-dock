@@ -309,6 +309,7 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
  */
 function matchesDeclaredSchema(schema: unknown, value: unknown, depth = 0): boolean {
   if (schema === undefined) return isJsonObject(value)
+  if (typeof schema === 'boolean') return schema
   if (!isJsonObject(schema)) return false
   if (depth > 24) return false
 
@@ -340,7 +341,7 @@ function matchesDeclaredSchema(schema: unknown, value: unknown, depth = 0): bool
     for (const [key, child] of Object.entries(value)) {
       if (Object.hasOwn(properties, key)) {
         const childSchema = properties[key]
-        if (isJsonObject(childSchema) && !matchesDeclaredSchema(childSchema, child, depth + 1)) return false
+        if (!matchesDeclaredSchema(childSchema, child, depth + 1)) return false
       } else if (schema.additionalProperties === false) {
         return false
       } else if (isJsonObject(schema.additionalProperties) && !matchesDeclaredSchema(schema.additionalProperties, child, depth + 1)) {
@@ -351,11 +352,12 @@ function matchesDeclaredSchema(schema: unknown, value: unknown, depth = 0): bool
   if (Array.isArray(value)) {
     if (typeof schema.minItems === 'number' && value.length < schema.minItems) return false
     if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) return false
-    if (isJsonObject(schema.items) && value.some((item) => !matchesDeclaredSchema(schema.items as Record<string, unknown>, item, depth + 1))) return false
+    if ((typeof schema.items === 'boolean' || isJsonObject(schema.items)) && value.some((item) => !matchesDeclaredSchema(schema.items, item, depth + 1))) return false
   }
   if (typeof value === 'string') {
-    if (typeof schema.minLength === 'number' && value.length < schema.minLength) return false
-    if (typeof schema.maxLength === 'number' && value.length > schema.maxLength) return false
+    const length = typeof schema.minLength === 'number' || typeof schema.maxLength === 'number' ? Array.from(value).length : 0
+    if (typeof schema.minLength === 'number' && length < schema.minLength) return false
+    if (typeof schema.maxLength === 'number' && length > schema.maxLength) return false
   }
   if (typeof value === 'number') {
     if (typeof schema.minimum === 'number' && value < schema.minimum) return false
@@ -363,9 +365,9 @@ function matchesDeclaredSchema(schema: unknown, value: unknown, depth = 0): bool
     if (typeof schema.exclusiveMinimum === 'number' && value <= schema.exclusiveMinimum) return false
     if (typeof schema.exclusiveMaximum === 'number' && value >= schema.exclusiveMaximum) return false
   }
-  if (Array.isArray(schema.allOf) && !schema.allOf.every((part) => !isJsonObject(part) || matchesDeclaredSchema(part, value, depth + 1))) return false
-  if (Array.isArray(schema.anyOf) && !schema.anyOf.some((part) => isJsonObject(part) && matchesDeclaredSchema(part, value, depth + 1))) return false
-  if (Array.isArray(schema.oneOf) && schema.oneOf.filter((part) => isJsonObject(part) && matchesDeclaredSchema(part, value, depth + 1)).length !== 1) return false
+  if (Array.isArray(schema.allOf) && !schema.allOf.every((part) => matchesDeclaredSchema(part, value, depth + 1))) return false
+  if (Array.isArray(schema.anyOf) && !schema.anyOf.some((part) => matchesDeclaredSchema(part, value, depth + 1))) return false
+  if (Array.isArray(schema.oneOf) && schema.oneOf.filter((part) => matchesDeclaredSchema(part, value, depth + 1)).length !== 1) return false
   return true
 }
 
@@ -384,13 +386,6 @@ function jsonDeepEqual(left: unknown, right: unknown): boolean {
 }
 
 /**
- * Drop calls repeated within the same reply.
- *
- * The model occasionally emits the same call twice in one turn; executing it
- * twice is at best wasteful and at worst destructive (a second write of the
- * same file with different content).
- */
-/**
  * Build a `run_code` program that performs the task's filesystem operations.
  *
  * Only the operations the mapper already understands reach this function, and
@@ -402,7 +397,6 @@ function jsonDeepEqual(left: unknown, right: unknown): boolean {
 function buildRunCodeProgram(
   operations: readonly Record<string, unknown>[],
   normalizePath: (value: unknown) => string | undefined,
-  types: readonly unknown[],
 ): string | undefined {
   const lines: string[] = []
   for (const operation of operations) {
@@ -476,7 +470,7 @@ export function taskWorkspaceOperationsToDshCalls(input: unknown, declaredTools:
    */
   const runCodeTool = allowed(['run_code'])[0]
   if (runCodeTool !== undefined) {
-    const code = buildRunCodeProgram(operations, normalizePath, types)
+    const code = buildRunCodeProgram(operations, normalizePath)
     if (code !== undefined) {
       const props = isJsonObject(runCodeTool.function?.parameters?.properties) ? runCodeTool.function.parameters.properties : {}
       const args: Record<string, unknown> = { code }

@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { AuthError, DOUBAO_LOGIN_URL, launchLoginBrowser, parseCookieHeader } from '../src/auth.js'
+import { AuthError, BrowserLoginManager, DOUBAO_LOGIN_URL, launchLoginBrowser, parseCookieHeader } from '../src/auth.js'
 
 const native = vi.hoisted(() => ({
   spawn: vi.fn(), execFile: vi.fn(), existsSync: vi.fn(), mkdirSync: vi.fn(),
@@ -45,6 +45,7 @@ let calls: Frame[]
 let failOpen: boolean
 let navigationError: string | undefined
 let navigationFailure: 'timeout' | 'protocol' | undefined
+let holdBrowserClose: boolean
 
 function expectTerminatedOnce() {
   if (process.platform === 'win32') {
@@ -68,6 +69,7 @@ class FakeWebSocket extends EventTarget {
     if (this.closed) throw new Error('socket closed')
     const frame = JSON.parse(text) as Frame
     calls.push(frame)
+    if (frame.method === 'Browser.close' && holdBrowserClose) return
     queueMicrotask(() => {
       let result: Record<string, unknown> = {}
       if (frame.method === 'Browser.getVersion') result = { userAgent: 'Browser Fallback/1.0' }
@@ -101,6 +103,7 @@ beforeEach(() => {
   ownPageUrl = 'about:blank'
   sockets = []; calls = []; failOpen = false
   navigationError = undefined; navigationFailure = undefined
+  holdBrowserClose = false
   native.existsSync.mockReturnValue(true)
   native.mkdtempSync.mockReturnValue(profile)
   native.readFileSync.mockReturnValue('49222\n/devtools/browser/fixture-browser\n')
@@ -274,6 +277,44 @@ test('cancelling a launched login browser closes the browser and removes its tem
   assert.equal(sockets[0]?.closed, true)
   expectTerminatedOnce()
   assert.equal(native.rmSync.mock.calls.length, 1)
+})
+
+test('explicit close joins abort cleanup until the browser, process and profile are released', async () => {
+  holdBrowserClose = true
+  const controller = new AbortController()
+  const browser = await launchLoginBrowser({ directory, signal: controller.signal })
+  controller.abort()
+  let completed = 0
+  const first = browser.close().then(() => { completed++ })
+  const second = browser.close().then(() => { completed++ })
+  await Promise.resolve(); await Promise.resolve()
+  assert.equal(completed, 0)
+  expect(native.rmSync).not.toHaveBeenCalled()
+  const closeFrame = calls.find(frame => frame.method === 'Browser.close')!
+  sockets[0]!.server({ id: closeFrame.id, result: {} })
+  await Promise.all([first, second])
+  assert.equal(completed, 2)
+  expectTerminatedOnce()
+  assert.equal(calls.filter(frame => frame.method === 'Browser.close').length, 1)
+  expect(native.rmSync).toHaveBeenCalledExactlyOnceWith(profile, { recursive: true, force: true })
+})
+
+test('manager cancellation waits for abort-triggered native browser cleanup', async () => {
+  cookies = []
+  holdBrowserClose = true
+  const manager = new BrowserLoginManager({ directory, pollIntervalMs: 10, onSession() { assert.fail('cancelled login must not save a session') } })
+  manager.start()
+  await vi.waitFor(() => assert.equal(manager.status().state, 'waiting'))
+  let completed = false
+  const cancelled = manager.cancel().then(value => { completed = true; return value })
+  await Promise.resolve(); await Promise.resolve()
+  assert.equal(completed, false)
+  expect(native.rmSync).not.toHaveBeenCalled()
+  const closeFrame = calls.find(frame => frame.method === 'Browser.close')!
+  sockets[0]!.server({ id: closeFrame.id, result: {} })
+  assert.equal((await cancelled).state, 'cancelled')
+  expectTerminatedOnce()
+  expect(native.rmSync).toHaveBeenCalledExactlyOnceWith(profile, { recursive: true, force: true })
 })
 
 test('CDP connection failure terminates the launched process and removes its temporary profile', async () => {

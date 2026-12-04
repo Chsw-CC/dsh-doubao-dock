@@ -1,5 +1,6 @@
 import { test, vi } from 'vitest'
 import assert from 'node:assert/strict'
+import vm from 'node:vm'
 import { AuthError } from '../src/auth.js'
 import { checkinWithBrowser, getCheckinStatusWithBrowser, type BrowserCheckinOptions, type CheckinBrowserRuntime, type CheckinCdp } from '../src/doubao/browser-checkin.js'
 import { DAILY_CHECKIN_GROUP, DOUBAO_ORIGIN, PATHS } from '../src/doubao/protocol.js'
@@ -39,6 +40,7 @@ interface FixtureOptions {
   transientRedirectAtNavigation?: number
   afterRecovery?: unknown
   pointerFailure?: 'mousePressed' | 'mouseReleased'
+  evaluateIdentity?: (expression: string) => Promise<unknown>
 }
 function fixture(options: FixtureOptions = {}) {
   const commands: Array<{ method: string; params: Record<string, unknown>; sessionId?: string }> = []
@@ -99,6 +101,7 @@ function fixture(options: FixtureOptions = {}) {
       if (method === 'Runtime.evaluate') {
         const expression = String(params.expression)
         if (expression.includes('await fetch(')) {
+          if (options.evaluateIdentity) return result(await options.evaluateIdentity(expression))
           if (options.hangIdentity) return new Promise(() => {})
           const values = options.ids ?? ['fixture-user']
           const identityNumber = ++identities
@@ -130,6 +133,57 @@ function fixture(options: FixtureOptions = {}) {
   return { run, read, commands, stats: () => ({ identities, clicks, allowed, blocked, closed }) }
 }
 function errorCode(code: string) { return (error: unknown) => error instanceof AuthError && error.code === code && !error.message.includes('fixture-private') && !error.message.includes('a_bogus') }
+
+function executeIdentity(expression: string, response: unknown) {
+  return vm.runInNewContext(expression, {
+    location: { origin: DOUBAO_ORIGIN, pathname: '/pc/agent-explore' },
+    fetch: async () => response, TextDecoder,
+  }) as Promise<unknown>
+}
+
+test('the real renderer identity expression stops at the byte limit and cancels without awaiting cleanup', async () => {
+  let reads = 0, cancelled = 0, released = 0
+  const bytes = new TextEncoder().encode('界'.repeat(180_000))
+  const f = fixture({ evaluateIdentity: expression => executeIdentity(expression, {
+    status: 200,
+    text: async () => '界'.repeat(360_000),
+    body: { getReader: () => ({
+      read: async () => { reads++; return { done: false, value: bytes } },
+      cancel: () => { cancelled++; return new Promise(() => {}) },
+      releaseLock: () => { released++ },
+    }) },
+  }) })
+  await assert.rejects(f.read(), errorCode('CHECKIN_UPSTREAM_ERROR'))
+  assert.equal(reads, 2, 'two 540,000-byte chunks exceed 1 MiB even though they contain fewer than 1 MiB characters')
+  assert.equal(cancelled, 1)
+  assert.equal(released, 1)
+  assert.equal(f.stats().allowed, 0)
+  assert.equal(f.stats().closed, 1)
+})
+
+test('the real renderer identity expression decodes split UTF-8 and BOM at the exact byte limit', async () => {
+  const expectedUserId = '测试账号'
+  const json = '\ufeff' + JSON.stringify({ code: 0, data: { user_id_str: expectedUserId } })
+  const encoded = new TextEncoder().encode(json)
+  const padding = new Uint8Array(1_048_576 - encoded.byteLength).fill(32)
+  const bytes = new Uint8Array(1_048_576)
+  bytes.set(encoded); bytes.set(padding, encoded.byteLength)
+  const chunks = [bytes.subarray(0, 1), bytes.subarray(1, 2), ...Array.from(bytes.subarray(2, encoded.byteLength), byte => Uint8Array.of(byte)), padding]
+  let reads = 0, cancelled = 0, released = 0
+  const f = fixture({ evaluateIdentity: expression => executeIdentity(expression, {
+    status: 200,
+    text: async () => new TextDecoder().decode(bytes),
+    body: { getReader: () => ({
+      read: async () => reads < chunks.length ? { done: false, value: chunks[reads++] } : { done: true },
+      cancel: async () => { cancelled++ },
+      releaseLock: () => { released++ },
+    }) },
+  }) })
+  assert.deepEqual(await f.read({ expectedUserId }), { status: 'pending', message: '今日尚未签到。' })
+  assert.equal(reads, chunks.length)
+  assert.equal(cancelled, 0)
+  assert.equal(released, 1)
+})
 
 test.for([
   { before: task(false), expected: { status: 'pending', message: '今日尚未签到。' } },

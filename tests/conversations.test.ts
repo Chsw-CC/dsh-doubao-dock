@@ -187,4 +187,55 @@ test('a failed atomic replacement keeps the last in-memory conversation intact a
   assert.throws(() => { store.set('session-one', account, { conversationId: 'not-committed' }) })
   assert.deepEqual(store.get('session-one', account), value)
   assert.deepEqual(readdirSync(directory), ['conversation-bindings.json'])
+  rmSync(store.file, { recursive: true })
+  store.set('session-one', account, { conversationId: 'committed-after-failure' })
+  assert.deepEqual(new FileConversationStore(directory).get('session-one', account), { conversationId: 'committed-after-failure' })
+})
+
+test('identical cursor updates do not replace a persisted file while changed context still commits', t => {
+  const directory = scratch(t), store = new FileConversationStore(directory)
+  store.set('session-one', account, value)
+  const originalInode = statSync(store.file).ino
+  store.set('session-one', account, structuredClone(value))
+  assert.equal(statSync(store.file).ino, originalInode)
+  const changed = { ...value, context: { ...context, messageHashes: ['d'.repeat(64)] } }
+  store.set('session-one', account, changed)
+  assert.notEqual(statSync(store.file).ino, originalInode)
+  assert.deepEqual(new FileConversationStore(directory).get('session-one', account), changed)
+})
+
+test.each(['memory', 'file'] as const)('%s capacity accounting matches exact UTF-8 file bytes through replacements and failed writes', kind => {
+  const directory = scratch(), unicodeAccount = { ...account, id: '账号', identity: { userId: '用户' } }
+  const rows: Array<{ sessionId: string; accountId: string; userId: string; conversation: WorkConversation }> = []
+  const row = (sessionId: string, conversation: WorkConversation) => ({ sessionId, accountId: unicodeAccount.id, userId: unicodeAccount.identity.userId, conversation })
+  const large: WorkConversation = { conversationId: 'large', context: { ...context, messageHashes: Array(4096).fill('d'.repeat(64)) } }
+  for (let index = 0; index < 12; index++) rows.push(row(`会话-${index}`, large))
+  const serialize = () => JSON.stringify({ version: 1, bindings: rows }, null, 2) + '\n'
+  const tail = row('最后会话', { conversationId: 'tail', context: { ...context, messageHashes: [] } })
+  rows.push(tail)
+  let low = 0, high = 4096
+  while (low < high) {
+    const count = Math.ceil((low + high) / 2)
+    tail.conversation.context!.messageHashes = Array(count).fill('e'.repeat(64))
+    if (Buffer.byteLength(serialize(), 'utf8') <= 4_000_000) low = count
+    else high = count - 1
+  }
+  tail.conversation.context!.messageHashes = Array(low).fill('e'.repeat(64))
+  const padding = 4_000_000 - Buffer.byteLength(serialize(), 'utf8')
+  assert.ok(padding >= 0 && padding < 80)
+  tail.conversation.conversationId += 'x'.repeat(padding)
+  assert.equal(Buffer.byteLength(serialize(), 'utf8'), 4_000_000)
+  if (kind === 'file') writeFileSync(join(directory, 'conversation-bindings.json'), serialize())
+  const store = kind === 'file' ? new FileConversationStore(directory) : new MemoryConversationStore()
+  if (kind === 'memory') for (const entry of rows) store.set(entry.sessionId, unicodeAccount, entry.conversation)
+  const oversized = { ...tail.conversation, conversationId: tail.conversation.conversationId + 'x' }
+  assert.throws(() => store.set(tail.sessionId, unicodeAccount, oversized), /已有绑定已保留/)
+  assert.deepEqual(store.get(tail.sessionId, unicodeAccount), tail.conversation)
+  // Shrinking and restoring must release and reclaim exactly the same number of bytes.
+  store.set(tail.sessionId, unicodeAccount, { ...tail.conversation, conversationId: 'small' })
+  store.set(tail.sessionId, unicodeAccount, tail.conversation)
+  assert.throws(() => store.set('extra', unicodeAccount, { conversationId: 'extra' }), /已有绑定已保留/)
+  assert.equal(store.get('extra', unicodeAccount), undefined)
+  assert.deepEqual(store.get('会话-0', unicodeAccount), large)
+  if (kind === 'file') assert.equal(readFileSync(join(directory, 'conversation-bindings.json'), 'utf8'), serialize())
 })

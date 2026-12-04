@@ -152,6 +152,14 @@ test('model validation catches duplicate IDs and invalid token budgets before sa
   assert.equal(validate([]), null)
 })
 
+test('cached account timestamps retain local-time formatting and invalid-date fallback', () => {
+  const { prettyTime } = load().exported.__test
+  for (const value of ['2030-02-01T01:02:03.000Z', '2030-02-01T16:59:59.000Z', 0]) {
+    assert.equal(prettyTime(value), new Date(value).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }))
+  }
+  assert.equal(prettyTime('invalid'), '未记录')
+})
+
 test('model price metadata retains explicit prices without ranking or excluding unknown and disabled models', () => {
   const { modelCreditCost, rankTestModels } = load().exported.__test
   assert.equal(rankTestModels, undefined)
@@ -1048,6 +1056,18 @@ function modelSaveStatus(app) {
   assert.equal(status.props.className, 'dbd-savebar-text')
   return status
 }
+
+test.each(['constructor', 'toString', 'hasOwnProperty'])('legal model ID %s never inherits a phantom test result', async (id) => {
+  const app = modelPageHarness(loggedInModels([{ ...model, id }]), (path) => {
+    assert.equal(path, '/models/test')
+    return { ok: true, latencyMs: 7 }
+  })
+  onTestFinished(() => app.unmount())
+  await app.flush(); await app.clickTab('模型')
+  assert.equal(app.find((node) => node.props?.['aria-label'] === `测试结果 — ${model.name}`), undefined)
+  await modelTestButton(app, model.name).props.onClick(); await app.flush()
+  assert.match(modelTestResult(app, model.name), /测试通过.*7 ms/)
+})
 const modelTestRequests = (app) => app.requests.filter((call) => call.path === '/models/test')
 const loggedInModels = (models) => ({ ...workState(), accounts: [{ id: 'a', label: '主账号' }], activeAccountId: 'a', models })
 
@@ -2177,6 +2197,37 @@ test('composer survives leaving and returning to Doubao during a pending quota r
   assert.equal(app.requests.filter((call) => call.path.startsWith('/checkin')).length, 0)
 })
 
+test.each(['unmount', 'another provider', 'leave and return'])('a late composer account activation after %s never starts an obsolete state read', async (transition) => {
+  const state = manualCheckinState()
+  let provider = 'doubao', finishActivation
+  const app = pageHarness(async (path, options) => {
+    if (path === '/state') return structuredClone(state)
+    if (path === '/quota') return { accountId: state.activeAccountId, quota: structuredClone(state.accounts.find((account) => account.id === state.activeAccountId)?.quota) }
+    if (path === '/accounts/activate') {
+      assert.equal(JSON.parse(options.body).id, 'b')
+      return new Promise((resolve) => { finishActivation = resolve })
+    }
+    throw new Error(path)
+  }, null, (ui) => ui.ComposerAccountChip({ useProjection: () => ({ next: { provider } }) }))
+  onTestFinished(() => app.unmount())
+  await app.flush()
+  app.find((node) => node.props?.['aria-haspopup'] === 'dialog').props.onClick(); await app.flush()
+  const activate = app.find((node) => node.props?.className === 'dbd-credit-account' && node.props.title === '切换到备用账号')
+  assert.ok(activate)
+  const pending = activate.props.onClick(); await app.flush()
+  assert.equal(typeof finishActivation, 'function')
+  if (transition === 'unmount') app.unmount()
+  else {
+    provider = 'other'; app.rerender(); await app.flush()
+    if (transition === 'leave and return') { provider = 'doubao'; app.rerender(); await app.flush() }
+  }
+  const reads = app.requests.filter((call) => call.path === '/state' || call.path === '/quota').length
+  state.activeAccountId = 'b'
+  finishActivation({ ok: true }); await pending; await app.flush()
+  assert.equal(app.requests.filter((call) => call.path === '/state' || call.path === '/quota').length, reads)
+  if (transition === 'leave and return') assert.equal(app.find((node) => node.props?.['aria-haspopup'] === 'dialog').props['aria-expanded'], false)
+})
+
 test.each(['success', 'already'])('unified check-in remains explicitly available across the Beijing day boundary after %s without automatic claims', async (status) => {
   let time = Date.parse('2030-02-01T15:59:59.000Z')
   class ClockDate extends Date { static now() { return time } }
@@ -2618,6 +2669,16 @@ function activityRows(app) { return activityTreeNodes(activityPanel(app), (node)
 function activityRow(app, id) { return activityRows(app).find((node) => node.props['data-activity-id'] === id) }
 function activityOnlyErrorsSwitch(app) { return app.find((node) => node.props?.role === 'switch' && node.props?.['aria-label'] === '仅看异常') }
 function activityFixture(extra = {}) { return { id: 'activity-one', time: new Date().toISOString(), action: 'models.save', status: 'success', ...extra } }
+
+test('activity details and timestamp tooltip preserve Beijing hours, minutes and seconds', async () => {
+  const app = modelPageHarness({ ...workState(), activities: [activityFixture({ time: '2030-02-01T01:02:03.000Z', status: 'error' })] })
+  onTestFinished(() => app.unmount())
+  await app.flush(); await app.clickTab('活动记录')
+  assert.match(app.text, /2030\/2\/1 09:02:03 · 北京时间/)
+  const time = app.find((node) => node.type === 'time')
+  assert.match(time.props.title, /09:02:03 · 北京时间/)
+  assert.equal(app.textOf(time), '09:02')
+})
 
 test('successful activity rows including automatic selection stay compact and use only historical account and model metadata', async () => {
   const state = { ...manualCheckinState(), activities: [

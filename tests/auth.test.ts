@@ -114,6 +114,40 @@ test('network errors and invalid JSON are sanitized instead of exposing request 
   await assert.rejects(verifySession(secret, { fetch: async () => new Response('<html>not-json</html>') }), (error: unknown) => error instanceof AuthError && error.code === 'INVALID_RESPONSE')
 })
 
+test('session verification cancels an upstream body as soon as it exceeds the byte limit', async () => {
+  let cancelled = 0
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) { controller.enqueue(new Uint8Array(1_048_577)) },
+    cancel() { cancelled++ },
+  })
+  await assert.rejects(verifySession(secret, { fetch: async () => new Response(body) }), (error: unknown) => error instanceof AuthError && error.code === 'INVALID_RESPONSE')
+  assert.equal(cancelled, 1)
+})
+
+test('session verification aborts a stalled response body and preserves the cancellation code', async () => {
+  const controller = new AbortController()
+  let reading!: () => void, cancelled = 0
+  const started = new Promise<void>(resolve => { reading = resolve })
+  const body = new ReadableStream<Uint8Array>({
+    pull() { reading(); return new Promise(() => {}) },
+    cancel() { cancelled++; return new Promise(() => {}) },
+  })
+  const operation = verifySession(secret, { signal: controller.signal, fetch: async () => new Response(body) })
+  const rejected = assert.rejects(operation, (error: unknown) => error instanceof AuthError && error.code === 'ABORTED')
+  await started
+  controller.abort()
+  await rejected
+  assert.equal(cancelled, 1)
+  assert.equal(body.locked, false)
+})
+
+test.for([401, 403, 429, 500])('verification releases rejected HTTP %i bodies without awaiting a stalled cancellation', async status => {
+  let cancelled = 0
+  const body = new ReadableStream<Uint8Array>({ cancel() { cancelled++; return new Promise(() => {}) } })
+  await assert.rejects(verifySession(secret, { fetch: async () => new Response(body, { status }) }), AuthError)
+  assert.equal(cancelled, 1)
+})
+
 test('manager construction neither opens browsers nor creates a profile', () => {
   const f = fixture(); let launches = 0
   try {

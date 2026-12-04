@@ -278,7 +278,33 @@ async function runCheckinBrowser(options: BrowserCheckinOptions, readOnly: boole
     if (!await waitForPage()) throw fail('BROWSER_NAVIGATION_FAILED', '豆包活动页面发生跳转，请在豆包官方页面检查。')
     const identity = async (): Promise<boolean> => {
       check()
-      const result = await evaluate(`(async()=>{if(location.origin!==${JSON.stringify(DOUBAO_ORIGIN)}||location.pathname!=='/pc/agent-explore')return {wrongOrigin:true};const r=await fetch(${JSON.stringify(DOUBAO_ACCOUNT_URL)},{credentials:'include',redirect:'error'});const s=await r.text();if(s.length>1048576)return {};let p;try{p=JSON.parse(s)}catch{return {httpStatus:r.status}}const d=p&&p.data;return {httpStatus:r.status,code:p.code??p.error_code??0,accountCode:d?.error_code??0,userId:d?.user_id_str??d?.user_id??d?.uid}})()`)
+      const result = await evaluate(`(async()=>{
+        if(location.origin!==${JSON.stringify(DOUBAO_ORIGIN)}||location.pathname!=='/pc/agent-explore')return {wrongOrigin:true};
+        const r=await fetch(${JSON.stringify(DOUBAO_ACCOUNT_URL)},{credentials:'include',redirect:'error'});
+        const readText=async()=>{
+          if(!r.body)return '';
+          const reader=r.body.getReader(),decoder=new TextDecoder(),parts=[];
+          let size=0,complete=false;
+          try{
+            for(;;){
+              const {done,value}=await reader.read();
+              if(done){complete=true;break}
+              size+=value.byteLength;
+              if(size>1048576)return;
+              parts.push(decoder.decode(value,{stream:true}));
+            }
+            parts.push(decoder.decode());
+            return parts.join('');
+          }finally{
+            if(!complete)void reader.cancel().catch(()=>{});
+            reader.releaseLock();
+          }
+        };
+        let p;try{p=JSON.parse(await readText())}catch{return {httpStatus:r.status}}
+        if(!p||typeof p!=='object'||Array.isArray(p))return {httpStatus:r.status};
+        const d=p.data;
+        return {httpStatus:r.status,code:p.code??p.error_code??0,accountCode:d?.error_code??0,userId:d?.user_id_str??d?.user_id??d?.uid};
+      })()`)
       if (result.wrongOrigin === true) return false
       assertBusiness(result, number(result.httpStatus) ?? 0, forwarded ? 'verification' : 'identity')
       if (number(result.accountCode) !== 0) throw fail('SESSION_EXPIRED', '豆包未接受当前登录会话，请重新登录。', 401)

@@ -3,7 +3,7 @@ import { test, type TestContext } from 'vitest'
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
 import { DockStore } from '../src/store.js'
 import { DockService, HttpError, ROUTE_PREFIX } from '../src/service.js'
 import { handleHttp } from '../src/http.js'
@@ -209,6 +209,30 @@ test('large but supported backups round trip over HTTP while other routes retain
   assert.equal(oversizedOther.status, 413)
   const crossSite = await fetch(base + '/accounts/import-file', { method: 'POST', headers: { 'content-type': 'application/json', origin: 'https://elsewhere.example' }, body })
   assert.equal(crossSite.status, 403); assert.equal(store.snapshot().accounts.length, 2)
+  const rebinding = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const request = httpRequest(base + '/accounts/export', { method: 'POST', headers: { host: 'attacker.example', origin: 'http://attacker.example', 'content-type': 'application/json' } }, response => {
+      let responseBody = ''
+      response.setEncoding('utf8')
+      response.on('data', chunk => { responseBody += chunk })
+      response.on('end', () => resolve({ status: response.statusCode ?? 0, body: responseBody }))
+    })
+    request.on('error', reject)
+    request.end('{}')
+  })
+  assert.equal(rebinding.status, 403)
+  assert.doesNotMatch(rebinding.body, /test-backup-secret/)
+  const reboundRead = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const request = httpRequest(base + '/state', { headers: { host: 'attacker.example', 'sec-fetch-site': 'same-origin' } }, response => {
+      let responseBody = ''
+      response.setEncoding('utf8')
+      response.on('data', chunk => { responseBody += chunk })
+      response.on('end', () => resolve({ status: response.statusCode ?? 0, body: responseBody }))
+    })
+    request.on('error', reject)
+    request.end()
+  })
+  assert.equal(reboundRead.status, 403)
+  assert.doesNotMatch(reboundRead.body, /test-backup-secret/)
 })
 
 test('export refuses files that cannot be imported within the backup size limit', async t => {

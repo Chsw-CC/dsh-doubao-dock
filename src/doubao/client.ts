@@ -8,12 +8,13 @@ import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { parseUserId } from '../identity.js'
+import { readBoundedResponse } from '../response.js'
 import type { WorkConversation } from '../conversations.js'
 import { conversationMetadata } from './conversation-meta.js'
 import { classifyDoubaoRisk } from './risk.js'
 import { getAccountScheduler, RequestCooldownError, RequestSessionChangedError, type RequestSchedulerControl } from './request-scheduler.js'
 import type { DoubaoSessionSecret, ModelConfig, QuotaSummary, SessionIdentity } from '../types.js'
-import { blockState, buildWorkBody, collectText, DAILY_CHECKIN_GROUP, DEFAULT_BOT_ID, DOUBAO_ORIGIN, number, parseCheckinResult, parseDailyCheckin, parseFrames, parseModels, parseQuota, PATHS, record, string, type CheckinResult, type DailyCheckinTask, type DoubaoFrame, type WorkRequestMode } from './protocol.js'
+import { blockState, buildWorkBody, collectText, DAILY_CHECKIN_GROUP, DEFAULT_BOT_ID, DOUBAO_ORIGIN, DoubaoFrameParser, FrameSizeError, number, parseCheckinResult, parseDailyCheckin, parseModels, parseQuota, PATHS, record, string, type CheckinResult, type DailyCheckinTask, type DoubaoFrame, type WorkRequestMode } from './protocol.js'
 import { taskWorkspaceOperationsToDshCalls, type EmulatedToolCall, type InboundTool } from './tools.js'
 
 export class DoubaoError extends Error {
@@ -293,23 +294,12 @@ export class DoubaoClient {
   /** Read only a small JSON error envelope; HTML and arbitrary upstream text stay private. */
   private async errorEnvelope(response: Response): Promise<Record<string, unknown> | undefined> {
     if (!/application\/(?:[a-z0-9.+-]*\+)?json(?:;|$)/i.test(response.headers.get('content-type') ?? '') || !response.body) return undefined
-    const reader = response.body.getReader()
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const expired = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 2000); timer.unref?.() })
-    const chunks: Uint8Array[] = []
-    let bytes = 0
-    try {
-      for (;;) {
-        const next = await Promise.race([reader.read(), expired])
-        if (!next) return undefined
-        if (next.done) break
-        bytes += next.value.byteLength
-        if (bytes > 16_384) return undefined
-        chunks.push(next.value)
-      }
-      return record(JSON.parse(Buffer.concat(chunks).toString('utf8')))
-    } catch { return undefined }
-    finally { if (timer) clearTimeout(timer); try { await reader.cancel() } catch { /* Preserve HTTP failure. */ }; reader.releaseLock() }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 2000)
+    timer.unref?.()
+    try { return record(JSON.parse(await readBoundedResponse(response, 16_384, controller.signal))) }
+    catch { return undefined }
+    finally { clearTimeout(timer) }
   }
 
   private async request(path: string, body: unknown, signal: AbortSignal, onDispatch?: () => void): Promise<Response> {
@@ -367,7 +357,7 @@ export class DoubaoClient {
             if (accountFailure) throw new DoubaoError(accountFailure === 'QUOTA_EXHAUSTED' ? '豆包工作账号额度不足，请检查该账号积分。' : '豆包工作账号请求频率受限，请稍后重试。', accountFailure, 429)
           }
         }
-        await response.body?.cancel().catch(() => {})
+        void response.body?.cancel().catch(() => {})
         const code = response.status === 401 || response.status === 403 ? 'AUTH' : response.status === 429 ? 'RATE_LIMITED' : response.status >= 500 ? 'SERVER' : 'INVALID_REQUEST'
         throw new DoubaoError(`豆包请求失败（HTTP ${response.status}）。${code === 'AUTH' ? '请重新登录。' : ''}`, code, response.status)
       } catch (error) {
@@ -383,7 +373,11 @@ export class DoubaoClient {
     try {
       response = await this.request(path, body, signal, onDispatch)
       let payload: unknown
-      try { payload = await response.json() } catch (error) {
+      // A response can arrive in the same turn as idle drain. Preserve a ready
+      // business error, while a stalled late body gets only the next event loop.
+      const readSignal = signal.aborted ? AbortSignal.timeout(0) : signal
+      try { payload = JSON.parse(await readBoundedResponse(response, 8_388_608, readSignal)) } catch (error) {
+        if (readSignal.aborted && error === readSignal.reason) signal.throwIfAborted()
         if (error instanceof Error && error.name === 'AbortError') throw error
         throw new DoubaoError('豆包返回了无效 JSON。', 'INVALID_RESPONSE', 502)
       }
@@ -653,7 +647,7 @@ export class DoubaoClient {
         .catch(error => { if (!life.signal.aborted) options.onProgress?.(); responderError = error; wake({ kind: 'responder-error', error }) })
       const decoder = new TextDecoder()
       const state = blockState()
-      let buffer = ''
+      const parser = new DoubaoFrameParser(8_388_608)
       let visible = false
       let notifyText = ''
       let chunkText = ''
@@ -724,11 +718,13 @@ export class DoubaoClient {
         }
         const { value, done } = next.read
         diagnostics.receivedBytes += value?.byteLength ?? 0
-        buffer += decoder.decode(value, { stream: !done })
-        if (buffer.length > 8_388_608) throw new DoubaoError('豆包流式帧超过大小限制。', 'INVALID_RESPONSE', 502)
-        const parsed = parseFrames(buffer + (done && buffer.trim() ? '\n\n' : ''))
-        buffer = parsed.rest
-        for (const frame of parsed.frames) {
+        let frames: DoubaoFrame[]
+        try { frames = parser.push(decoder.decode(value, { stream: !done }), done) }
+        catch (error) {
+          if (error instanceof FrameSizeError) throw new DoubaoError('豆包流式帧超过大小限制。', 'INVALID_RESPONSE', 502)
+          throw error
+        }
+        for (const frame of frames) {
           const event = handle(frame)
           if (pendingConversation) { yield { ...event, conversation: pendingConversation }; pendingConversation = undefined }
           else if (event) yield event

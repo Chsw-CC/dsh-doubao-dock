@@ -40,6 +40,14 @@ pnpm test:watch                      # 监听文件变更
 pnpm test tests/service.test.ts       # 只运行指定测试文件
 ```
 
+本地性能对比使用固定版本的旧实现，先检查输出等价，再预热并交替测量 7 轮，以中位数报告结果：
+
+```sh
+pnpm bench
+```
+
+原始样本、运行环境与源码哈希保存在 `test-results/performance/`。基准需要 Git 对象 `dc0edcb`；浅克隆先运行 `git fetch origin dc0edcbb66d19dcbc8d3f404c915e473ae40f231`。普通测试使用独立的旧解析器快照，不需要历史对象。测试不设置机器相关的耗时门槛。压测结果只代表具体本地操作，不能推算真实模型生成速度。此次审查结果与剩余架构限制见[工程审查记录](AUDIT-2026-12-04.md)。
+
 浏览器交互检查使用 Chrome 和模拟数据：
 
 ```sh

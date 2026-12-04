@@ -199,6 +199,8 @@ https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/main/market-index.j
 
 本插件使用豆包「工作」账号的登录会话，不使用火山方舟 API Key。浏览器登录会在插件运行的机器上打开 Chrome / Edge，需要你操作该窗口；通过远程 Harness 页面访问，不会把登录窗口打开到访问者的电脑上。
 
+当前管理接口仅接受本机回环 Host。远程使用时需先通过 SSH 等方式转发宿主端口，再访问 `localhost` 或 `127.0.0.1`；直接以局域网 IP 或远程域名访问管理接口会被拒绝。
+
 </details>
 
 <details>

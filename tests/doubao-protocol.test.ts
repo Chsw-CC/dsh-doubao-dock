@@ -93,6 +93,17 @@ test('model discovery exposes only work entries, literal keys and menu-order eff
   assert.equal(models[0].contextWindow, DEFAULT_CONTEXT_WINDOW)
 })
 
+test('model discovery deduplicates large reasoning menus in first-seen order', () => {
+  const options = Array.from({ length: 2048 }, (_, level) => ({ name: `档位 ${level}`, level }))
+  options.push({ name: '重复首项', level: 0 }, { name: '重复末项', level: 2047 })
+  const models = parseModels({ data: { entry_list: [{ active_switch_conf: { menu_conf: { item_list: [{
+    model_item_key: 'large-menu', name: '大菜单', default_mode: '3', reasoning_effort_config: { option_list: options },
+  }] } } }] } })
+  assert.equal(models[0].reasoningLevels?.length, 2048)
+  assert.equal(models[0].reasoningLevels?.[0].name, '档位 0')
+  assert.equal(models[0].reasoningLevels?.at(-1)?.name, '档位 2047')
+})
+
 test('model menu preserves current campaign labels and multipliers without inventing missing tags', () => {
   const labels = ['小额免费', '限时优惠 0.01x', '0.65x', '新上线 0.80x']
   const models = parseModels({ data: { entry_list: [{ active_switch_conf: { menu_conf: { item_list: [
@@ -115,6 +126,18 @@ test('quota preserves true amounts and unknown reset times instead of fabricatin
   const unknown = parseQuota({ data: { window_limit_section: { window_limit_groups: [{ window_limits: [{ window_type: 4 }] }] } } })
   assert.equal(unknown.available, undefined)
   assert.equal(unknown.windows[0].remaining, undefined)
+})
+
+test('quota ignores invalid grouped numbers and out-of-range reset timestamps', () => {
+  const quota = parseQuota({ data: { window_limit_section: { window_limit_groups: [{ window_limits: [
+    { window_type: 4, total_amount: '1,,000', used_amount: '1,2', end_time: 1e300 },
+    { window_type: 4, total_amount: '9,000', used_amount: '449', end_time: 1800000000000 },
+  ] }] } } })
+  assert.equal(quota.available, 8551)
+  assert.equal(quota.windows[0].total, undefined)
+  assert.equal(quota.windows[0].used, undefined)
+  assert.equal(quota.windows[0].resetAt, undefined)
+  assert.equal(quota.windows[1].resetAt, new Date(1800000000000).toISOString())
 })
 
 test('soon-expiring points use only actual incentive balances ending within seven days', () => {

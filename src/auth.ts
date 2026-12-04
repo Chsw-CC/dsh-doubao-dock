@@ -6,6 +6,7 @@ import { isAbsolute, join, win32 } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parseUserId } from './identity.js'
 import { InputError } from './validation.js'
+import { readBoundedResponse } from './response.js'
 import type { DoubaoSessionSecret, SessionIdentity } from './types.js'
 
 export const DOUBAO_LOGIN_URL = 'https://www.doubao.com/chat/'
@@ -32,6 +33,8 @@ export interface BrowserLoginOptions {
 }
 const ACTIVE = new Set<LoginState>(['starting', 'waiting'])
 const RETRYABLE_VERIFICATION = new Set(['SESSION_EXPIRED', 'NETWORK', 'TIMEOUT', 'RATE_LIMITED', 'UPSTREAM_ERROR', 'INVALID_RESPONSE'])
+const MAX_IDENTITY_RESPONSE_BYTES = 1_048_576
+
 const VOLATILE_QUERY = new Set(['mstoken', 'ms_token', 'a_bogus', 'x-bogus', '_signature', 'web_tab_id', 'local_conversation_id', 'conversation_id', 'request_id'])
 
 /** Only stable identity fields survive; signatures, tokens and arbitrary query values do not. */
@@ -86,15 +89,18 @@ export async function verifySession(secret: DoubaoSessionSecret, options: { fetc
     if (signal.aborted) throw new AuthError('登录验证已取消或超时，请重试。', options.signal?.aborted ? 'ABORTED' : 'TIMEOUT', 504)
     throw new AuthError('无法验证豆包登录状态，请检查网络后重试。', 'NETWORK', 502)
   }
+  if (!response.ok) void response.body?.cancel().catch(() => {})
   if (response.status === 401 || response.status === 403) throw new AuthError('豆包未接受当前登录会话，请重新登录并完成页面验证。', 'SESSION_EXPIRED', 401)
   if (response.status === 429) throw new AuthError('豆包暂时限制了验证请求，请稍后重试。', 'RATE_LIMITED', 429)
   if (!response.ok) throw new AuthError('豆包账号服务暂时不可用，请稍后重试。', 'UPSTREAM_ERROR', 502)
   let payload: Record<string, unknown>
   try {
-    const text = await response.text()
-    if (text.length > 1_048_576) throw new Error()
+    const text = await readBoundedResponse(response, MAX_IDENTITY_RESPONSE_BYTES, signal)
     payload = JSON.parse(text) as Record<string, unknown>
-  } catch { throw new AuthError('豆包账号服务返回了无法识别的结果，请稍后重试；若持续失败，可能需要更新插件。', 'INVALID_RESPONSE', 502) }
+  } catch {
+    if (signal.aborted) throw new AuthError('登录验证已取消或超时，请重试。', options.signal?.aborted ? 'ABORTED' : 'TIMEOUT', 504)
+    throw new AuthError('豆包账号服务返回了无法识别的结果，请稍后重试；若持续失败，可能需要更新插件。', 'INVALID_RESPONSE', 502)
+  }
   const data = payload?.data as Record<string, unknown> | undefined
   if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.name !== 'string' || !data.name.trim() || (data.error_code !== undefined && Number(data.error_code) !== 0)) throw new AuthError('豆包登录未完成或已失效，请在浏览器中重新登录。', 'SESSION_EXPIRED', 401)
   const userId = parseUserId(data.user_id_str ?? data.user_id ?? data.uid)
@@ -335,18 +341,16 @@ export async function launchLoginBrowser(options: { directory: string; signal: A
   child.once('exit', () => { exited = true })
   child.once('error', () => { exited = true })
   let cdp: CdpConnection | undefined
-  let closed = false
-  const close = async () => {
-    if (closed) return
-    closed = true
+  let closing: Promise<void> | undefined
+  const close = (): Promise<void> => closing ??= (async () => {
     await cdp?.call('Browser.close').catch(() => {})
     cdp?.close()
     await terminateBrowser(child)
     for (let attempt = 0; attempt < 5; attempt++) {
       try { rmSync(profile, { recursive: true, force: true }); break } catch { await delay(200) }
     }
-  }
-  const abort = () => { void close() }
+  })()
+  const abort = () => { void close().catch(() => {}) }
   options.signal.addEventListener('abort', abort, { once: true })
   try {
     let wsUrl: string | undefined

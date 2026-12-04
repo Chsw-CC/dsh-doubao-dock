@@ -31,7 +31,11 @@ export class DockStore {
       }catch{throw new Error('豆包驿站配置无法读取。为保护原数据，已停止加载；请备份并检查 state.json 后重试。')}
     }
   }
-  snapshot():DockState{return structuredClone(this.data)}
+  snapshot():DockState
+  snapshot<K extends keyof DockState>(...keys:K[]):Pick<DockState,K>
+  snapshot(...keys:(keyof DockState)[]):Partial<DockState>{
+    return structuredClone(keys.length?Object.fromEntries(keys.map(key=>[key,this.data[key]])):this.data)
+  }
   mutate<T>(update:(draft:DockState)=>T):T{
     const draft=this.snapshot(),result=update(draft)
     const serialized=JSON.stringify(draft,null,2)+'\n'
@@ -40,7 +44,7 @@ export class DockStore {
     const tmp=join(this.directory,`.state-${randomUUID()}.tmp`)
     try{writeFileSync(tmp,serialized,{mode:0o600,flag:'wx'});chmodSync(tmp,0o600);renameSync(tmp,this.file);this.data=draft;return result}finally{try{rmSync(tmp,{force:true})}catch{/* A cleanup failure cannot turn a committed atomic replacement into a failed write. */}}
   }
-  publicAccounts():PublicAccount[]{return this.data.accounts.map(({session:_session,...account})=>({...account,sessionHint:'已保存',health:this.data.health[account.id],quota:this.data.quota[account.id],checkin:this.data.checkins[account.id],checkinCheck:this.data.checkinChecks[account.id]}))}
+  publicAccounts():PublicAccount[]{return structuredClone(this.data.accounts.map(({session:_session,...account})=>({...account,sessionHint:'已保存',health:this.data.health[account.id],quota:this.data.quota[account.id],checkin:this.data.checkins[account.id],checkinCheck:this.data.checkinChecks[account.id]})))}
   account(id?:string):Account|undefined{const account=this.data.accounts.find(a=>a.id===(id??this.data.activeAccountId));return account?structuredClone(account):undefined}
   saveSession(session:DoubaoSessionSecret,identity:SessionIdentity,label:string|undefined,source:Account['source']):{id:string;updated:boolean}{
     const secret=validateSession(session),safeIdentity=readIdentity(identity)

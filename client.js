@@ -574,12 +574,17 @@ window.__ModuleLoader__.load({
     const healthNames = { available: '登录有效', credentials: '需要重新登录', rate_limited: '请求受限', network: '网络异常', error: '检查异常', unknown: '尚未检查' }
     const actionNames = { 'account.login': '登录豆包账号', 'account.rename': '修改账号名称', 'account.activate': '切换账号', 'account.autoswitch': '自动切换账号', 'account.switchsettings': '自动切换设置', 'account.remove': '移除账号', 'account.save': '保存账号', 'account.import': '导入账号备份', 'account.export': '导出账号备份', 'models.save': '保存模型配置', 'models.discover': '同步工作模型目录', 'models.test': '测试工作模型', 'model.request': '模型请求异常', 'models.request': '模型请求异常', 'connection.check': '检查账号登录', 'quota.refresh': '刷新工作额度', 'checkin.manual': '手动签到', 'checkin.auto': '自动签到', 'checkin.unavailable': '检查签到活动', 'checkin.settings': '自动签到设置', 'plugin.start': '插件已启动' }
     const isLoggingIn = (login) => login?.state === 'starting' || login?.state === 'waiting'
+    const localTimeFormatter = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+    const creditFormatter = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
+    const beijingDayFormatter = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' })
+    const beijingTimeFormatter = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit' })
+    const beijingFullTimeFormatter = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
     function prettyTime(value) {
       const date = new Date(value)
-      return Number.isFinite(date.getTime()) ? date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '未记录'
+      return Number.isFinite(date.getTime()) ? localTimeFormatter.format(date) : '未记录'
     }
     function formatCredits(value) {
-      return Number.isFinite(value) ? value.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : '—'
+      return Number.isFinite(value) ? creditFormatter.format(value) : '—'
     }
     function checkinToday(status) {
       const today = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)
@@ -639,10 +644,12 @@ window.__ModuleLoader__.load({
       const sequence = useRef(0)
       const loadController = useRef(null)
       const actionBusy = useRef(false)
+      const mounted = useRef(true)
       const projection = typeof props?.useProjection === 'function' ? props.useProjection('modelSelection') : undefined
       const selected = projection?.next ?? projection?.lastUsed
       const selectedProvider = typeof selected?.provider === 'string' ? selected.provider : undefined
       const ownsSelection = selectedProvider === 'doubao'
+      useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
       const load = useCallback(async (refresh = false) => {
         const current = ++sequence.current
         loadController.current?.abort()
@@ -711,21 +718,24 @@ window.__ModuleLoader__.load({
         if (actionBusy.current) return
         actionBusy.current = true; setBusy(true)
         try { await load(true); accountsChanged(load) }
-        finally { actionBusy.current = false; setBusy(false) }
+        finally { actionBusy.current = false; if (mounted.current) setBusy(false) }
       }
       const activate = async (account) => {
         if (!account || account.id === snapshot?.activeAccountId || actionBusy.current) return
-        actionBusy.current = true; sequence.current += 1
+        actionBusy.current = true
+        const current = ++sequence.current
         loadController.current?.abort()
         setBusy(true); setSwitchingId(account.id); setProblem('')
         try {
           await request('/accounts/activate', { id: account.id })
+          // A confirmed mutation still informs other views after this view leaves.
+          accountsChanged(load)
+          if (!mounted.current || current !== sequence.current) return
           // The prior headline belongs to the old account even if the next read fails.
           setSnapshot((previous) => previous ? { ...previous, activeAccountId: account.id } : previous)
           await load(false)
-          accountsChanged(load)
-        } catch (error) { setProblem(error.message) }
-        finally { actionBusy.current = false; setBusy(false); setSwitchingId(null) }
+        } catch (error) { if (mounted.current && current === sequence.current) setProblem(error.message) }
+        finally { actionBusy.current = false; if (mounted.current) { setBusy(false); setSwitchingId(null) } }
       }
       if (!ownsSelection) return null
       const accounts = Array.isArray(snapshot?.accounts) ? snapshot.accounts : []
@@ -1120,7 +1130,8 @@ window.__ModuleLoader__.load({
       const discover = () => { if (dirty && !window.confirm('同步目录将重新载入模型列表，未保存的修改会丢失。继续？')) return; setModelSaveStatus(null); setModelTestResults({}); void run('/models/discover', {}, (r) => `工作模型目录已同步${r.count !== undefined ? ` · ${r.count} 个模型` : ''}。`, true) }
       const testModels = async (targets, batch = false) => {
         if (busyRef.current || !targets.length || !state?.accounts.some((account) => account.id === state.activeAccountId)) return
-        if ((batch && dirty) || targets.some((model) => JSON.stringify(model) !== JSON.stringify(state.models.find((saved) => saved.id === model.id)))) {
+        const savedModels = new Map(state.models.map((model) => [model.id, model]))
+        if ((batch && dirty) || targets.some((model) => JSON.stringify(model) !== JSON.stringify(savedModels.get(model.id)))) {
           setFlash({ text: '请先保存模型配置，再进行测试。', error: true }); return
         }
         const controller = new AbortController()
@@ -1234,6 +1245,7 @@ window.__ModuleLoader__.load({
       const modelsPanel = () => {
         const filtered = models.filter((model) => `${model.name} ${model.id} ${model.modelItemKey}`.toLowerCase().includes(search.toLowerCase()) && (modelFilter === 'all' || model.enabled))
         const enabledModels = models.filter((model) => model.enabled)
+        const savedModels = new Map(state.models.map((model) => [model.id, model]))
         const hasAccount = state.accounts.some((account) => account.id === state.activeAccountId)
         return h(React.Fragment, null,
           h('div', { className: 'dbd-section-head' }, h('div', null, h('h2', null, '工作模型'), h('p', { className: 'dbd-description' }, `已勾选 ${enabledModels.length} / ${models.length} 个 · 保存后更新 Harness 模型列表`)), h('div', { className: 'dbd-actions' }, h(Button, { icon: 'check', disabled: !!busy || dirty || !enabledModels.length || !hasAccount, busy: !!modelTestRun?.batch, title: dirty ? '请先保存模型配置再测试' : !hasAccount ? '请先登录并选择账号' : !enabledModels.length ? '请先启用并保存需要测试的模型' : '依次测试所有已启用模型，可能消耗工作额度', onClick: () => testModels(enabledModels, true) }, modelTestRun?.batch ? `测试中 ${modelTestRun.completed}/${modelTestRun.total}` : '测试启用模型'), h(Button, { icon: 'refresh', disabled: !!busy || !state.accounts.length, busy: busy === '/models/discover', onClick: discover }, '同步在线目录'),)),
@@ -1241,9 +1253,9 @@ window.__ModuleLoader__.load({
           h('p', { className: 'dbd-description' }, '豆包目录目前未返回真实上下文长度或最大输出限制；卡片中的上下文与输出数值是本插件的请求预算。'),
           models.length ? filtered.length ? h('div', { className: 'dbd-model-list' }, filtered.map((model) => {
             const levels = model.reasoningLevels || []
-            const savedModel = state.models.find((saved) => saved.id === model.id)
+            const savedModel = savedModels.get(model.id)
             const changed = JSON.stringify(model) !== JSON.stringify(savedModel)
-            const testResult = modelTestResults[model.id]
+            const testResult = Object.hasOwn(modelTestResults, model.id) ? modelTestResults[model.id] : undefined
             const contexts = [...new Set([81920, 102400, 128000, 256000, 512000, MAX_CONTEXT_WINDOW, Number(model.contextWindow)])].filter((value) => Number.isInteger(value) && value >= MIN_CONTEXT_WINDOW && value <= MAX_CONTEXT_WINDOW).sort((a, b) => a - b)
             return h('article', { className: 'dbd-model', 'data-enabled': model.enabled, key: model.id },
               h('div', { className: 'dbd-model-heading' },
@@ -1279,14 +1291,15 @@ window.__ModuleLoader__.load({
         }
         const records = activities.filter((record) => !activityOnlyErrors || ['error', 'partial'].includes(outcomeOf(record))).map((record) => ({ record, items: record.items }))
         const validDate = (value) => { if (!['string', 'number'].includes(typeof value) || value === '') return null; const date = new Date(value); return Number.isFinite(date.getTime()) ? date : null }
-        const dayKey = (value) => { const date = validDate(value); return date ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date) : 'unknown' }
-        const formatTime = (value, full = false) => { const date = validDate(value); return !date ? '未记录' : full ? date.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + ' · 北京时间' : date.toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit' }) }
+        const dayKey = (value) => { const date = validDate(value); return date ? beijingDayFormatter.format(date) : 'unknown' }
+        const formatTime = (value, full = false) => { const date = validDate(value); return !date ? '未记录' : full ? beijingFullTimeFormatter.format(date) + ' · 北京时间' : beijingTimeFormatter.format(date) }
         const today = dayKey(Date.now()), yesterday = dayKey(Date.now() - 86400000)
         const groups = []
+        const groupsByKey = new Map()
         for (const entry of records) {
           const key = dayKey(entry.record.time)
-          let group = groups.find((item) => item.key === key)
-          if (!group) { group = { key, label: key === today ? '今天' : key === yesterday ? '昨天' : key === 'unknown' ? '时间未记录' : key, entries: [] }; groups.push(group) }
+          let group = groupsByKey.get(key)
+          if (!group) { group = { key, label: key === today ? '今天' : key === yesterday ? '昨天' : key === 'unknown' ? '时间未记录' : key, entries: [] }; groupsByKey.set(key, group); groups.push(group) }
           group.entries.push(entry)
         }
         const errorCount = activities.filter((record) => ['error', 'partial'].includes(outcomeOf(record))).length

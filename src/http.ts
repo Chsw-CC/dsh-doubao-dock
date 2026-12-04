@@ -9,11 +9,27 @@ export async function readBody(req:IncomingMessage,maxBytes=MAX_BODY):Promise<un
   for await (const chunk of req) {const bytes=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);size+=bytes.length;if (size>maxBytes)throw new HttpError(413,'请求内容过大。','BODY_TOO_LARGE');chunks.push(bytes)}
   try {return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')} catch {throw new HttpError(400,'JSON 格式无效。','INVALID_JSON')}
 }
-function guardOrigin(req:IncomingMessage):void {
+function isLoopbackHost(host: string | undefined): boolean {
+  if (!host) return false
+  try {
+    const url = new URL(`http://${host}`)
+    const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    return !url.username && !url.password && url.pathname === '/' && !url.search && !url.hash
+      && (hostname === 'localhost' || hostname === '::1' || /^127(?:\.\d{1,3}){3}$/.test(hostname))
+  } catch { return false }
+}
+export function guardOrigin(req:IncomingMessage):void {
   if (req.headers['sec-fetch-site']==='cross-site') throw new HttpError(403,'不允许跨站请求。','ORIGIN')
+  if (!isLoopbackHost(req.headers.host)) throw new HttpError(403,'请求目标不是本机服务。','ORIGIN')
   const origin=req.headers.origin
   if (!origin || origin==='null') {if (origin==='null') throw new HttpError(403,'不允许不透明来源请求。','ORIGIN');return}
-  try {if (new URL(origin).host !== req.headers.host) throw new Error()}catch {throw new HttpError(403,'请求来源不匹配。','ORIGIN')}
+  try {
+    const parsed = new URL(origin)
+    const secure = req.socket && 'encrypted' in req.socket && req.socket.encrypted === true
+    const protocol = secure ? 'https:' : 'http:'
+    if (parsed.origin !== origin || parsed.protocol !== protocol || parsed.host !== req.headers.host
+      || !isLoopbackHost(parsed.host) || !isLoopbackHost(req.headers.host)) throw new Error()
+  } catch {throw new HttpError(403,'请求来源不匹配。','ORIGIN')}
 }
 export function handleHttp(service:DockService, req:IncomingMessage, res:ServerResponse):Promise<void> {
   return (async()=>{

@@ -2,6 +2,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { configDirectory } from './store.js'
 import type { Account } from './types.js'
 
@@ -90,15 +91,15 @@ function key(value: Omit<Binding, 'conversation'>): string {
   return JSON.stringify([value.sessionId, value.accountId, value.userId ?? null])
 }
 
-function serialize(bindings: ReadonlyMap<string, Binding>): string {
-  if (bindings.size > MAX_BINDINGS) throw new Error(CAPACITY_FAILURE)
-  const serialized = JSON.stringify({ version: 1, bindings: [...bindings.values()] }, null, 2) + '\n'
-  if (Buffer.byteLength(serialized, 'utf8') > MAX_FILE_BYTES) throw new Error(CAPACITY_FAILURE)
-  return serialized
-}
+const serialize = (bindings: readonly unknown[]): string => JSON.stringify({ version: 1, bindings }, null, 2) + '\n'
+const serializedBytes = (bindings: readonly unknown[]): number => Buffer.byteLength(serialize(bindings), 'utf8')
+// The wrapper around a nonempty array has a fixed size; rows are separated by ",\n".
+const ENVELOPE_BYTES = serializedBytes([null]) - Buffer.byteLength('    null')
 
 export class MemoryConversationStore implements ConversationStore {
   protected bindings = new Map<string, Binding>()
+  protected readonly bindingBytes = new Map<string, number>()
+  protected bytes = serializedBytes([])
 
   get(sessionId: string, account: Account): WorkConversation | undefined {
     const found = this.bindings.get(key(owner(sessionId, account)))
@@ -107,14 +108,22 @@ export class MemoryConversationStore implements ConversationStore {
 
   set(sessionId: string, account: Account, value: WorkConversation): void {
     const identity = owner(sessionId, account)
-    const draft = new Map(this.bindings)
-    draft.set(key(identity), { ...identity, conversation: conversation(value) })
+    const entryKey = key(identity), binding = { ...identity, conversation: conversation(value) }
+    const previous = this.bindings.get(entryKey)?.conversation
+    if (previous?.messageIndex === binding.conversation.messageIndex && isDeepStrictEqual(previous, binding.conversation)) return
+    const previousBytes = this.bindingBytes.get(entryKey), singleBytes = serializedBytes([binding])
+    const bytes = previousBytes !== undefined ? this.bytes + singleBytes - previousBytes
+      : this.bindings.size ? this.bytes + singleBytes - ENVELOPE_BYTES + 2 : singleBytes
     // Apply the same limits in memory so tests and installed adapters agree.
-    serialize(draft)
-    this.commit(draft)
+    if ((previousBytes === undefined && this.bindings.size >= MAX_BINDINGS) || bytes > MAX_FILE_BYTES) throw new Error(CAPACITY_FAILURE)
+    this.commit(entryKey, binding, bytes, singleBytes)
   }
 
-  protected commit(bindings: Map<string, Binding>): void { this.bindings = bindings }
+  protected commit(entryKey: string, binding: Binding, bytes: number, singleBytes: number): void {
+    this.bindings.set(entryKey, binding)
+    this.bindingBytes.set(entryKey, singleBytes)
+    this.bytes = bytes
+  }
 }
 
 export class FileConversationStore extends MemoryConversationStore {
@@ -138,13 +147,17 @@ export class FileConversationStore extends MemoryConversationStore {
         const entryKey = key(binding)
         if (restored.has(entryKey)) throw new Error(READ_FAILURE)
         restored.set(entryKey, binding)
+        this.bindingBytes.set(entryKey, serializedBytes([binding]))
       }
       this.bindings = restored
+      this.bytes = serializedBytes([...restored.values()])
     } catch { throw new Error(READ_FAILURE) }
   }
 
-  protected override commit(bindings: Map<string, Binding>): void {
-    const serialized = serialize(bindings)
+  protected override commit(entryKey: string, binding: Binding, bytes: number, singleBytes: number): void {
+    const draft = new Map(this.bindings)
+    draft.set(entryKey, binding)
+    const serialized = serialize([...draft.values()])
     mkdirSync(this.directory, { recursive: true, mode: 0o700 })
     chmodSync(this.directory, 0o700)
     const temporary = join(this.directory, `.conversation-bindings-${randomUUID()}.tmp`)
@@ -152,7 +165,7 @@ export class FileConversationStore extends MemoryConversationStore {
       writeFileSync(temporary, serialized, { mode: 0o600, flag: 'wx' })
       chmodSync(temporary, 0o600)
       renameSync(temporary, this.file)
-      super.commit(bindings)
+      super.commit(entryKey, binding, bytes, singleBytes)
     } finally {
       try { rmSync(temporary, { force: true }) } catch { /* Preserve the committed replacement or original write error. */ }
     }
