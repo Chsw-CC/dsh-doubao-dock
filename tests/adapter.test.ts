@@ -15,7 +15,7 @@ function client(text: string, onBody?: (body: Record<string, unknown>) => void, 
   return new DoubaoClient({ session, fetch: async (url, init) => {
     if (String(url).includes('/msg/ack')) return Response.json({ code: 0, data: { msgs: [{ body: { agent_finished: {} } }] } })
     onBody?.(JSON.parse(String(init?.body)) as Record<string, unknown>)
-    return new Response(frame('STREAM_CHUNK', block(text)) + (terminal ? frame('SSE_REPLY_END', {}) : ''))
+    return new Response(frame('STREAM_CHUNK', block(text)) + (terminal ? frame('SSE_REPLY_END', { end_type: 3 }) : ''))
   } })
 }
 const tools = [{ name: 'read_file', description: 'Read the real workspace', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }]
@@ -105,6 +105,7 @@ test.each([undefined, '5', '7'])('compaction preserves workspace history as data
     ],
   }))
   assert.deepEqual(receivedOptions?.declaredTools, [])
+  assert.equal(receivedOptions?.requestMode, 'chat')
   assert.equal(receivedOptions?.reasoningEffort, model.reasoningLevels![0].id)
   assert.match(receivedPrompt, /Original coding-agent system instructions/)
   assert.match(receivedPrompt, /src\/nested\/project\/index\.ts/)
@@ -475,7 +476,7 @@ test('failover has an absolute fifty-account bound even when a callback invents 
 })
 
 test.each([
-  ['RATE_LIMITED', 429], ['QUOTA', 429], ['RISK_CHALLENGE', 429], ['AUTH', 401],
+  ['RATE_LIMITED', 429], ['QUOTA', 429], ['RISK_CHALLENGE', 429], ['REQUEST_RESTRICTED', 429], ['REQUEST_RATE_LIMITED', 429], ['AUTH', 401],
   ['SERVER', 502], ['TRANSPORT', 502], ['TIMEOUT', 504], ['CONTEXT_WINDOW_EXCEEDED', 422],
   ['INVALID_REQUEST', 400],
   ['TASK_RUNTIME_UNAVAILABLE', 502], ['CONTENT_REFUSED', 422], ['QUOTA_EXHAUSTED', 500],

@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto'
 import { DockStore } from './store.js'
 import { createAccountPool } from './account-pool.js'
 import { BrowserLoginManager, AuthError, type BrowserLoginOptions } from './auth.js'
-import { CheckinRequestError, DoubaoClient, WorkRequestError, WorkRiskDiagnosticError, WorkTimeoutError, formatWorkRequestError, formatWorkRiskDiagnostics, formatWorkTimeoutError } from './doubao/client.js'
+import { CheckinRequestError, DoubaoClient, WorkCooldownError, WorkRequestError, WorkRiskDiagnosticError, WorkTimeoutError, formatWorkRequestError, formatWorkRiskDiagnostics, formatWorkTimeoutError } from './doubao/client.js'
 import { checkinWithBrowser, getCheckinStatusWithBrowser } from './doubao/browser-checkin.js'
+import { resumeAccountScheduler, retireAccountScheduler } from './doubao/request-scheduler.js'
+import { acquireAccountGeneration } from './doubao/generation-queue.js'
 import { ACCOUNT_BACKUP_FORMAT, ACCOUNT_IMPORT_MAX_BYTES, InputError, object, text, validateAccountBackup, validateModels } from './validation.js'
 import type { Account, AccountBackup, ActivityItem, ActivityMetadata, CheckinCheck, CheckinStatus, Health, ModelConfig, QuotaSummary, SessionIdentity, VerifiedAccountImport } from './types.js'
 export const VERSION='0.4.0'
@@ -11,7 +13,7 @@ export const ROUTE_PREFIX='/plugins/dsh-doubao-dock'
 export const CHECKIN_TIMEZONE='Asia/Shanghai'
 export const ACCOUNT_CHECK_INTERVAL_MS=24*60*60*1000
 export function checkinDate(now=Date.now()):string{return new Date(now+8*60*60*1000).toISOString().slice(0,10)}
-const CHECKIN_MANUAL_REVIEW_CODES=new Set(['SESSION_EXPIRED','RISK_CONTROL','IDENTITY_INCOMPLETE','IDENTITY_UNCONFIRMED','ACCOUNT_CHANGED','CHECKIN_UNCONFIRMED','CHECKIN_REWARD_FAILED','CHECKIN_PAGE_CHANGED','CHECKIN_BUTTON_UNCONFIRMED','BROWSER_PROTOCOL','BROWSER_CLOSED','BROWSER_CLEANUP_FAILED'])
+const CHECKIN_MANUAL_REVIEW_CODES=new Set(['SESSION_EXPIRED','RISK_CONTROL','REQUEST_RESTRICTED','IDENTITY_INCOMPLETE','IDENTITY_UNCONFIRMED','ACCOUNT_CHANGED','CHECKIN_UNCONFIRMED','CHECKIN_REWARD_FAILED','CHECKIN_PAGE_CHANGED','CHECKIN_BUTTON_UNCONFIRMED','BROWSER_PROTOCOL','BROWSER_CLOSED','BROWSER_CLEANUP_FAILED'])
 function autoCheckinDue(previous:CheckinStatus|undefined,now=Date.now(),observation?:CheckinCheck):boolean{
   if(observation?.date===checkinDate(now)&&(observation.status==='already'||observation.status==='unavailable'))return false
   if(!previous||previous.date!==checkinDate(now))return true
@@ -25,9 +27,15 @@ export function publicError(error:unknown):{status:number;error:string;code:stri
   if(error instanceof WorkRequestError)return{status:error.status??400,error:formatWorkRequestError(error),code:error.code}
   if(error instanceof WorkRiskDiagnosticError)return{status:error.status??429,error:`${error.message} ${formatWorkRiskDiagnostics(error)}`,code:error.code}
   if(error instanceof WorkTimeoutError)return{status:504,error:formatWorkTimeoutError(error),code:'TIMEOUT'}
+  if(error instanceof WorkCooldownError)return{status:429,error:new WorkCooldownError(error.retryAfterMs??120000).message,code:'REQUEST_COOLDOWN'}
   const e=error as {status?:number;code?:string|number;name?:string}
+  if(e?.code==='REQUEST_COOLDOWN')return{status:429,error:'该账号请求正在冷却，请稍后手动再试；本轮未发送或重放模型请求。',code:'REQUEST_COOLDOWN'}
+  if(e?.code==='REQUEST_QUEUE_UNAVAILABLE')return{status:503,error:'该账号请求队列暂不可用，请稍后再试。',code:'REQUEST_QUEUE_UNAVAILABLE'}
+  if(e?.code==='ACCOUNT_CHANGED')return{status:409,error:'账号已移除或会话已更新，请重新发起请求。',code:'ACCOUNT_CHANGED'}
   if(e?.status===401||(e?.status===403&&e?.code==='AUTH')||['SESSION_EXPIRED','NOT_LOGGED_IN','UNAUTHORIZED','AUTH_EXPIRED'].includes(String(e?.code)))return{status:401,error:'豆包未接受当前登录会话，请重新登录并完成页面验证。',code:'SESSION_EXPIRED'}
-  if(['RISK_CONTROL','RISK_CHALLENGE','710022004'].includes(String(e?.code)))return{status:429,error:'豆包要求验证或暂时限制了请求。请重新登录，并在豆包页面手动完成验证后再试。',code:'RISK_CONTROL'}
+  if(['RISK_CONTROL','RISK_CHALLENGE'].includes(String(e?.code)))return{status:429,error:'豆包未接受本次请求的安全校验。官方客户端正常时应核对插件请求环境；仅在官方页面实际出现验证时手动处理。',code:'RISK_CONTROL'}
+  if(['REQUEST_RESTRICTED','710022004'].includes(String(e?.code)))return{status:429,error:'豆包暂时限制了本次请求，具体原因尚未确认。请核对原登录会话与官方页面状态；若页面出现人机验证，请手动完成。',code:'REQUEST_RESTRICTED'}
+  if(e?.code==='REQUEST_RATE_LIMITED')return{status:429,error:'豆包暂时限制了本次请求频率，请降低并发并稍后重试。',code:'REQUEST_RATE_LIMITED'}
   if(e?.status===429||['RATE_LIMITED','ACCOUNT_RATE_LIMITED','QUOTA_EXHAUSTED','QUOTA_EXCEEDED'].includes(String(e?.code)))return{status:429,error:'豆包工作额度不足或请求受限，请在豆包官方页面查看额度，或稍后重试。',code:'RATE_LIMITED'}
   if(e?.code==='IDENTITY_INCOMPLETE')return{status:400,error:'会话缺少同次登录的工作请求参数。请重新登录，在打开的豆包窗口切到「工作」并手动发送一条消息。',code:'IDENTITY_INCOMPLETE'}
   if(e?.code==='CHECKIN_REWARD_FAILED')return{status:502,error:'豆包已记录今日签到，但奖励发放失败，请在豆包官方页面查看。',code:'CHECKIN_REWARD_FAILED'}
@@ -88,6 +96,7 @@ export class DockService {
       if(this.disposed)throw new HttpError(409,'插件已停用，请重新启用后登录。','DISPOSED')
       if(this.accountImportPending)throw new HttpError(409,'账号导入进行中，请稍后再登录。','IMPORT_BUSY')
       const saved=this.store.saveSession(secret,identity,this.pendingLabel,this.sessionSource),account=this.store.account(saved.id)
+      resumeAccountScheduler(saved.id)
       this.accountPool.clear()
       this.record('account.login','success',{category:'account',source:'manual',...this.accountActivity(account)});this.notify()
       if(account)this.checkAddedAccount(account)
@@ -107,8 +116,9 @@ export class DockService {
   }
   getAccount=():Account|undefined=>this.store.account()
   getModels=():ModelConfig[]=>this.store.snapshot().models
+  isAccountCurrent=(account:Account):boolean=>!this.disposed&&this.sameSession(account)
   bindAccountPool=(signal?:AbortSignal)=>this.accountPool.bind(signal)
-  private client(account:Account):DoubaoClient{return this.options.createClient?.(account)??new DoubaoClient({session:account.session})}
+  private client(account:Account):DoubaoClient{return this.options.createClient?.(account)??new DoubaoClient({session:account.session,accountId:account.id})}
   private requireAccount():Account{const account=this.getAccount();if(!account)throw new HttpError(400,'请先登录豆包工作账号。','NO_ACCOUNT');return account}
   private record(action:string,status:'success'|'error',metadata:ActivityMetadata={}){if(this.disposed)return;try{this.store.activity(action,status,{outcome:status,...metadata})}catch{/* Never replace a completed operation with a logging failure. */}}
   private accountActivity(account:Pick<Account,'id'|'label'>|undefined):ActivityMetadata{return account?{accountId:account.id,accountLabel:account.label}:{}}
@@ -180,7 +190,7 @@ export class DockService {
       if(this.disposed)throw new HttpError(409,'插件已停用，未导入账号。','DISPOSED')
       if(['starting','waiting'].includes(this.login.status().state))throw new HttpError(409,'登录状态已变化，未导入账号，请完成或取消登录后重试。','LOGIN_BUSY')
       const committed=this.store.importAccounts(verified.filter((entry):entry is VerifiedAccountImport=>Boolean(entry)))
-      for(const id of committed.changedSessionIds){this.checkinPending.get(id)?.controller.abort();this.accountCheckPending.get(id)?.controller.abort()}
+      for(const id of committed.changedSessionIds){resumeAccountScheduler(id);this.checkinPending.get(id)?.controller.abort();this.accountCheckPending.get(id)?.controller.abort()}
       if(committed.added||committed.updated){this.accountPool.clear();this.notify()}
       const importedIds=new Set(verified.flatMap(entry=>entry?[entry.identity.userId]:[]))
       for(const account of this.store.snapshot().accounts)if(importedIds.has(account.identity?.userId??''))this.checkAddedAccount(account)
@@ -461,7 +471,7 @@ export class DockService {
         this.record('account.switchsettings','success',{category:'account',source:'manual',detail:enabled?'已开启自动选择，参与账号 '+ids.length+' 个。':'已关闭账号自动选择。'});return this.state()
       }
       case'/accounts/activate':{const id=text(value.id,'账号 ID'),account=this.store.account(id);if(!account)throw new InputError('账号不存在');this.store.mutate(d=>{d.activeAccountId=id});this.accountPool.clear(id);this.record('account.activate','success',{category:'account',source:'manual',...this.accountActivity(account)});this.notify();return{ok:true}}
-      case'/accounts/remove':{const id=text(value.id,'账号 ID'),account=this.store.account(id);if(!account)throw new InputError('账号不存在');this.store.mutate(d=>{d.accounts=d.accounts.filter(a=>a.id!==id);delete d.health[id];delete d.quota[id];delete d.checkins[id];delete d.checkinChecks[id];d.accountPoolIds=d.accountPoolIds.filter(member=>member!==id);if(!d.accountPoolIds.length)d.autoSwitch=false;if(d.activeAccountId===id)d.activeAccountId=d.accounts[0]?.id??null});this.accountPool.clear(id);this.accountAuthFailures.delete(id);this.checkinPending.get(id)?.controller.abort();this.accountCheckPending.get(id)?.controller.abort();this.record('account.remove','success',{category:'account',source:'manual',...this.accountActivity(account)});this.notify();return{ok:true}}
+      case'/accounts/remove':{const id=text(value.id,'账号 ID'),account=this.store.account(id);if(!account)throw new InputError('账号不存在');this.store.mutate(d=>{d.accounts=d.accounts.filter(a=>a.id!==id);delete d.health[id];delete d.quota[id];delete d.checkins[id];delete d.checkinChecks[id];d.accountPoolIds=d.accountPoolIds.filter(member=>member!==id);if(!d.accountPoolIds.length)d.autoSwitch=false;if(d.activeAccountId===id)d.activeAccountId=d.accounts[0]?.id??null});retireAccountScheduler(id);this.accountPool.clear(id);this.accountAuthFailures.delete(id);this.checkinPending.get(id)?.controller.abort();this.accountCheckPending.get(id)?.controller.abort();this.record('account.remove','success',{category:'account',source:'manual',...this.accountActivity(account)});this.notify();return{ok:true}}
       case'/accounts/check':{if(value.automatic!==undefined&&typeof value.automatic!=='boolean')throw new InputError('自动检查标记必须为布尔值');const automatic=value.automatic===true;if(value.id!==undefined){const id=text(value.id,'账号 ID'),a=this.store.account(id);if(!a)throw new InputError('账号不存在');return{ok:true,id,health:await this.checkAccount(a,automatic),checkinCheck:this.store.snapshot().checkinChecks[id]}}const accounts=this.store.snapshot().accounts;if(!accounts.length)throw new InputError('请先登录豆包账号');const checks=[];for(const a of accounts)checks.push({id:a.id,health:await this.checkAccount(a,automatic),checkinCheck:this.store.snapshot().checkinChecks[a.id]});return{ok:true,checks}}
       case'/quota/refresh':{const account=this.getAccount();try{const result=await this.currentQuota(true);this.record('quota.refresh','success',{category:'quota',source:'manual',...this.accountActivity(account)});return result}catch(error){this.recordError('quota.refresh',error,{category:'quota',source:'manual',...this.accountActivity(account)});throw error}}
       case'/quotas/refresh':return this.refreshAllQuotas()
@@ -481,7 +491,20 @@ export class DockService {
       }
       case'/models/save':{const models=validateModels(value.models);this.store.mutate(d=>{d.models=models});this.record('models.save','success',{category:'model',source:'manual',detail:'已保存模型配置，启用 '+models.filter(model=>model.enabled).length+' 个模型。'});this.notify();return{ok:true}}
       case'/models/discover':{const account=this.getAccount();try{return await this.refreshModels()}catch(error){this.recordError('models.discover',error,{category:'model',source:'manual',...this.accountActivity(account)});throw error}}
-      case'/models/test':{const id=text(value.id,'模型 ID',256),model=this.getModels().find(m=>m.id===id);if(!model)throw new InputError('请先保存该模型配置，再测试');const account=this.getAccount(),metadata:ActivityMetadata={category:'model',source:'manual',...this.accountActivity(account),modelName:model.name};try{const result=await this.client(account??this.requireAccount()).testModel(model);this.record('models.test','success',{...metadata,durationMs:result.latencyMs});return{ok:true,...result}}catch(error){this.recordError('models.test',error,{...metadata,followup:'model'});throw error}}
+      case'/models/test':{
+        const id=text(value.id,'模型 ID',256),model=this.getModels().find(m=>m.id===id)
+        if(!model)throw new InputError('请先保存该模型配置，再测试')
+        const account=this.requireAccount(),metadata:ActivityMetadata={category:'model',source:'manual',...this.accountActivity(account),modelName:model.name}
+        let release:(()=>void)|undefined
+        try{
+          const lease=acquireAccountGeneration(account.id)
+          release=typeof lease==='function'?lease:await lease
+          if(!this.isAccountCurrent(account))throw new HttpError(409,'账号已移除或会话已更新，请重新发起请求。','ACCOUNT_CHANGED')
+          const result=await this.client(account).testModel(model)
+          this.record('models.test','success',{...metadata,durationMs:result.latencyMs});return{ok:true,...result}
+        }catch(error){this.recordError('models.test',error,{...metadata,followup:'model'});throw error}
+        finally{release?.()}
+      }
       case'/activities/clear':{this.store.mutate(d=>{d.activities=[]});return{ok:true}}
       default:throw new HttpError(404,'接口不存在。','NOT_FOUND')
     }

@@ -152,7 +152,7 @@ test.each(['first-thread', 'existing-cursor'] as const)('cancellation accompanyi
   const failed = await collect(adapter.stream({ ...base, signal: controller.signal }))
   assert.deepEqual(failed, [{ type: 'finish', reason: { kind: 'aborted', failure: { message: '请求已取消。', code: 'ABORTED' } } }])
   const expectedId = scenario === 'first-thread' ? 'accepted-before-cancel' : 'existing-thread'
-  assert.deepEqual(conversations.get(base.sessionId!, account), { conversationId: expectedId, sectionId: 'new-section', messageIndex: 9 })
+  assert.deepEqual(conversations.get(base.sessionId!, account), { conversationId: expectedId, sectionId: 'new-section', messageIndex: 9, requestMode: 'task' })
   await collect(adapter.stream(base))
   assert.equal(calls[1].options.conversation?.conversationId, expectedId)
   assert.equal(calls[1].options.conversation?.sectionId, 'new-section')
@@ -183,7 +183,7 @@ test('a store shared by remounted adapters resumes the committed thread', async 
   assert.equal(remounted.calls[0].prompt, '[user] after reload')
 })
 
-test.each(['session-title', 'without-session'] as const)('%s calls never read or write an ordinary conversation binding', async purpose => {
+test.each(['session-title', 'compaction', 'without-session'] as const)('%s calls never read or write an ordinary conversation binding', async purpose => {
   const forbidden: ConversationStore = { get: () => { throw new Error('unexpected store read') }, set: () => { throw new Error('unexpected store write') } }
   const { adapter, calls } = setup(undefined, forbidden)
   const chunks = await collect(adapter.stream({ ...base, ...(purpose === 'without-session' ? { sessionId: undefined } : { purpose }) }))
@@ -192,7 +192,24 @@ test.each(['session-title', 'without-session'] as const)('%s calls never read or
   else assert.equal(calls[0].options.conversation, undefined)
 })
 
-test.each(['compaction', 'unknown-helper'])('%s reuses the Host cloud conversation and invalidates its ordinary prefix', async purpose => {
+test('compaction uses an isolated chat request and leaves the ordinary cloud binding intact', async () => {
+  const { adapter, calls, conversations } = setup()
+  const first = await collect(adapter.stream(base))
+  const saved = conversations.get(base.sessionId!, account)
+  const checkpoint = await collect(adapter.stream({ ...base, purpose: 'compaction', messages: [...base.messages!, assistant(first), { role: 'user', content: 'Summarize the completed work.' }] }))
+  assert.deepEqual(checkpoint.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+  assert.equal(calls[1].options.requestMode, 'chat')
+  assert.equal(calls[1].options.conversation, undefined)
+  assert.equal(calls[1].options.clearContext, undefined)
+  assert.deepEqual(conversations.get(base.sessionId!, account), saved)
+  await collect(adapter.stream({ ...base, messages: [...base.messages!, assistant(first), { role: 'user', content: 'Continue reviewing src/nested.' }] }))
+  assert.equal(calls[2].options.conversation?.conversationId, 'cloud-0')
+  assert.equal(calls[2].options.clearContext, false)
+  assert.equal(calls[2].prompt, '[user] Continue reviewing src/nested.')
+})
+
+test('an unknown helper reuses the Host cloud conversation and invalidates its ordinary prefix', async () => {
+  const purpose = 'unknown-helper'
   const { adapter, calls, conversations } = setup()
   const first = await collect(adapter.stream(base))
   const checkpoint = await collect(adapter.stream({ ...base, purpose, messages: [...base.messages!, assistant(first), { role: 'user', content: 'Summarize the completed work.' }] }))

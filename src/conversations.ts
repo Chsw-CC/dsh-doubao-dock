@@ -7,6 +7,8 @@ import type { Account } from './types.js'
 
 export interface WorkConversation {
   conversationId: string
+  /** Local protocol selection; never inferred from an upstream payload. */
+  requestMode?: 'chat' | 'task'
   sectionId?: string
   messageIndex?: number
   localConversationId?: string
@@ -52,8 +54,12 @@ function threadId(value: unknown, allowZero = true): string {
 
 function conversation(value: unknown): WorkConversation {
   const row = object(value)
-  exactKeys(row, ['conversationId', 'sectionId', 'messageIndex', 'localConversationId', 'context'])
+  exactKeys(row, ['conversationId', 'requestMode', 'sectionId', 'messageIndex', 'localConversationId', 'context'])
   const result: WorkConversation = { conversationId: threadId(row.conversationId, false) }
+  if (row.requestMode !== undefined) {
+    if (row.requestMode !== 'chat' && row.requestMode !== 'task') throw new Error(INVALID_BINDING)
+    result.requestMode = row.requestMode
+  }
   if (row.sectionId !== undefined) result.sectionId = threadId(row.sectionId)
   if (row.localConversationId !== undefined) result.localConversationId = threadId(row.localConversationId)
   if (row.messageIndex !== undefined) {

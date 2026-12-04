@@ -2,6 +2,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { Account, ModelConfig } from './types.js'
 import { DoubaoClient, DoubaoError } from './doubao/client.js'
+import { acquireAccountGeneration } from './doubao/generation-queue.js'
+import { getAccountScheduler } from './doubao/request-scheduler.js'
+export { ACCOUNT_GENERATION_QUEUE_LIMIT } from './doubao/generation-queue.js'
 import { buildToolContract, parseToolCalls, type InboundTool, type EmulatedToolCall } from './doubao/tools.js'
 import { LlmAdapterBase } from './protocol/host.js'
 import { MemoryConversationStore, type ConversationStore, type WorkConversation } from './conversations.js'
@@ -30,6 +33,8 @@ export interface AccountPoolBinding {
 export interface AdapterDeps {
   getAccount: () => Account | undefined
   getModels: () => ModelConfig[]
+  /** Validate the bound account without changing the request-scoped selection. */
+  isAccountCurrent?: (account: Account) => boolean
   bindAccountPool?: (signal?: AbortSignal) => AccountPoolBinding
   getSelectionRevision?: () => number
   /** Select a different account only for an explicit failure before upstream progress. */
@@ -183,11 +188,11 @@ export class DoubaoAdapter extends LlmAdapterBase {
     return this.run(options, configured ? structuredClone(configured) : undefined)
   }
   private client(account: Account): DoubaoClient {
-    const signature = `${account.id}:${createHash('sha256').update(JSON.stringify(account.session)).digest('hex')}`
+    const signature = `${account.id}:${getAccountScheduler(account.id).epoch}:${createHash('sha256').update(JSON.stringify(account.session)).digest('hex')}`
     const old = this.clients.get(signature)
     if (old) return old
     this.clients.clear()
-    const client = this.deps.createClient?.(account) ?? new DoubaoClient({ session: account.session })
+    const client = this.deps.createClient?.(account) ?? new DoubaoClient({ session: account.session, accountId: account.id })
     this.clients.set(signature, client)
     return client
   }
@@ -267,6 +272,7 @@ export class DoubaoAdapter extends LlmAdapterBase {
   }
   private async *runAttempt(options: GenerateOptions, model: ModelConfig | undefined, current: Account | undefined, progress: () => void, onFailure: (error: unknown) => void): AsyncGenerator<HostChunk> {
     let releaseConversation: (() => void) | undefined
+    let releaseAccount: (() => void) | undefined
     let nextIndex = 0
     let textBlock: { index: number; text: string } | undefined
     let reasoningBlock: { index: number; text: string } | undefined
@@ -284,13 +290,32 @@ export class DoubaoAdapter extends LlmAdapterBase {
       options.signal?.throwIfAborted()
       if (!current) throw new DoubaoError('请先在豆包驿站登录豆包账号。', 'MISSING_CREDENTIAL', 401)
       if (!model || model.mode !== 'work') throw new DoubaoError('请选择已配置的豆包工作模型。', 'UNKNOWN_MODEL', 422)
-      const client = this.client(structuredClone(current))
       const compaction = options.purpose === 'compaction'
       const tools: InboundTool[] = model.tools && !compaction ? (options.tools ?? []).map(tool => ({ type: 'function', function: {
         name: tool.name, description: tool.description ?? '', parameters: typeof tool.parameters === 'object' && tool.parameters !== null ? tool.parameters as Record<string, unknown> : { type: 'object', properties: {} },
       } })) : []
-      const sessionId = options.sessionId || undefined
+      const sessionId = compaction ? undefined : options.sessionId || undefined
+      if (sessionId) {
+        const key = JSON.stringify([sessionId, current.id, current.identity?.userId ?? null])
+        if (this.activeConversations.has(key)) throw new DoubaoError('当前会话已有进行中的豆包请求，请等待该请求结束。', 'CONVERSATION_BUSY', 409)
+        this.activeConversations.add(key)
+        releaseConversation = () => { this.activeConversations.delete(key) }
+      }
+      // Lock the Host conversation before waiting, so a duplicate is rejected
+      // immediately. Read its cursor only after the preceding account job settles.
+      const accountLease = acquireAccountGeneration(current.id, options.signal)
+      releaseAccount = typeof accountLease === 'function' ? accountLease : await accountLease
+      options.signal?.throwIfAborted()
+      if (this.deps.isAccountCurrent && !this.deps.isAccountCurrent(current)) throw new DoubaoError('账号已移除或会话已更新，请重新发起请求。', 'ACCOUNT_CHANGED', 409, undefined, true)
+      const client = this.client(structuredClone(current))
       let conversation: WorkConversation | undefined = sessionId ? this.conversations.get(sessionId, current) : undefined
+      // Old bindings were created only through the native task protocol. Keep
+      // that protocol while resuming them; new text-only threads need no sandbox.
+      const requestMode: 'chat' | 'task' = !compaction && conversation && conversation.requestMode === undefined
+        ? 'task' : tools.length ? 'task' : 'chat'
+      // A protocol change starts a new upstream thread with the full Harness
+      // history. An old cursor or suffix is not valid in the other protocol.
+      if (conversation && (conversation.requestMode ?? 'task') !== requestMode) conversation = undefined
       const messages = projectMessages(options.messages ?? [], options.signal)
       const context = {
         systemHash: semanticHash({ system: options.system ?? '', model: { id: model.id, modelItemKey: model.modelItemKey, mode: model.mode } }),
@@ -304,15 +329,11 @@ export class DoubaoAdapter extends LlmAdapterBase {
         && previous.messageHashes.every((hash, index) => context.messageHashes[index] === hash)
       const prompt = incremental ? messages.slice(previous.messageHashes.length).map(message => message.text).join('\n\n') : buildWorkPrompt(options, tools)
       if (sessionId) {
-        const key = JSON.stringify([sessionId, current.id, current.identity?.userId ?? null])
-        if (this.activeConversations.has(key)) throw new DoubaoError('当前会话已有进行中的豆包请求，请等待该请求结束。', 'CONVERSATION_BUSY', 409)
-        this.activeConversations.add(key)
-        releaseConversation = () => { this.activeConversations.delete(key) }
         // A failed or cancelled attempt may have changed the cloud thread even without a new ACK.
         if (conversation) {
           const { context: _oldContext, ...cursor } = conversation
-          conversation = cursor
-          this.conversations.set(sessionId, current, cursor)
+          conversation = { ...cursor, requestMode }
+          this.conversations.set(sessionId, current, conversation)
         }
       }
       let pendingText = ''
@@ -321,10 +342,10 @@ export class DoubaoAdapter extends LlmAdapterBase {
       let localCalls: EmulatedToolCall[] = []
       // Harness materializes the normal model default before invoking compaction.
       const reasoningEffort = compaction ? model.reasoningLevels?.[0]?.id ?? '3' : options.reasoningEffort ?? model.defaultReasoningEffort
-      for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort, requestKind: compaction ? 'compaction' : 'harness', declaredTools: tools, signal: options.signal, onProgress: progress, ...(conversation ? { conversation, clearContext: !incremental } : {}) })) {
+      for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort, requestMode, requestKind: compaction ? 'compaction' : 'harness', declaredTools: tools, signal: options.signal, onProgress: progress, ...(conversation ? { conversation, clearContext: !incremental } : {}) })) {
         if (sessionId && event.conversation) {
           const { context: _upstreamContext, ...cursor } = event.conversation
-          conversation = conversation?.conversationId === cursor.conversationId ? { ...conversation, ...cursor } : cursor
+          conversation = { ...(conversation?.conversationId === cursor.conversationId ? conversation : {}), ...cursor, requestMode }
           this.conversations.set(sessionId, current, conversation)
         }
         // An ACK can arrive with cancellation: retain its accepted thread before stopping output.
@@ -380,7 +401,7 @@ export class DoubaoAdapter extends LlmAdapterBase {
       onFailure(error)
       yield* closeText()
       yield this.failureChunk(error, options.signal)
-    } finally { releaseConversation?.() }
+    } finally { releaseConversation?.(); releaseAccount?.() }
   }
 }
 export function createDoubaoAdapter(deps: AdapterDeps): DoubaoAdapter { return new DoubaoAdapter(deps) }

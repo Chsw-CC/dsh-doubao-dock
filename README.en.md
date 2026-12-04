@@ -151,7 +151,7 @@ After saving, use **测试模型 (Test model)** to check one model, or **测试�
 
 ### Credits in a conversation
 
-The entry to the right of the message input shows the current account's credits. Open it to view balances across accounts, refresh all accounts, switch manually, or open settings. Promotional credits explicitly reported as expiring within the next **seven days** are shown separately. Unavailable balances appear as `—`.
+The entry to the right of the message input shows the current account's credits only when a model provided by Doubao Dock is selected. It stays hidden for other providers or when the model selection is unknown. Open it to view balances across accounts, refresh all accounts, switch manually, or open settings. Promotional credits explicitly reported as expiring within the next **seven days** are shown separately. Unavailable balances appear as `—`.
 
 This balance belongs to your manually selected current account. With automatic switching enabled, a conversation may use a different pool member without changing that manual selection.
 
@@ -215,7 +215,9 @@ Automatic title requests explicitly marked by Harness produce a short title loca
 <details>
 <summary>What if a session expires, allowance runs out, or a model request fails?</summary>
 
-First check sign-in status, Work permissions, and allowance on the Accounts tab. If the session expires or verification is required, add the account again and complete sign-in or verification in the separate browser. If allowance runs out, switch manually, or enable automatic switching and select accounts with available allowance. Automatic switching does not replay responses already in progress or handle expired sessions and network errors. If the problem persists, check Diagnostics and include redacted information in your report.
+First check sign-in status, Work permissions, and allowance on the Accounts tab. Add the account again if the session expires; complete human verification manually if the official page actually presents it. Code `710022004` alone does not distinguish request frequency, device identity problems, and security verification. Check Diagnostics and the official page before repeatedly signing in again. If allowance runs out, switch manually, or enable automatic switching and select accounts with available allowance. Automatic switching does not replay responses already in progress or handle expired sessions, risk restrictions, and network errors. If the problem persists, check Diagnostics and include redacted information in your report.
+
+Model generations for one account, including model tests in Settings, run serially. Its HTTP APIs share a capacity-one token bucket that refills once per second. Text uses SSE; only native-task local commands retain empty ACK polls with a fresh random 1–3 second delay. New 429 or security-check refusals advance a 10-second, 30-second, then 120-second cooldown and reject existing queued requests; expiry never automatically replays them. Verification pauses are shared across clients for the account. Saving a verified login lifts the pause while retaining any cooldown. Removing an account or replacing its login invalidates old requests and queued work; late errors from the old session cannot pause the new login. Lower request volume does not prove that an existing upstream restriction has been removed.
 
 </details>
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test, vi } from 'vitest'
 import { conversationMetadata } from '../src/doubao/conversation-meta.js'
-import { DoubaoClient, WorkTimeoutError, formatWorkTimeoutError, type WorkStreamEvent } from '../src/doubao/client.js'
+import { DoubaoClient, WorkTimeoutError, formatWorkTimeoutError, workAckPollDelay, type WorkStreamEvent } from '../src/doubao/client.js'
 import { PATHS } from '../src/doubao/protocol.js'
 import { publicError } from '../src/service.js'
 import type { ModelConfig } from '../src/types.js'
@@ -56,7 +56,7 @@ test.each([false, true])('work continuation projects the bound cursor and clearC
     return new Response(frame('SSE_ACK', { ack_client_meta: { conversation_id: '123', section_id: 'section-1' } })
       + frame('FULL_MSG_NOTIFY', { message: { conversation_id: '123', section_id: 'section-1', index_in_conv: 3, content_block: [block('private prompt echo')] } })
       + frame('STREAM_MSG_NOTIFY', { meta: { conversation_id: '123', section_id: 'section-1', index_in_conv: 4 }, content: { content_block: [block('answer')] } })
-      + frame('SSE_REPLY_END', {}))
+      + frame('SSE_REPLY_END', { end_type: 3 }))
   } })
   const events = await collect(client.streamWorkChat('new tool result', { model, clearContext, conversation: { conversationId: '123', sectionId: 'section-1', messageIndex: 2 } }))
   assert.equal(requests, 1)
@@ -106,50 +106,61 @@ test('timeout diagnostics reject non-count values and render only fixed fields',
   assert.doesNotMatch(formatWorkTimeoutError(error), /private|NaN|Infinity/)
 })
 
-test('empty ACK polling backs off to one second and caller cancellation stops the wait', async () => {
+test('empty ACK polling waits a fresh one-to-three-second jitter and cancellation stops the wait', async () => {
   vi.useFakeTimers()
   try {
     const controller = new AbortController(), times: number[] = []
     const start = Date.now()
     let polling: () => void = () => {}
     const started = new Promise<void>(resolve => { polling = resolve })
-    const client = new DoubaoClient({ session, fetch: async (url, init) => {
+    const samples = [0, 0.5, 1]
+    const client = new DoubaoClient({ session, random: () => samples.shift() ?? 1, fetch: async (url, init) => {
       if (new URL(String(url)).pathname === PATHS.ack) { times.push(Date.now() - start); polling(); return Response.json({ code: 710010702 }) }
       return new Response(new ReadableStream<Uint8Array>({ start(stream) { init?.signal?.addEventListener('abort', () => stream.error(new DOMException('aborted', 'AbortError')), { once: true }) } }))
     } })
     const failed = assert.rejects(collect(client.streamWorkChat('private prompt', { model, signal: controller.signal })), { name: 'AbortError' })
     await started
-    await vi.advanceTimersByTimeAsync(2750)
-    assert.deepEqual(times, [0, 250, 750, 1750, 2750])
+    await vi.advanceTimersByTimeAsync(6000)
+    assert.deepEqual(times, [0, 1000, 3000, 6000])
     controller.abort()
     await failed
     await vi.advanceTimersByTimeAsync(5000)
-    assert.equal(times.length, 5)
+    assert.equal(times.length, 4)
   } finally { vi.useRealTimers() }
 })
 
-test('risk during backed-off ACK polling stops all requests and blocks later calls on the client', async () => {
+test('risk during jittered ACK polling stops all requests and blocks later calls on the client', async () => {
   vi.useFakeTimers()
   try {
     let polls = 0, requests = 0, sseAborted = false
     let polling: () => void = () => {}
     const started = new Promise<void>(resolve => { polling = resolve })
-    const client = new DoubaoClient({ session, fetch: async (url, init) => {
+    const client = new DoubaoClient({ session, random: () => 0, fetch: async (url, init) => {
       requests++
       if (new URL(String(url)).pathname === PATHS.ack) { polling(); return Response.json(++polls === 3 ? { code: 710022004 } : { code: 710010702 }) }
       return new Response(new ReadableStream<Uint8Array>({ start(stream) { init?.signal?.addEventListener('abort', () => { sseAborted = true; stream.error(new DOMException('aborted', 'AbortError')) }, { once: true }) } }))
     } })
-    const failed = assert.rejects(collect(client.streamWorkChat('private prompt', { model })), { code: 'RISK_CHALLENGE' })
+    const failed = assert.rejects(collect(client.streamWorkChat('private prompt', { model })), { code: 'REQUEST_RESTRICTED' })
     await started
-    await vi.advanceTimersByTimeAsync(750)
+    await vi.advanceTimersByTimeAsync(2000)
     await failed
     assert.equal(polls, 3)
     assert.equal(sseAborted, true)
     const before = requests
     await vi.advanceTimersByTimeAsync(5000)
-    await assert.rejects(collect(client.streamWorkChat('do not resend', { model })), { code: 'RISK_CHALLENGE' })
+    await assert.rejects(collect(client.streamWorkChat('do not resend', { model })), { code: 'REQUEST_RESTRICTED' })
     assert.equal(requests, before)
   } finally { vi.useRealTimers() }
+})
+
+test('ACK jitter stays within its bounds even for invalid injected random samples', () => {
+  for (const sample of [-1, 0, 0.5, 1, 2, Number.NaN, Infinity]) {
+    const delay = workAckPollDelay(() => sample)
+    assert.ok(Number.isInteger(delay) && delay >= 1000 && delay <= 3000)
+  }
+  assert.equal(workAckPollDelay(() => 0), 1000)
+  assert.equal(workAckPollDelay(() => 0.5), 2000)
+  assert.equal(workAckPollDelay(() => 1), 3000)
 })
 
 test('an unavailable native operation is rejected once and never starts another ACK cycle', async () => {

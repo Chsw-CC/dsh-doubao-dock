@@ -10,7 +10,7 @@ const session: DoubaoSessionSecret = { cookie: 'sessionid=private-session; msTok
 const model: ModelConfig = { id: 'seed-lite-7b', modelItemKey: 'seed-lite-7b', name: 'Lite', mode: 'work', source: 'fallback', enabled: true, contextWindow: 128000, maxTokens: 8192, images: false, reasoning: true, tools: true, thinking: 'enabled' }
 const frame = (event: string, data: unknown): string => `id: 1\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`
 const textBlock = (text: string, id = 'answer', parent = '', type = 10000): unknown => ({ block_type: type, block_id: id, parent_id: parent, content: { text_block: { text } } })
-const end = frame('SSE_REPLY_END', {})
+const end = frame('SSE_REPLY_END', { end_type: 3 })
 const collect = async (stream: AsyncIterable<WorkStreamEvent>): Promise<WorkStreamEvent[]> => { const out: WorkStreamEvent[] = []; for await (const event of stream) out.push(event); return out }
 const finishedAck = (): Response => Response.json({ code: 0, data: { msgs: [{ body: { agent_finished: {} } }] } })
 const path = (url: string | URL | Request): string => new URL(String(url)).pathname
@@ -171,9 +171,9 @@ test('check-in authentication, risk challenges and transport errors preserve saf
   for (const code of [710012001, 710022004]) {
     let requests = 0
     const client = new DoubaoClient({ session: checkinSession, fetch: async () => { requests++; return Response.json({ code, msg: 'private-session private-ms-token' }) } })
-    await assert.rejects(client.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === (code === 710012001 ? 'AUTH' : 'RISK_CHALLENGE') && !error.message.includes('private-session') && !error.message.includes('private-ms-token'))
+    await assert.rejects(client.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === (code === 710012001 ? 'AUTH' : 'REQUEST_RESTRICTED') && !error.message.includes('private-session') && !error.message.includes('private-ms-token'))
     if (code === 710022004) {
-      await assert.rejects(client.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === 'RISK_CHALLENGE')
+      await assert.rejects(client.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === 'REQUEST_RESTRICTED')
       assert.equal(requests, 1)
     }
   }
@@ -279,7 +279,7 @@ test('small invalid-parameter failures keep actionable diagnostics without claim
 })
 
 test.each([
-  [710012001, 'AUTH'], [710022004, 'RISK_CHALLENGE'], [710010702, 'TASK_RUNTIME_UNAVAILABLE'], [999999, 'UPSTREAM_ERROR'],
+  [710012001, 'AUTH'], [710022004, 'REQUEST_RESTRICTED'], [710010702, 'TASK_RUNTIME_UNAVAILABLE'], [999999, 'UPSTREAM_ERROR'],
 ] as const)('oversized prompts preserve unrelated failure %i as %s', async (code, expected) => {
   const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
     : new Response(frame('STREAM_ERROR', { error_code: code, error_msg: 'unrelated failure' })) })
@@ -344,7 +344,7 @@ test('socket close without SSE_REPLY_END is never a successful work response', a
   await assert.rejects(collect(client.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'STREAM_CLOSED')
 })
 
-test.each(['request', 'body'] as const)('SSE terminal drains a stalled idle ACK %s in one second and cleans the task directory', async stalled => {
+test.each(['request', 'body'] as const)('SSE terminal drains a stalled idle ACK %s within the bounded jitter window and cleans the task directory', async stalled => {
   vi.useFakeTimers()
   try {
     let ackAborted = false, runtimeRoot = ''
@@ -362,7 +362,7 @@ test.each(['request', 'body'] as const)('SSE terminal drains a stalled idle ACK 
     const stream = client.streamWorkChat('hi', { model })
     assert.equal((await stream.next()).value?.text, 'finished answer')
     const rest = collect(stream)
-    await vi.advanceTimersByTimeAsync(999)
+    await vi.advanceTimersByTimeAsync(4499)
     assert.equal(ackAborted, false)
     await vi.advanceTimersByTimeAsync(1)
     assert.deepEqual(await rest, [{ done: true }])
@@ -455,7 +455,7 @@ test.each(['before-terminal', 'after-terminal'] as const)('a slow metadata hands
 
 test.each([
   ['AUTH', () => new Response('', { status: 401 })],
-  ['RISK_CHALLENGE', () => Response.json({ code: 710022004, msg: 'risk' })],
+  ['REQUEST_RESTRICTED', () => Response.json({ code: 710022004, msg: 'risk' })],
   ['INVALID_RESPONSE', () => new Response('not JSON')],
 ] as const)('idle ACK drain never hides a concurrent %s response', async (code, response) => {
   vi.useFakeTimers()
@@ -469,9 +469,9 @@ test.each([
     const stream = client.streamWorkChat('hi', { model })
     assert.equal((await stream.next()).value?.text, 'answer')
     const failure = assert.rejects(collect(stream), (error: unknown) => error instanceof DoubaoError && error.code === code)
-    await vi.advanceTimersByTimeAsync(1000)
+    await vi.advanceTimersByTimeAsync(4500)
     await failure
-    if (code === 'RISK_CHALLENGE') {
+    if (code === 'REQUEST_RESTRICTED') {
       const before = requests
       await assert.rejects(client.getIdentity(), (error: unknown) => error instanceof DoubaoError && error.code === code)
       assert.equal(requests, before)
@@ -561,9 +561,9 @@ test('risk challenge stops automatic attempts and blocks later requests on the s
     requests++
     return path(url).endsWith('/ack') ? finishedAck() : new Response(frame('STREAM_ERROR', { error_code: 710022004, error_msg: 'risk' }))
   } })
-  await assert.rejects(collect(client.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'RISK_CHALLENGE')
+  await assert.rejects(collect(client.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'REQUEST_RESTRICTED')
   const first = requests
-  await assert.rejects(client.getIdentity(), (error: unknown) => error instanceof DoubaoError && error.code === 'RISK_CHALLENGE')
+  await assert.rejects(client.getIdentity(), (error: unknown) => error instanceof DoubaoError && error.code === 'REQUEST_RESTRICTED')
   assert.equal(requests, first)
 })
 
@@ -577,7 +577,7 @@ test('risk diagnostics compare only request shape and never retain prompt or ses
     conversation: { conversationId: 'cloud-thread-private' }, clearContext: true,
   })), (error: unknown) => {
     assert.ok(error instanceof WorkRiskDiagnosticError)
-    assert.equal(error.code, 'RISK_CHALLENGE')
+    assert.equal(error.code, 'REQUEST_RESTRICTED')
     assert.equal(error.diagnostics.kind, 'harness')
     assert.equal(error.diagnostics.promptBytes, Buffer.byteLength(privatePrompt, 'utf8'))
     assert.equal(error.diagnostics.toolCount, 1)
@@ -776,7 +776,7 @@ test.each([
 })
 
 test.each([
-  [710022004, 'RISK_CHALLENGE'], [710012001, 'AUTH'], [710010702, 'TASK_RUNTIME_UNAVAILABLE'],
+  [710022004, 'REQUEST_RESTRICTED'], [710012001, 'AUTH'], [710010702, 'TASK_RUNTIME_UNAVAILABLE'],
 ] as const)('known business failure %i takes priority over quota wording', async (code, expected) => {
   const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
     : new Response(frame('STREAM_ERROR', { error_code: code, error_msg: '当前账号积分不足' })) })
@@ -803,8 +803,8 @@ test('HTTP 429 JSON without a numeric code still needs explicit account evidence
   await assert.rejects(collect(explicit.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'QUOTA_EXHAUSTED')
   let requests = 0
   const risk = new DoubaoClient({ session, fetch: async () => { requests++; return Response.json({ error_code: 710022004, error_msg: '账号积分不足' }, { status: 429 }) } })
-  await assert.rejects(collect(risk.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'RISK_CHALLENGE')
-  await assert.rejects(risk.getIdentity(), (error: unknown) => error instanceof DoubaoError && error.code === 'RISK_CHALLENGE')
+  await assert.rejects(collect(risk.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'REQUEST_RESTRICTED')
+  await assert.rejects(risk.getIdentity(), (error: unknown) => error instanceof DoubaoError && error.code === 'REQUEST_RESTRICTED')
   assert.equal(requests, 1)
 })
 

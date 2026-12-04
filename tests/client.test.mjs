@@ -404,7 +404,7 @@ test('confirmed automatic check-in preferences broadcast fresh balances to the m
     state.accounts[0].quota.available = 77
     state.accounts[1].quota.available = 99
     return structuredClone(state)
-  }, null, (ui) => ({ type: 'div', props: { children: [ui.SettingsPage(), ui.ComposerAccountChip({})] } }))
+  }, null, (ui) => ({ type: 'div', props: { children: [ui.SettingsPage(), ui.ComposerAccountChip({ useProjection: () => ({ next: { provider: 'doubao' } }) })] } }))
   onTestFinished(() => app.unmount()); await app.flush()
   const trigger = () => app.find((node) => node.props?.['aria-haspopup'] === 'dialog')
   assert.match(app.textOf(trigger()), /积分 20/)
@@ -1564,6 +1564,80 @@ test('account changes discard slow quota results from the prior account', async 
   app.unmount()
 })
 
+test.each([
+  { name: 'missing projection hook', props: {}, visible: false },
+  { name: 'undefined projection', projection: undefined, visible: false },
+  { name: 'null projection', projection: null, visible: false },
+  { name: 'no selected model', projection: {}, visible: false },
+  { name: 'selection without a provider', projection: { next: {}, lastUsed: { provider: 'doubao' } }, visible: false },
+  { name: 'null provider', projection: { next: { provider: null } }, visible: false },
+  { name: 'empty provider', projection: { next: { provider: '' } }, visible: false },
+  { name: 'another provider despite a previous Doubao selection', projection: { next: { provider: 'deepseek', model: 'GLM-5.3' }, lastUsed: { provider: 'doubao' } }, visible: false },
+  { name: 'Doubao selection despite a previous other provider', projection: { next: { provider: 'doubao', model: 'GLM-5.3' }, lastUsed: { provider: 'deepseek' } }, visible: true },
+  { name: 'previous Doubao selection with no next model', projection: { lastUsed: { provider: 'doubao' } }, visible: true },
+  { name: 'previous Doubao selection with a null next model', projection: { next: null, lastUsed: { provider: 'doubao' } }, visible: true },
+  { name: 'previous selection without a provider', projection: { lastUsed: {} }, visible: false },
+])('composer credits follow the model provider for $name', async ({ props, projection, visible }) => {
+  const app = pageHarness(async (path) => {
+    assert.equal(path, '/state')
+    return workState()
+  }, null, (ui) => ui.ComposerAccountChip(props || { useProjection: (key) => { assert.equal(key, 'modelSelection'); return projection } }))
+  onTestFinished(() => app.unmount())
+  await app.flush()
+  assert.equal(Boolean(app.find((node) => node.props?.className === 'dbd-chip-trigger')), visible)
+  assert.equal(app.requests.length, visible ? 1 : 0)
+  assert.equal(app.timers.size, visible ? 1 : 0)
+})
+
+test('composer selection changes close the popover, stop polling and ignore stale quota responses after returning', async () => {
+  const state = manualCheckinState()
+  let provider = 'deepseek', deferQuota = false, finishOldQuota, oldSignal
+  const app = pageHarness(async (path, options) => {
+    if (path === '/state') return structuredClone(state)
+    assert.equal(path, '/quota')
+    if (deferQuota) {
+      oldSignal = options.signal
+      return new Promise((resolve) => { finishOldQuota = resolve })
+    }
+    return { accountId: 'a', quota: structuredClone(state.accounts[0].quota) }
+  }, null, (ui) => ui.ComposerAccountChip({ useProjection: () => ({ next: { provider } }) }))
+  onTestFinished(() => app.unmount())
+  const trigger = () => app.find((node) => node.props?.className === 'dbd-chip-trigger')
+  const popover = () => app.find((node) => node.props?.className === 'dbd-credit-pop')
+  await app.flush()
+  assert.equal(trigger(), undefined)
+  assert.equal(app.requests.length, 0)
+  assert.equal(app.timers.size, 0)
+
+  provider = 'doubao'; app.rerender(); await app.flush()
+  assert.match(app.textOf(trigger()), /积分 20/)
+  trigger().props.onClick(); await app.flush()
+  assert.ok(popover())
+  deferQuota = true
+  const poll = [...app.timers.values()].find((timer) => timer.ms === 60_000)
+  poll.fn(); await app.flush()
+  assert.equal(typeof finishOldQuota, 'function')
+  provider = 'deepseek'; app.rerender(); await app.flush()
+  assert.equal(trigger(), undefined)
+  assert.equal(popover(), undefined)
+  assert.equal(app.timers.size, 0)
+  assert.equal(oldSignal.aborted, true)
+  const readsBeforeReturn = app.requests.length
+  await app.flush()
+  assert.equal(app.requests.length, readsBeforeReturn)
+
+  state.accounts[0].quota.available = 55; deferQuota = false
+  provider = 'doubao'; app.rerender(); await app.flush()
+  assert.match(app.textOf(trigger()), /积分 55/)
+  assert.equal(trigger().props['aria-expanded'], false)
+  assert.equal(popover(), undefined)
+  assert.equal(app.timers.size, 1)
+  assert.equal(app.requests.length, readsBeforeReturn + 2)
+  finishOldQuota({ accountId: 'a', quota: { available: 999999 } }); await app.flush()
+  assert.match(app.textOf(trigger()), /积分 55/)
+  assert.doesNotMatch(app.text, /999,999/)
+})
+
 test('composer credit popover shows account balances, expiring points, refresh and account switching', async () => {
   let state = { ...workState(), accounts: [
     { id: 'a', label: '主账号', quota: { available: 13810.93, expiringSoon: 30.22, updatedAt: '2026-11-28T10:00:00.000Z' } },
@@ -1576,7 +1650,7 @@ test('composer credit popover shows account balances, expiring points, refresh a
     if (path === '/quotas/refresh') { refreshCount++; return { ...structuredClone(state), errors: {} } }
     if (path === '/accounts/activate') { state.activeAccountId = JSON.parse(options.body).id; return { ok: true } }
     throw new Error(path)
-  }, null, (ui) => ui.ComposerAccountChip({ openSettings: () => { openedSettings++ } }))
+  }, null, (ui) => ui.ComposerAccountChip({ useProjection: () => ({ next: { provider: 'doubao' } }), openSettings: () => { openedSettings++ } }))
   await app.flush()
   assert.match(app.text, /积分 13,810\.93/)
   app.find((node) => node.props?.['aria-haspopup'] === 'dialog').props.onClick()
@@ -1964,7 +2038,7 @@ test('composer keeps refresh, switching and settings while exposing no check-in 
     if (path === '/quotas/refresh') { state.accounts[0].quota.available = 33; return { ...structuredClone(state), errors: {} } }
     if (path === '/accounts/activate') { state.activeAccountId = JSON.parse(options.body).id; return { ok: true } }
     throw new Error(path)
-  }, null, (ui) => ui.ComposerAccountChip({ openSettings: () => { openedSettings++ } }))
+  }, null, (ui) => ui.ComposerAccountChip({ useProjection: () => ({ next: { provider: 'doubao' } }), openSettings: () => { openedSettings++ } }))
   onTestFinished(() => app.unmount())
   await app.flush()
   app.find((node) => node.props?.['aria-haspopup'] === 'dialog').props.onClick(); await app.flush()

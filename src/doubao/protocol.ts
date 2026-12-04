@@ -154,8 +154,10 @@ export function parseQuota(payload: unknown): QuotaSummary {
   }
 }
 
+export type WorkRequestMode = 'chat' | 'task'
 export interface WorkBodyOptions {
   model: ModelConfig
+  requestMode?: WorkRequestMode
   reasoningEffort?: string
   conversation?: WorkConversation
   clearContext?: boolean
@@ -177,7 +179,7 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
     ?? levels.at(-1)
   const effort = selected?.level ?? 5
   const localMessageId = randomUUID()
-  const taskParam = {
+  const taskParam = options.requestMode === 'chat' ? undefined : {
     thread_local_message_id: [localMessageId],
     client_option: {
       shared_folder_path: [options.runtimeRoot], enable_sandbox: true,
@@ -211,8 +213,9 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
       } : {}),
       regen_query_id: [], edit_query_id: [], regen_instruction: '', no_replace_for_regen: false,
       message_from: 0, shared_app_name: '', shared_app_id: '',
-      sse_recv_event_options: { support_chunk_delta: true }, support_lazy_fetch_stream: true,
-      is_ai_playground: false, is_old_user: true, general_task_param: taskParam,
+      sse_recv_event_options: { support_chunk_delta: true }, support_lazy_fetch_stream: taskParam !== undefined,
+      is_ai_playground: false, is_old_user: true,
+      ...(taskParam ? { general_task_param: taskParam } : { conversation_mode: 2 }),
       recovery_option: { is_recovery: false, req_create_time_sec: Math.floor(Date.now() / 1000), append_sse_event_scene: 0 },
       message_storage_type: 0, related_deleted_message_ids: {}, connector_info_list: [],
       model_config: {
@@ -220,7 +223,7 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
         model_extra_params: { input_token_limit: '256k', ...(modelItemKey === 'seed-lite-7b' ? { reasoning_effort: ({ 3: 'low', 4: 'mid', 5: 'high' } as Record<number, string>)[effort] ?? String(effort) } : {}) },
       },
       aggregate_params: {
-        mention_skill_list: '[]', mention_plugin_list: '[]', mention_ext: '[{}]', conversation_mode: conversation ? '' : '2',
+        mention_skill_list: '[]', mention_plugin_list: '[]', mention_ext: '[{}]', conversation_mode: conversation && taskParam ? '' : '2',
         mode_id: '3', model_item_key: modelItemKey, agent_mode: '1', reasoning_effort: String(effort), provider_id: '',
       },
     },
@@ -233,7 +236,7 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
     user_context: [],
     ext: {
       agent_mode: '1', use_deep_think: String(model.reasoning && model.thinking !== 'disabled' ? 10001 : 0), sub_conv_firstmet_type: '1',
-      general_task_param: JSON.stringify(taskParam), collection_id: '', is_finish: '1',
+      ...(taskParam ? { general_task_param: JSON.stringify(taskParam) } : {}), collection_id: '', is_finish: '1',
       ...(!conversation ? { conversation_init_option: JSON.stringify({ need_ack_conversation: true }) } : {}),
       commerce_credit_config_enable: '0',
     },

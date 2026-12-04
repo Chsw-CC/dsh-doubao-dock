@@ -75,6 +75,16 @@ test('file bindings survive reload with private permissions and never include cr
   assert.equal(new FileConversationStore(directory).get('session-one', account)?.messageIndex, 5)
 })
 
+test('request modes survive memory and file reload without rewriting legacy bindings', () => {
+  const directory = scratch(), file = new FileConversationStore(directory)
+  for (const requestMode of ['chat', 'task'] as const) file.set(requestMode, account, { ...value, requestMode })
+  file.set('legacy', account, value)
+  const restored = new FileConversationStore(directory)
+  for (const requestMode of ['chat', 'task'] as const) assert.deepEqual(restored.get(requestMode, account), { ...value, requestMode })
+  assert.deepEqual(restored.get('legacy', account), value)
+  assert.ok(!Object.hasOwn(restored.get('legacy', account)!, 'requestMode'))
+})
+
 test.each([
   { conversationId: '' }, { conversationId: '0' }, { conversationId: ' private-cookie ' }, { conversationId: 'line\nbreak' },
   { conversationId: 'x'.repeat(257) }, { conversationId: 123 }, { conversationId: 'valid', sectionId: '' },
@@ -82,6 +92,7 @@ test.each([
   { conversationId: 'valid', messageIndex: 1.5 }, { conversationId: 'valid', messageIndex: Number.POSITIVE_INFINITY },
   { conversationId: 'valid', messageIndex: Number.NaN }, { conversationId: 'valid', messageIndex: Number.MAX_SAFE_INTEGER + 1 },
   { conversationId: 'valid', cookie: 'private-cookie' },
+  ...['unknown', '', 'CHAT', false, null, 1].map(requestMode => ({ conversationId: 'valid', requestMode })),
   { conversationId: 'valid', context: { ...context, systemHash: 'not-a-hash' } },
   { conversationId: 'valid', context: { ...context, toolsHash: 'f'.repeat(63) } },
   { conversationId: 'valid', context: { ...context, messageHashes: [123] } },
@@ -111,6 +122,7 @@ test.each([
   JSON.stringify({ version: 1, bindings: {} }),
   JSON.stringify({ version: 1, bindings: [{ sessionId: 'session', accountId: account.id, conversation: { conversationId: '0' } }] }),
   JSON.stringify({ version: 1, bindings: [{ sessionId: 'session', accountId: account.id, userId: 123, conversation: { conversationId: 'valid' } }] }),
+  JSON.stringify({ version: 1, bindings: [{ sessionId: 'session', accountId: account.id, conversation: { conversationId: 'valid', requestMode: 'unknown' } }] }),
   JSON.stringify({ version: 1, bindings: Array(2).fill({ sessionId: 'session', accountId: account.id, conversation: { conversationId: 'valid' } }) }),
 ])('damaged or unsupported binding files stop loading and remain untouched: %#', contents => {
   const directory = scratch(), file = join(directory, 'conversation-bindings.json')

@@ -1068,7 +1068,7 @@ window.__ModuleLoader__.load({
       const projection = typeof props?.useProjection === 'function' ? props.useProjection('modelSelection') : undefined
       const selected = projection?.next ?? projection?.lastUsed
       const selectedProvider = typeof selected?.provider === 'string' ? selected.provider : undefined
-      const ownsSelection = selectedProvider === undefined || selectedProvider === 'doubao'
+      const ownsSelection = selectedProvider === 'doubao'
       const load = useCallback(async (refresh = false) => {
         const current = ++sequence.current
         loadController.current?.abort()

@@ -100,7 +100,7 @@ test('global error cooldown lasts sixty seconds, skips blocked preferred account
 
 test('abort, risk, generic 429, transport, context and permission errors never trigger routing or cooldown',t=>{
  const{accounts}=setup(t,2),[a]=accounts,snapshot={accounts,activeAccountId:a.id,autoSwitch:true,accountPoolIds:accounts.map(a=>a.id)},pool=createAccountPool({snapshot:()=>snapshot})
- for(const error of [new Error('quota exceeded'),...['RATE_LIMITED','QUOTA','AUTH','RISK_CHALLENGE','CONTENT_REFUSED','SERVER','TRANSPORT','TIMEOUT','CONTEXT_WINDOW_EXCEEDED','UNKNOWN_MODEL'].map(code=>new DoubaoError('测试',code,429))]){const binding=pool.bind();assert.equal(binding.resolve()?.id,a.id);assert.equal(binding.next(error),undefined);assert.equal(pool.bind().resolve()?.id,a.id)}
+ for(const error of [new Error('quota exceeded'),...['RATE_LIMITED','QUOTA','AUTH','RISK_CHALLENGE','REQUEST_RESTRICTED','REQUEST_RATE_LIMITED','CONTENT_REFUSED','SERVER','TRANSPORT','TIMEOUT','CONTEXT_WINDOW_EXCEEDED','UNKNOWN_MODEL'].map(code=>new DoubaoError('测试',code,429))]){const binding=pool.bind();assert.equal(binding.resolve()?.id,a.id);assert.equal(binding.next(error),undefined);assert.equal(pool.bind().resolve()?.id,a.id)}
  const controller=new AbortController(),binding=pool.bind(controller.signal);assert.equal(binding.resolve()?.id,a.id);controller.abort();assert.equal(binding.next(quota()),undefined);binding.recordFailure(quota());assert.equal(pool.bind().resolve()?.id,a.id)
 })
 

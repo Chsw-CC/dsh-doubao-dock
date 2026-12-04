@@ -7,8 +7,10 @@ const identifier = (value: unknown): string | undefined => typeof value === 'str
 export function conversationMetadata(current: WorkConversation | undefined, payload: unknown): WorkConversation | undefined {
   const value = record(payload)
   if (!value) return current
+  const mode = current?.requestMode === 'chat' || current?.requestMode === 'task' ? { requestMode: current.requestMode } : {}
   let next = current ? {
     conversationId: current.conversationId,
+    ...mode,
     ...(current.sectionId !== undefined ? { sectionId: current.sectionId } : {}),
     ...(current.messageIndex !== undefined ? { messageIndex: current.messageIndex } : {}),
     ...(current.localConversationId !== undefined ? { localConversationId: current.localConversationId } : {}),
@@ -16,7 +18,7 @@ export function conversationMetadata(current: WorkConversation | undefined, payl
   for (const row of [record(value.ack_client_meta), record(value.message), record(value.meta)]) {
     if (!row) continue
     const id = identifier(row.conversation_id)
-    if (id && id !== '0' && id !== next?.conversationId) next = { conversationId: id }
+    if (id && id !== '0' && id !== next?.conversationId) next = { conversationId: id, ...mode }
     if (!next || (id && id !== next.conversationId)) continue
     const index = typeof row.index_in_conv === 'string' && /^\d+$/u.test(row.index_in_conv) ? Number(row.index_in_conv) : row.index_in_conv
     const validIndex = typeof index === 'number' && Number.isSafeInteger(index) && index >= 0
