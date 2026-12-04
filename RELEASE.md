@@ -46,6 +46,8 @@ https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/main/market-index.j
 
 ## 给维护者
 
+`dsh-doubao-dock@0.4.1` 已于 2026-12-04 发布到 npm 与 GitHub Releases，主要修复会话续接、请求频控、原生工具交接及上下文压缩，并减少自动标题和普通对话的额外请求。发布工作流已通过，GitHub Release 提供安装包与 `SHA256SUMS`，插件索引按 npm 的真实发布时间同步指向 0.4.1。
+
 `dsh-doubao-dock@0.4.0` 已于 2026-12-03 发布到 npm 与 GitHub Releases，新增默认关闭的自动签到和包含逐账号结果的活动记录，并调整每日登录检查缓存、签到取消与恢复、额度缓存恢复。发布工作流已通过，GitHub Release 提供安装包与 `SHA256SUMS`，插件索引按 npm 的真实发布时间同步指向 0.4.0。
 
 `dsh-doubao-dock@0.3.2` 已于 2026-12-03 发布到 npm 与 GitHub Releases，修复签到页面的跳转恢复和启动阶段对短暂中间页的等待。
