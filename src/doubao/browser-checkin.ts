@@ -176,10 +176,12 @@ async function runCheckinBrowser(options: BrowserCheckinOptions, readOnly: boole
           if (!networkId) { failure = unconfirmed(); launchTask(call('Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' }).then(() => {})); return }
           try { options.onClaimSubmitted?.() }
           catch {
+            if (signal.aborted) return
             failure = fail('CHECKIN_PERSIST_FAILED', '无法保存签到提交状态，已停止本次领取，请检查本机配置后重试。')
             launchTask(call('Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' }).then(() => {}))
             return
           }
+          if (signal.aborted) return
           forwarded++; claimNetworkId = networkId
           launchTask(call('Fetch.continueRequest', { requestId: params.requestId }).then(() => {}))
         } else {

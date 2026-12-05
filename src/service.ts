@@ -13,8 +13,10 @@ export const ROUTE_PREFIX='/plugins/dsh-doubao-dock'
 export const CHECKIN_TIMEZONE='Asia/Shanghai'
 export const ACCOUNT_CHECK_INTERVAL_MS=24*60*60*1000
 export function checkinDate(now=Date.now()):string{return new Date(now+8*60*60*1000).toISOString().slice(0,10)}
+function autoCheckinStarted(now=Date.now()):boolean{return new Date(now+8*60*60*1000).getUTCHours()>=9}
 const CHECKIN_MANUAL_REVIEW_CODES=new Set(['SESSION_EXPIRED','RISK_CONTROL','REQUEST_RESTRICTED','IDENTITY_INCOMPLETE','IDENTITY_UNCONFIRMED','ACCOUNT_CHANGED','CHECKIN_UNCONFIRMED','CHECKIN_REWARD_FAILED','CHECKIN_PAGE_CHANGED','CHECKIN_BUTTON_UNCONFIRMED','BROWSER_PROTOCOL','BROWSER_CLOSED','BROWSER_CLEANUP_FAILED'])
 function autoCheckinDue(previous:CheckinStatus|undefined,now=Date.now(),observation?:CheckinCheck):boolean{
+  if(!autoCheckinStarted(now))return false
   if(observation?.date===checkinDate(now)&&(observation.status==='already'||observation.status==='unavailable'))return false
   if(!previous||previous.date!==checkinDate(now))return true
   return previous.status==='error'&&!CHECKIN_MANUAL_REVIEW_CODES.has(previous.code??'')&&(previous.attempts??1)<3&&now-Date.parse(previous.checkedAt)>=60*60*1000
@@ -250,6 +252,10 @@ export class DockService {
     if(this.disposed)throw new HttpError(409,'插件已停用。','DISPOSED')
     if(!this.sameSession(account))throw new HttpError(409,'账号已移除或会话已更新，请重试。','ACCOUNT_CHANGED')
   }
+  private assertAutoCheckinReady(account:Account):void{
+    const pending=this.checkinPending.get(account.id)
+    if(pending?.source==='auto'&&(!autoCheckinStarted()||!this.store.snapshot('autoCheckin').autoCheckin||this.accountImportPending||['starting','waiting'].includes(this.login.status().state))){pending.controller.abort();pending.controller.signal.throwIfAborted()}
+  }
   private assertCheckinEnabled():void{if(!this.checkinEnabled)throw new HttpError(403,'签到功能尚未完成真实账号验证，暂时停用。','CHECKIN_DISABLED')}
   private async checkinAccount(account:Account,source:'manual'|'auto'):Promise<CheckinStatus>{
     this.assertCheckinEnabled()
@@ -286,18 +292,25 @@ export class DockService {
       await previous
       signal.throwIfAborted()
       this.assertCheckinSession(account)
-      const pending=this.checkinPending.get(account.id)
-      if(pending?.source==='auto'&&(!this.store.snapshot('autoCheckin').autoCheckin||this.accountImportPending||['starting','waiting'].includes(this.login.status().state))){pending.controller.abort();signal.throwIfAborted()}
+      this.assertAutoCheckinReady(account)
       return await(this.options.checkinBrowser??checkinWithBrowser)({session:account.session,expectedUserId:account.identity?.userId,directory:this.store.directory,signal,onClaimSubmitted})
     }finally{release()}
   }
   private async performCheckin(account:Account,date:string,previous:CheckinStatus|undefined,signal:AbortSignal):Promise<CheckinStatus>{
-    const attempts=previous?.date===date?(previous.attempts??1)+1:1
+    let attempts=previous?.date===date?(previous.attempts??1)+1:1
     try{
       const simulated=this.checkinClientForTests||(this.options.preview===true&&typeof this.options.createClient==='function')
       const result=simulated?await this.client(account).checkin(signal):await this.performBrowserCheckin(account,signal,()=>{
         signal.throwIfAborted()
         this.assertCheckinSession(account)
+        // Loading can cross midnight; recheck the current source just before release.
+        this.assertAutoCheckinReady(account)
+        const claimDate=checkinDate()
+        if(claimDate!==date){
+          date=claimDate
+          const current=this.store.snapshot('checkins').checkins[account.id]
+          attempts=current?.date===date?(current.attempts??1)+1:1
+        }
         // Persist before forwarding the claim so shutdown cannot erase an uncertain result.
         this.store.mutate(d=>{d.checkins[account.id]={date,checkedAt:new Date().toISOString(),status:'error',code:'CHECKIN_UNCONFIRMED',message:'签到请求即将提交，尚未确认领取及奖励结果。请先在豆包官方页面核对，勿重复提交。',attempts}})
       })
@@ -353,7 +366,7 @@ export class DockService {
     this.recordCheckinResults(accounts,recorded,source)
     return completed
   }
-  /** Run at startup, after login/enabling, and once per minute while the plugin lives. */
+  /** Check at startup, after login/enabling and each minute; run from 09:00 Beijing time. */
   async runAutoCheckin():Promise<void>{
     if(this.disposed||!this.store.snapshot('autoCheckin').autoCheckin||this.accountImportPending||['starting','waiting'].includes(this.login.status().state))return
     if(this.autoCheckinRun)return this.autoCheckinRun

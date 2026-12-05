@@ -334,7 +334,7 @@ test('automatic check-in defaults off for old state responses and exposes its ex
   assert.equal(control.props['aria-checked'], false)
   assert.equal(Boolean(control.props.disabled), false)
   assert.equal(control.props['aria-describedby'], 'dbd-auto-checkin-hint')
-  assert.match(app.text, /默认关闭.*立即补签.*插件运行期间.*北京时间每日.*全部账号.*自动跳过/)
+  assert.match(app.text, /默认关闭.*每天北京时间 09:00 起.*全部账号.*9 点后开启或启动插件.*自动跳过/)
   assert.equal(app.requests.some((call) => call.path.startsWith('/checkin')), false)
 })
 

@@ -28,6 +28,7 @@ interface FixtureOptions {
   cleanupError?: boolean
   closeOnClick?: boolean
   deferClaim?: boolean
+  captureEventErrors?: boolean
   abortOnClick?: AbortController
   abortOnClaim?: AbortController
   abortOnClose?: AbortController
@@ -45,9 +46,13 @@ interface FixtureOptions {
 function fixture(options: FixtureOptions = {}) {
   const commands: Array<{ method: string; params: Record<string, unknown>; sessionId?: string }> = []
   const bodies = new Map<string, string>()
+  const eventErrors: unknown[] = []
   let identities = 0, clicks = 0, allowed = 0, blocked = 0, closed = 0, browserClosed = false, count = 0, navigations = 0, wrongOriginChecks = 0, pageReadyChecks = 0
   const result = (value: unknown) => ({ result: { value } })
-  const emit = (method: string, params: Record<string, unknown>, pageSession = 'owned-page') => cdp.onEvent?.({ method, params, sessionId: pageSession })
+  const emit = (method: string, params: Record<string, unknown>, pageSession = 'owned-page') => {
+    try { cdp.onEvent?.({ method, params, sessionId: pageSession }) }
+    catch (error) { if (!options.captureEventErrors) throw error; eventErrors.push(error) }
+  }
   const response = (id: string, payload: unknown, status = 200, raw?: string) => {
     bodies.set(id, raw ?? JSON.stringify(payload))
     emit('Network.responseReceived', { requestId: id, response: { status } })
@@ -130,7 +135,7 @@ function fixture(options: FixtureOptions = {}) {
   const runtime: CheckinBrowserRuntime = { cdp, sessionId: 'owned-page', targetId: 'owned-target', isClosed: () => browserClosed, close: async () => { closed++; options.abortOnClose?.abort(); if (options.cleanupError) throw new Error('fixture-private cleanup path') } }
   const run = (extra: Partial<BrowserCheckinOptions> = {}) => checkinWithBrowser({ session, expectedUserId: 'fixture-user', directory: '/never-open-a-real-profile', timeoutMs: 1500, launch: async () => runtime, ...extra })
   const read = (extra: Partial<BrowserCheckinOptions> = {}) => getCheckinStatusWithBrowser({ session, expectedUserId: 'fixture-user', directory: '/never-open-a-real-profile', timeoutMs: 1500, launch: async () => runtime, ...extra })
-  return { run, read, commands, stats: () => ({ identities, clicks, allowed, blocked, closed }) }
+  return { run, read, commands, eventErrors, stats: () => ({ identities, clicks, allowed, blocked, closed }) }
 }
 function errorCode(code: string) { return (error: unknown) => error instanceof AuthError && error.code === code && !error.message.includes('fixture-private') && !error.message.includes('a_bogus') }
 
@@ -339,6 +344,20 @@ test('a failed submission barrier blocks the claim and never exposes the storage
   assert.equal(barriers, 1)
   assert.equal(f.stats().allowed, 0); assert.equal(f.stats().blocked, 1); assert.equal(f.stats().closed, 1)
   assert.equal(f.commands.some(command => command.method === 'Fetch.continueRequest'), false)
+})
+
+test.each([[false, false], [false, true], [true, false], [true, true]])('cancelling inside the submission barrier leaves the paused claim blocked without event errors (deferred: %s, throws: %s)', async (deferClaim, throwAfterAbort) => {
+  const controller = new AbortController(), f = fixture({ deferClaim, captureEventErrors: true })
+  let barriers = 0
+  await assert.rejects(f.run({ signal: controller.signal, onClaimSubmitted: () => {
+    barriers++
+    controller.abort()
+    if (throwAfterAbort) throw new Error('fixture-private cancellation detail')
+  } }), errorCode('ABORTED'))
+  assert.equal(barriers, 1)
+  assert.deepEqual(f.eventErrors, [], 'a CDP event must not throw after the parent signal is cancelled')
+  assert.equal(f.stats().clicks, 1); assert.equal(f.stats().allowed, 0); assert.equal(f.stats().closed, 1)
+  assert.equal(f.commands.some(command => command.method === 'Fetch.continueRequest' || command.method === 'Fetch.failRequest'), false, 'the cancelled run closes its paused request without dispatching another CDP command')
 })
 
 test('ambiguous visible buttons fail without any write', async () => {

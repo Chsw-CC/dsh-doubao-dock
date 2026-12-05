@@ -20,6 +20,10 @@ function deferred<T>() {
 async function flush() { for (let i = 0; i < 40; i++) await Promise.resolve() }
 async function until(check: () => boolean) { for (let i = 0; i < 100 && !check(); i++) await Promise.resolve(); assert.ok(check(), 'expected the offline operation to reach its next stage') }
 function fixture(t: TestContext, count = 2, options: { enabled?: boolean; perform?: (input: BrowserOptions) => Promise<BrowserResult>; createLogin?: ServiceOptions['createLogin'] } = {}) {
+  if (!vi.isFakeTimers()) {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-03T01:00:00Z') })
+    t.onTestFinished(() => { vi.useRealTimers() })
+  }
   const directory = mkdtempSync(join(tmpdir(), 'doubao-production-auto-')), store = new DockStore(directory)
   const accounts = Array.from({ length: count }, (_, index) => {
     const saved = store.saveSession({ ...session, cookie: `sessionid=offline-${index}` }, { userId: `offline-user-${index}` }, `账号 ${index}`, 'browser')
@@ -44,6 +48,161 @@ function fixture(t: TestContext, count = 2, options: { enabled?: boolean; perfor
   t.onTestFinished(async () => { await service.dispose(); rmSync(directory, { recursive: true, force: true }) })
   return { directory, store: service.store, accounts, calls, service, maxActive: () => maxActive, nodeClaims: () => nodeClaims }
 }
+
+test.for([false, true])('automation enabled before 09:00 Beijing time waits without consuming attempts (persisted: %s)', async (enabled, t) => {
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-04T17:36:26.538Z') })
+  t.onTestFinished(() => { vi.useRealTimers() })
+  const f = fixture(t, 2, { enabled })
+  if (!enabled) await f.service.dispatch('POST', '/checkin/settings', { enabled: true })
+  await f.service.runAutoCheckin()
+  assert.equal(f.calls.length, 0)
+  assert.deepEqual(f.store.snapshot().checkins, {})
+  assert.equal(f.store.snapshot().activities.some(activity => activity.action === 'checkin.auto'), false)
+  vi.setSystemTime(new Date('2026-12-05T00:00:00Z'))
+  await f.service.runAutoCheckin()
+  assert.equal(f.calls.length, 0, '08:00 must no longer trigger automatic check-in')
+  vi.setSystemTime(new Date('2026-12-05T00:59:59.999Z'))
+  await f.service.runAutoCheckin()
+  assert.equal(f.calls.length, 0, '08:59:59.999 is still outside the automatic window')
+  vi.setSystemTime(new Date('2026-12-05T01:00:00Z'))
+  await f.service.runAutoCheckin()
+  assert.equal(f.calls.length, 2, '09:00:00 permits all saved accounts')
+  await f.service.runAutoCheckin()
+  assert.equal(f.calls.length, 2, 'completed accounts are skipped for the rest of the Beijing day')
+})
+
+test('the background timer starts check-in at 09:00 Beijing time without opening settings', async t => {
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'], now: new Date('2026-12-05T00:59:00Z') })
+  t.onTestFinished(() => { vi.useRealTimers() })
+  const f = fixture(t, 1, { enabled: true })
+  await flush()
+  await vi.advanceTimersByTimeAsync(59_999)
+  assert.equal(f.calls.length, 0)
+  await vi.advanceTimersByTimeAsync(1)
+  await f.service.runAutoCheckin()
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.store.snapshot().checkins[f.accounts[0].id].date, '2026-12-05')
+})
+
+test('manual check-in before 09:00 remains available and automation skips those completed accounts', async t => {
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-05T00:59:59Z') })
+  t.onTestFinished(() => { vi.useRealTimers() })
+  const f = fixture(t, 2, { enabled: true })
+  await f.service.runAutoCheckin()
+  assert.equal(f.calls.length, 0)
+  await f.service.dispatch('POST', '/checkin', { id: f.accounts[0].id })
+  await f.service.dispatch('POST', '/checkin/all')
+  assert.equal(f.calls.length, 2)
+  vi.setSystemTime(new Date('2026-12-05T01:00:00Z'))
+  await f.service.runAutoCheckin()
+  assert.equal(f.calls.length, 2)
+})
+
+test('an automatic browser queued across midnight waits until the next 09:00 without consuming an attempt', async t => {
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-04T15:59:59Z') })
+  t.onTestFinished(() => { vi.useRealTimers() })
+  const gate = deferred<BrowserResult>()
+  const f = fixture(t, 2, { perform: input => { input.onClaimSubmitted!(); return gate.promise } })
+  const manual = f.service.dispatch('POST', '/checkin', { id: f.accounts[1].id })
+  await until(() => f.calls.length === 1)
+  await f.service.dispatch('POST', '/checkin/settings', { enabled: true })
+  const automatic = f.service.runAutoCheckin()
+  await flush()
+  vi.setSystemTime(new Date('2026-12-04T16:00:00Z'))
+  gate.resolve(success())
+  await Promise.all([manual, automatic])
+  assert.equal(f.calls.length, 1, 'the queued automatic browser must not launch after midnight')
+  assert.equal(f.store.snapshot().checkins[f.accounts[0].id], undefined)
+  vi.setSystemTime(new Date('2026-12-05T01:00:00Z'))
+  await f.service.runAutoCheckin()
+  assert.equal(f.calls.length, 3, 'both accounts can check in on the next day from 09:00')
+  assert.equal(f.store.snapshot().checkins[f.accounts[0].id].attempts, 1)
+  assert.equal(f.maxActive(), 1)
+})
+
+test.for(['2026-12-04T16:00:00Z', '2026-12-05T00:00:00Z', '2026-12-05T00:59:59.999Z'])('an active automatic browser cannot submit before 09:00 after midnight: %s', async (claimTime, t) => {
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-04T15:59:59Z') })
+  t.onTestFinished(() => { vi.useRealTimers() })
+  const gate = deferred<void>()
+  let claims = 0
+  const f = fixture(t, 1, { perform: async input => {
+    await gate.promise
+    input.onClaimSubmitted!()
+    claims++
+    return success()
+  } })
+  await f.service.dispatch('POST', '/checkin/settings', { enabled: true })
+  await until(() => f.calls.length === 1)
+  const automatic = f.service.runAutoCheckin()
+  vi.setSystemTime(new Date(claimTime))
+  gate.resolve()
+  await automatic
+  assert.equal(claims, 0, 'the pre-submit barrier must stop a browser that already launched')
+  assert.equal(f.calls[0].signal?.aborted, true)
+  assert.equal(f.store.snapshot().checkins[f.accounts[0].id], undefined, 'a blocked claim consumes no attempt or unconfirmed-result record')
+  assert.equal(new DockStore(f.directory).snapshot().checkins[f.accounts[0].id], undefined)
+  vi.setSystemTime(new Date('2026-12-05T01:00:00Z'))
+  await f.service.runAutoCheckin()
+  assert.equal(f.calls.length, 2)
+  assert.equal(claims, 1)
+  assert.equal(f.store.snapshot().checkins[f.accounts[0].id].date, '2026-12-05')
+  assert.equal(f.store.snapshot().checkins[f.accounts[0].id].attempts, 1)
+  await f.service.runAutoCheckin()
+  assert.equal(claims, 1)
+})
+
+test('a manual waiter can submit an active automatic browser after midnight and records the actual claim day', async t => {
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-04T15:59:59Z') })
+  t.onTestFinished(() => { vi.useRealTimers() })
+  const gate = deferred<void>()
+  let claims = 0
+  const f = fixture(t, 1, { perform: async input => {
+    await gate.promise
+    input.onClaimSubmitted!()
+    claims++
+    return success()
+  } })
+  f.store.mutate(data => { data.checkins[f.accounts[0].id] = { date: '2026-12-04', checkedAt: '2026-12-04T14:00:00Z', status: 'error', code: 'BROWSER_NAVIGATION_FAILED', attempts: 2 } })
+  await f.service.dispatch('POST', '/checkin/settings', { enabled: true })
+  await until(() => f.calls.length === 1)
+  const automatic = f.service.runAutoCheckin()
+  vi.setSystemTime(new Date('2026-12-04T16:00:00Z'))
+  const manual = f.service.dispatch('POST', '/checkin', { id: f.accounts[0].id })
+  await flush()
+  gate.resolve()
+  await Promise.all([automatic, manual])
+  assert.equal(f.calls.length, 1)
+  assert.equal(claims, 1)
+  assert.equal(f.calls[0].signal?.aborted, false, 'the explicit manual action removes the automatic time restriction')
+  const recorded = f.store.snapshot().checkins[f.accounts[0].id]
+  assert.equal(recorded.status, 'success')
+  assert.equal(recorded.date, '2026-12-05')
+  assert.equal(recorded.attempts, 1, 'the previous day\'s attempts must not carry over to the claim day')
+  assert.equal(new DockStore(f.directory).snapshot().checkins[f.accounts[0].id].date, '2026-12-05')
+  vi.setSystemTime(new Date('2026-12-05T01:00:00Z'))
+  await f.service.runAutoCheckin()
+  assert.equal(claims, 1, 'automation skips the claim already completed manually that day')
+})
+
+test('a claim submitted before midnight keeps its submission day when confirmation arrives after midnight', async t => {
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-04T15:59:59Z') })
+  t.onTestFinished(() => { vi.useRealTimers() })
+  const gate = deferred<BrowserResult>()
+  let claims = 0
+  const f = fixture(t, 1, { perform: input => { input.onClaimSubmitted!(); claims++; return gate.promise } })
+  await f.service.dispatch('POST', '/checkin/settings', { enabled: true })
+  await until(() => claims === 1)
+  const automatic = f.service.runAutoCheckin()
+  assert.equal(f.store.snapshot().checkins[f.accounts[0].id].date, '2026-12-04')
+  vi.setSystemTime(new Date('2026-12-04T16:00:00Z'))
+  gate.resolve(success())
+  await automatic
+  const recorded = f.store.snapshot().checkins[f.accounts[0].id]
+  assert.equal(recorded.status, 'success')
+  assert.equal(recorded.date, '2026-12-04', 'confirmation must not move an already submitted claim into the next day')
+  assert.equal(recorded.attempts, 1)
+  assert.equal(claims, 1)
+})
 
 test('production manual requests and automatic batches share one browser queue across accounts', async t => {
   const gates = Array.from({ length: 3 }, () => deferred<BrowserResult>())
@@ -229,7 +388,9 @@ test.for(['CHECKIN_UNCONFIRMED', 'CHECKIN_REWARD_FAILED', 'BROWSER_PROTOCOL', 'B
   for (let hour = 1; hour <= 4; hour++) { vi.setSystemTime(start + hour * 3_600_000); await f.service.runAutoCheckin() }
   assert.equal(f.calls.length, 1)
   vi.setSystemTime(new Date('2026-12-02T16:01:00Z')); await f.service.runAutoCheckin()
-  assert.equal(f.calls.length, 2, 'the next Beijing day permits a new activity-state check')
+  assert.equal(f.calls.length, 1, 'the next Beijing day still waits until 09:00')
+  vi.setSystemTime(new Date('2026-12-03T01:00:00Z')); await f.service.runAutoCheckin()
+  assert.equal(f.calls.length, 2, 'the next Beijing day permits a new activity-state check from 09:00')
 })
 
 test('persisted production automation waits for login completion and then runs without opening settings', async t => {

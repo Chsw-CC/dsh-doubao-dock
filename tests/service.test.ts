@@ -518,9 +518,15 @@ test('automatic check-in handles newly added accounts and skips completed accoun
  await service.runAutoCheckin();assert.deepEqual(calls,[first.id,second.id])
  vi.setSystemTime(new Date('2026-11-29T16:01:00Z').getTime())
  await service.runAutoCheckin()
+ assert.deepEqual(calls,[first.id,second.id],'the new Beijing day waits until 09:00')
+ vi.setSystemTime(new Date('2026-11-30T00:59:59.999Z').getTime())
+ await service.runAutoCheckin()
+ assert.deepEqual(calls,[first.id,second.id],'automatic check-in remains idle immediately before 09:00')
+ vi.setSystemTime(new Date('2026-11-30T01:00:00Z').getTime())
+ await service.runAutoCheckin()
  assert.deepEqual(calls,[first.id,second.id,first.id,second.id])
  store.mutate(d=>{d.autoCheckin=false})
- vi.setSystemTime(new Date('2026-11-30T16:01:00Z').getTime())
+ vi.setSystemTime(new Date('2026-12-01T01:00:00Z').getTime())
  await service.runAutoCheckin();assert.equal(calls.length,4)
 })
 
@@ -536,7 +542,11 @@ test('automatic check-in backs off failed requests and caps same-day retries',as
  assert.equal(calls.length,3,'only three attempts per account and Beijing day are allowed')
  assert.ok(!JSON.stringify(service.state()).includes('transient sensitive upstream'))
  vi.setSystemTime(new Date('2026-11-29T16:01:00Z').getTime());await service.runAutoCheckin()
- assert.equal(calls.length,4,'the next day receives a fresh attempt budget')
+ assert.equal(calls.length,3,'a fresh daily attempt budget is not used before 09:00')
+ vi.setSystemTime(new Date('2026-11-30T00:59:59.999Z').getTime());await service.runAutoCheckin()
+ assert.equal(calls.length,3,'retries also wait until the daily start time')
+ vi.setSystemTime(new Date('2026-11-30T01:00:00Z').getTime());await service.runAutoCheckin()
+ assert.equal(calls.length,4,'the next day receives a fresh attempt budget from 09:00')
 })
 
 test('expired credentials and risk-control errors are not retried automatically on the same day',async t=>{
@@ -552,6 +562,8 @@ test('expired credentials and risk-control errors are not retried automatically 
 })
 
 test('manual and automatic check-in share a pending request for the same account',async t=>{
+ vi.useFakeTimers({toFake:['Date'],now:new Date('2026-11-29T01:00:00Z')})
+ t.onTestFinished(()=>{vi.useRealTimers()})
  let finish:((value:{status:'success';reward:number})=>void)|undefined
  const{store,service,calls}=checkinSetup(t,()=>new Promise(resolve=>{finish=resolve}))
  const account=store.saveSession(session,{userId:'concurrent-checkin'},'并发签到','browser')
@@ -563,6 +575,8 @@ test('manual and automatic check-in share a pending request for the same account
 })
 
 test('accounts without an active check-in campaign are skipped rather than reported as rewarded',async t=>{
+ vi.useFakeTimers({toFake:['Date'],now:new Date('2026-11-29T01:00:00Z')})
+ t.onTestFinished(()=>{vi.useRealTimers()})
  const{store,service,calls}=checkinSetup(t,async()=>({status:'unavailable'}))
  const account=store.saveSession(session,{userId:'no-campaign-checkin'},'暂无活动','browser')
  store.mutate(d=>{d.autoCheckin=true})
@@ -605,6 +619,8 @@ test('removing an account deletes its check-in status and disposal prevents late
 })
 
 test('turning automatic check-in off cancels pending results and leaves queued accounts untouched',async t=>{
+ vi.useFakeTimers({toFake:['Date'],now:new Date('2026-11-29T01:00:00Z')})
+ t.onTestFinished(()=>{vi.useRealTimers()})
  const complete:Array<(value:{status:'success'})=>void>=[]
  const{store,service,calls}=checkinSetup(t,(_account,signal)=>new Promise((resolve,reject)=>{complete.push(resolve);signal?.addEventListener('abort',()=>reject(new DOMException('cancelled','AbortError')),{once:true})}))
  for(let i=0;i<9;i++)store.saveSession({...session,cookie:`sessionid=stop-checkin-${i}`},{userId:`stop-checkin-${i}`},`账号 ${i}`,'browser')
@@ -640,11 +656,15 @@ test('persisted automatic check-in starts without opening settings and its daily
  const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store:new DockStore(dir),checkinForTests:true,createClient:()=>({checkin:async()=>{calls++;return{status:'success'}},getQuota:async()=>({windows:[],updatedAt:new Date().toISOString()})})as unknown as DoubaoClient})
  t.onTestFinished(async()=>{await service.dispose();rmSync(dir,{recursive:true,force:true})})
  const flush=async()=>{for(let i=0;i<20;i++)await Promise.resolve()}
- await flush();assert.equal(calls,1,'restoring an enabled service immediately performs today’s check-in')
+ await flush();assert.equal(calls,1,'restoring an enabled service after 09:00 immediately performs today’s check-in')
  vi.setSystemTime(new Date('2026-11-29T16:01:00Z').getTime());vi.advanceTimersByTime(60_000)
- await flush();assert.equal(calls,2,'the timer notices the next Beijing day without a client request')
+ await flush();assert.equal(calls,1,'the timer does not check in immediately after Beijing midnight')
+ vi.setSystemTime(new Date('2026-11-30T00:58:00Z').getTime());vi.advanceTimersByTime(60_000)
+ await flush();assert.equal(calls,1,'the timer still waits at 08:59 Beijing time')
+ vi.setSystemTime(new Date('2026-11-30T00:59:00Z').getTime());vi.advanceTimersByTime(60_000)
+ await flush();assert.equal(calls,2,'the timer checks in from 09:00 without a client request')
  await service.dispose()
- vi.setSystemTime(new Date('2026-11-30T16:01:00Z').getTime());vi.advanceTimersByTime(60_000)
+ vi.setSystemTime(new Date('2026-12-01T01:00:00Z').getTime());vi.advanceTimersByTime(60_000)
  await flush();assert.equal(calls,2,'disposing the service removes its repeating timer')
 })
 
