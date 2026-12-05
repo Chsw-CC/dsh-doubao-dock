@@ -46,6 +46,8 @@ https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/main/market-index.j
 
 ## 给维护者
 
+`dsh-doubao-dock@0.4.3` 准备于 2026-12-05 发布，将自动签到开始时间调整为每天北京时间 09:00，并在领取前复查时间及跨日状态；手动签到不受影响。npm 与 GitHub Release 成功后再按真实发布时间更新插件索引。
+
 `dsh-doubao-dock@0.4.2` 已于 2026-12-04 发布到 npm 与 GitHub Releases，优化流式解析、会话存储、状态读取与前端格式化，修复响应读取、登录清理、停用后的操作及迟到响应等边界问题。发布工作流已通过，GitHub Release 提供安装包与 `SHA256SUMS`，插件索引按 npm 的真实发布时间同步指向 0.4.2。性能数据与验证范围见[工程审查记录](docs/AUDIT-2026-12-04.md)。
 
 `dsh-doubao-dock@0.4.1` 已于 2026-12-04 发布到 npm 与 GitHub Releases，主要修复会话续接、请求频控、原生工具交接及上下文压缩，并减少自动标题和普通对话的额外请求。发布工作流已通过，GitHub Release 提供安装包与 `SHA256SUMS`，插件索引按 npm 的真实发布时间同步指向 0.4.1。
