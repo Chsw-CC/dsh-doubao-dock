@@ -2,6 +2,7 @@ import { test } from 'vitest'
 import assert from 'node:assert/strict'
 import { buildWorkPrompt, createDoubaoAdapter, type HostChunk } from '../src/adapter.js'
 import { buildToolContract, parseToolCalls, taskWorkspaceOperationsToDshCalls } from '../src/doubao/tools.js'
+import { MemoryConversationStore } from '../src/conversations.js'
 import { DOUBAO_PROMPT_MAX_BYTES, DoubaoClient, DoubaoError, WorkRequestError, type WorkChatOptions, type WorkStreamEvent } from '../src/doubao/client.js'
 import type { Account, ModelConfig } from '../src/types.js'
 
@@ -160,6 +161,51 @@ test('oversized historical prompts report the Host overflow code with tool overh
   const last = chunks.at(-1)
   assert.ok(last?.type === 'finish' && last.reason.kind === 'error' && last.reason.failure?.code === 'CONTEXT_WINDOW_EXCEEDED')
   assert.match(last.reason.failure.message, /compact/)
+})
+
+test('a rejected 710020202 continuation is resent once as a fresh thread', async () => {
+  const conversations = new MemoryConversationStore()
+  conversations.set('session-1', account, { conversationId: 'old-thread', requestMode: 'chat' })
+  const seen: Array<WorkChatOptions> = []
+  let calls = 0
+  const fake = {
+    async *streamWorkChat(_prompt: string, options: WorkChatOptions): AsyncGenerator<WorkStreamEvent> {
+      seen.push(options); calls += 1
+      if (calls === 1) throw new WorkRequestError(new DoubaoError('common invalid param', 'UPSTREAM_ERROR', 502, 710020202), { promptBytes: 32, toolCount: 0 })
+      yield { conversation: { conversationId: 'new-thread', requestMode: 'chat' }, text: 'fresh answer' }
+      yield { done: true }
+    },
+  }
+  const adapter = createDoubaoAdapter({
+    getAccount: () => account, getModels: () => [model],
+    createClient: () => fake as unknown as DoubaoClient,
+    conversations,
+  })
+  const rows = await collect(adapter.stream({ model: model.id, sessionId: 'session-1', messages: [{ role: 'user', content: 'hello' }] }))
+  assert.equal(calls, 2)
+  assert.equal(seen[0]?.conversation?.conversationId, 'old-thread')
+  assert.equal(seen[1]?.conversation, undefined, 'the retry must start a fresh cloud thread')
+  assert.equal(conversations.get('session-1', account)?.conversationId, 'new-thread')
+  assert.equal(rows.some(row => row.type === 'text-delta' && row.text.includes('fresh answer')), true)
+  assert.deepEqual(rows.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+})
+
+test('710020202 never replays a continuation after visible output', async () => {
+  const conversations = new MemoryConversationStore()
+  conversations.set('session-2', account, { conversationId: 'old-thread', requestMode: 'chat' })
+  let calls = 0
+  const fake = {
+    async *streamWorkChat(): AsyncGenerator<WorkStreamEvent> {
+      calls += 1
+      yield { text: 'partial' }
+      throw new WorkRequestError(new DoubaoError('common invalid param', 'UPSTREAM_ERROR', 502, 710020202), { promptBytes: 32, toolCount: 0 })
+    },
+  }
+  const adapter = createDoubaoAdapter({ getAccount: () => account, getModels: () => [model], createClient: () => fake as unknown as DoubaoClient, conversations })
+  const rows = await collect(adapter.stream({ model: model.id, sessionId: 'session-2', messages: [{ role: 'user', content: 'hello' }] }))
+  assert.equal(calls, 1, 'streamed text must not be replayed')
+  assert.equal(rows.at(-1)?.type, 'finish')
+  assert.equal((rows.at(-1) as { reason?: { kind?: string } }).reason?.kind, 'error')
 })
 
 test('native work model metadata uses name and menu-specific effort order', async () => {

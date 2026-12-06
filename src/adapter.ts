@@ -1,7 +1,7 @@
 /** Native Harness adapter for the Doubao subscription account's Work mode. */
 import { createHash, randomUUID } from 'node:crypto'
 import type { Account, ModelConfig } from './types.js'
-import { DoubaoClient, DoubaoError } from './doubao/client.js'
+import { DOUBAO_PROMPT_MAX_BYTES, DoubaoClient, DoubaoError, WorkRequestError } from './doubao/client.js'
 import { acquireAccountGeneration } from './doubao/generation-queue.js'
 import { getAccountScheduler } from './doubao/request-scheduler.js'
 export { ACCOUNT_GENERATION_QUEUE_LIMIT } from './doubao/generation-queue.js'
@@ -323,11 +323,11 @@ export class DoubaoAdapter extends LlmAdapterBase {
         messageHashes: messages.map(message => message.hash),
       }
       const previous = conversation?.context
-      const incremental = !options.purpose && previous !== undefined && previous.messageHashes.length > 0
+      let incremental = !options.purpose && previous !== undefined && previous.messageHashes.length > 0
         && previous.systemHash === context.systemHash && previous.toolsHash === context.toolsHash
         && previous.messageHashes.length < context.messageHashes.length
         && previous.messageHashes.every((hash, index) => context.messageHashes[index] === hash)
-      const prompt = incremental ? messages.slice(previous.messageHashes.length).map(message => message.text).join('\n\n') : buildWorkPrompt(options, tools)
+      let prompt = incremental && previous ? messages.slice(previous.messageHashes.length).map(message => message.text).join('\n\n') : buildWorkPrompt(options, tools)
       if (sessionId) {
         // A failed or cancelled attempt may have changed the cloud thread even without a new ACK.
         if (conversation) {
@@ -340,36 +340,61 @@ export class DoubaoAdapter extends LlmAdapterBase {
       let fenceSeen = false
       let ended = false
       let localCalls: EmulatedToolCall[] = []
+      let retriedFresh = false
       // Harness materializes the normal model default before invoking compaction.
       const reasoningEffort = compaction ? model.reasoningLevels?.[0]?.id ?? '3' : options.reasoningEffort ?? model.defaultReasoningEffort
-      for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort, requestMode, requestKind: compaction ? 'compaction' : 'harness', declaredTools: tools, signal: options.signal, onProgress: progress, ...(conversation ? { conversation, clearContext: !incremental } : {}) })) {
-        if (sessionId && event.conversation) {
-          const { context: _upstreamContext, ...cursor } = event.conversation
-          conversation = { ...(conversation?.conversationId === cursor.conversationId ? conversation : {}), ...cursor, requestMode }
-          this.conversations.set(sessionId, current, conversation)
-        }
-        // An ACK can arrive with cancellation: retain its accepted thread before stopping output.
-        options.signal?.throwIfAborted()
-        if (event.text || event.reasoning || event.conversationId || event.toolCalls?.length || event.handoff || event.done) progress()
-        if (event.reasoning) {
-          if (!reasoningBlock) { reasoningBlock = { index: nextIndex++, text: '' }; yield { type: 'block-start', index: reasoningBlock.index, blockType: 'reasoning' } }
-          reasoningBlock.text += event.reasoning
-          yield { type: 'reasoning-delta', index: reasoningBlock.index, text: event.reasoning }
-        }
-        if (event.text) {
-          if (!tools.length) yield* emitText(event.text)
-          else {
-            pendingText += event.text
-            if (!fenceSeen) {
-              const fence = pendingText.indexOf('```')
-              if (fence >= 0) { yield* emitText(pendingText.slice(0, fence)); pendingText = pendingText.slice(fence); fenceSeen = true }
-              else if (pendingText.length > 2) { yield* emitText(pendingText.slice(0, -2)); pendingText = pendingText.slice(-2) }
+      for (;;) {
+        try {
+          for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort, requestMode, requestKind: compaction ? 'compaction' : 'harness', declaredTools: tools, signal: options.signal, onProgress: progress, ...(conversation ? { conversation, clearContext: !incremental } : {}) })) {
+            if (sessionId && event.conversation) {
+              const { context: _upstreamContext, ...cursor } = event.conversation
+              conversation = { ...(conversation?.conversationId === cursor.conversationId ? conversation : {}), ...cursor, requestMode }
+              this.conversations.set(sessionId, current, conversation)
             }
+            // An ACK can arrive with cancellation: retain its accepted thread before stopping output.
+            options.signal?.throwIfAborted()
+            if (event.text || event.reasoning || event.conversationId || event.toolCalls?.length || event.handoff || event.done) progress()
+            if (event.reasoning) {
+              if (!reasoningBlock) { reasoningBlock = { index: nextIndex++, text: '' }; yield { type: 'block-start', index: reasoningBlock.index, blockType: 'reasoning' } }
+              reasoningBlock.text += event.reasoning
+              yield { type: 'reasoning-delta', index: reasoningBlock.index, text: event.reasoning }
+            }
+            if (event.text) {
+              if (!tools.length) yield* emitText(event.text)
+              else {
+                pendingText += event.text
+                if (!fenceSeen) {
+                  const fence = pendingText.indexOf('```')
+                  if (fence >= 0) { yield* emitText(pendingText.slice(0, fence)); pendingText = pendingText.slice(fence); fenceSeen = true }
+                  else if (pendingText.length > 2) { yield* emitText(pendingText.slice(0, -2)); pendingText = pendingText.slice(-2) }
+                }
+              }
+            }
+            if (event.toolCalls) localCalls = event.toolCalls
+            if (event.handoff && event.toolCalls?.length) ended = true
+            if (event.done) ended = true
           }
+          break
+        } catch (error) {
+          // A stale continuation is rejected before any visible output. Drop the
+          // cursor and resend the full history once as a fresh thread: the user
+          // gets an answer instead of being told to /compact or start a new chat.
+          const retryable = !retriedFresh && sessionId !== undefined && conversation !== undefined
+            && error instanceof WorkRequestError && error.code === 'INVALID_REQUEST'
+            && error.upstreamCode === 710020202 && error.promptBytes <= DOUBAO_PROMPT_MAX_BYTES
+            && !textBlock && !reasoningBlock && !pendingText && !localCalls.length && !ended
+          if (!retryable) throw error
+          retriedFresh = true
+          this.conversations.forget(sessionId, current)
+          conversation = undefined
+          incremental = false
+          prompt = buildWorkPrompt(options, tools)
+          pendingText = ''
+          fenceSeen = false
+          ended = false
+          localCalls = []
+          nextIndex = 0
         }
-        if (event.toolCalls) localCalls = event.toolCalls
-        if (event.handoff && event.toolCalls?.length) ended = true
-        if (event.done) ended = true
       }
       if (!ended) throw new DoubaoError('工作响应未完成，未执行模型提出的工具调用。', 'STREAM_CLOSED', 502)
       const parsed = tools.length ? parseToolCalls(pendingText, tools, () => `doubao-${randomUUID()}`) : { text: '', calls: [], rejectedCalls: false }
