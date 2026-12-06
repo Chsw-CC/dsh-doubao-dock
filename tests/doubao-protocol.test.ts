@@ -33,6 +33,18 @@ test('creation and rich media frames share image identity and upgrade previews w
   assert.equal(images[0].taskId, 'generated-task')
 })
 
+test.each([false, true])('a later image frame coalesces separate task and key aliases without losing the best URL (reverse: %s)', reverse => {
+  const images: DoubaoImage[] = []
+  const partials = [
+    { id: 'generated-task', image: { image_preview: { url: 'https://fixture.invalid/preview.png' } } },
+    { image: { key: 'generated-key', image_ori_raw: { url: 'https://fixture.invalid/original.png', width: 2048, height: 2048 } } },
+  ]
+  for (const partial of reverse ? partials.reverse() : partials) collectImages(richMediaImage(partial), images)
+  assert.equal(images.length, 2, 'the partial frames do not yet share an identity')
+  collectImages(richMediaImage(generatedCreation('https://fixture.invalid/thumb.png', 'image_thumb')), images)
+  assert.deepEqual(images, [{ url: 'https://fixture.invalid/original.png', width: 2048, height: 2048, variant: 'image_ori_raw', taskId: 'generated-task', key: 'generated-key' }])
+})
+
 test('image collection excludes other rich media, input attachments and intermediate generation tools', () => {
   const creation = generatedCreation('https://fixture.invalid/hidden.png')
   const blocks = [
