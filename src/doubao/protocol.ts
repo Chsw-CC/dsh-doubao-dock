@@ -396,6 +396,17 @@ export function collectImages(node: unknown, out: DoubaoImage[] = [], depth = 0)
       mergeImage(out, image)
     }
   }
+  if (item.block_type === 10084) {
+    const media = record(record(item.content)?.rich_media_layout_block)?.media
+    if (Array.isArray(media)) for (const raw of media) {
+      const entry = record(raw)
+      // Final answer creations also arrive in rich media layouts. The hidden
+      // gen_image_block tool summary is not a delivered image result.
+      if (entry?.type !== 6) continue
+      const image = creationImage(entry.creation)
+      if (image) mergeImage(out, image)
+    }
+  }
   for (const child of Object.values(item)) if (child !== null && typeof child === 'object') collectImages(child, out, depth + 1)
   return out
 }

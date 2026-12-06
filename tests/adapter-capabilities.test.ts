@@ -4,6 +4,7 @@ import { createDoubaoAdapter, type GenerateOptions, type HostChunk } from '../sr
 import { MemoryConversationStore } from '../src/conversations.js'
 import { DOUBAO_PROMPT_MAX_BYTES, DoubaoClient, DoubaoError, WorkRequestError, type WorkChatOptions, type WorkStreamEvent } from '../src/doubao/client.js'
 import type { Account, ModelConfig } from '../src/types.js'
+import { richMediaImageBlock } from './fixtures/image-output.js'
 
 const session = { cookie: 'sessionid=capabilities-fixture', userAgent: 'Offline Review', referer: 'https://www.doubao.com/chat/', capturedAt: '2026-12-06T00:00:00.000Z' }
 const account: Account = { id: 'capabilities-account', label: 'Offline', session, source: 'manual', createdAt: session.capturedAt }
@@ -149,6 +150,25 @@ test('normal model image results remain visible instead of finishing with an emp
   const f = fixture(async function* () { yield { images: [{ url: 'https://fixture.invalid/image.png' }] }; yield { done: true } })
   const rows = await collect(f.adapter.stream({ model: model.id }))
   assert.match(textOf(rows), /fixture.invalid\/image.png/)
+})
+
+test.each([model, imageModel])('captured rich media results reach Harness once with the final original URL ($id)', async selected => {
+  const frame = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+  const client = new DoubaoClient({ session: { ...session, query: { aid: 'fixture-app', device_id: 'fixture-device' } }, bridge: false, desktopIdentity: false, fetch: async () => new Response(
+    frame('STREAM_CHUNK', { block_type: 10010, parent_id: 'thinking', content: { gen_image_block: {
+      summary: '已完成图片生成', images: [{ uri: 'https://fixture.invalid/tool-image.png', full_size_url: ['https://fixture.invalid/tool-image.png'] }],
+    } }, is_finish: true })
+    + frame('STREAM_CHUNK', { block_type: 10000, content: { text_block: { text: '已生成。\n\n' } } })
+    + frame('STREAM_CHUNK', richMediaImageBlock)
+    + frame('STREAM_CHUNK', richMediaImageBlock)
+    + frame('SSE_REPLY_END', { end_type: 3 }),
+  ) })
+  const adapter = createDoubaoAdapter({ getAccount: () => account, getModels: () => [selected], createClient: () => client })
+  const rows = await collect(adapter.stream({ model: selected.id, messages: [{ role: 'user', content: '生成图片' }] }))
+  const expected = '已生成。\n\n![生成图片](https://fixture.invalid/original-raw.png)'
+  assert.equal(textOf(rows), expected)
+  assert.deepEqual(rows.find(row => row.type === 'block-end' && row.block.type === 'text'), { type: 'block-end', index: 0, block: { type: 'text', text: expected } })
+  assert.deepEqual(rows.at(-1), { type: 'finish', reason: { kind: 'stop' } })
 })
 
 test('repetition guard stops only reasoning and permits the following answer and native tool call', async () => {

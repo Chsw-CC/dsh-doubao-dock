@@ -1404,8 +1404,80 @@ window.__ModuleLoader__.load({
         loadError ? h(Empty, { icon: 'diagnostics', title: '暂时无法读取插件状态', text: loadError, action: h(Button, { icon: 'refresh', onClick: () => initialLoad() }, '重新连接') }) : !state ? h('div', { role: 'status', 'aria-label': '正在加载插件设置' }, h('div', { className: 'dbd-skeleton' }), h('div', { className: 'dbd-skeleton' })) : h('section', { role: 'tabpanel', id: `dbd-panel-${tab}`, 'aria-labelledby': `dbd-tab-${tab}` }, tab === 'accounts' ? accountPanel() : tab === 'models' ? modelsPanel() : tab === 'activities' ? activitiesPanel() : diagnosticsPanel()),
         modal?.type === 'account' ? h(AccountForm, { account: modal.account, onSave: saveAccount, onClose: closeModal, busy: !!busy }) : null)
     }
+    const IMAGE_DOWNLOAD_CSS = `
+.dbd-image-download{display:flex;flex-direction:column;align-items:flex-end;gap:6px;max-width:230px;pointer-events:none}
+.dbd-image-download button{display:inline-flex;align-items:center;gap:6px;min-height:34px;padding:7px 12px;border:1px solid #ffffff50;border-radius:8px;background:#1c2028dc;color:#fff;box-shadow:0 2px 8px #0002;font:13px/18px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;cursor:pointer;pointer-events:auto;backdrop-filter:blur(8px)}
+.dbd-image-download button:hover{background:#1c2028}.dbd-image-download button:focus-visible{outline:3px solid #74bca8;outline-offset:3px}.dbd-image-download button:disabled{cursor:wait;opacity:.8}
+.dbd-image-download-status{padding:5px 8px;border-radius:6px;background:#1c2028ed;color:#fff;font:12px/18px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif}
+`
+    function generatedImageSource(image) {
+      if (image?.tagName !== 'IMG' || image.getAttribute('alt') !== '生成图片') return null
+      try {
+        const url = new URL(image.currentSrc || image.src)
+        if (url.protocol !== 'https:' || url.username || url.password || url.port || !/(^|\.)byteimg\.com$/i.test(url.hostname)) return null
+        const extension = /\.(png|jpe?g|webp|gif|avif)(?:$|[~!])/i.exec(url.pathname)?.[1]?.toLowerCase() || 'png'
+        return { url: url.href, name: `doubao-image.${extension}` }
+      } catch { return null }
+    }
+    function GeneratedImageDownload({ saveImage }) {
+      const [target, setTarget] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [status, setStatus] = useState('')
+      const active = useRef(null), button = useRef(null), pending = useRef(false), mounted = useRef(false)
+      useEffect(() => {
+        const doc = globalThis.document, win = globalThis.window
+        if (!doc?.addEventListener || !win?.addEventListener) return undefined
+        mounted.current = true
+        let timer
+        const hide = () => { clearTimeout(timer); active.current = null; setTarget(null); setStatus('') }
+        const inside = (node) => node && (node === active.current?.image || button.current?.contains(node))
+        const over = (event) => {
+          if (inside(event.target)) { clearTimeout(timer); return }
+          const source = generatedImageSource(event.target)
+          if (!source) return
+          const image = event.target, rect = image.getBoundingClientRect()
+          if (rect.width < 40 || rect.height < 40 || image.isConnected === false) return
+          clearTimeout(timer)
+          const next = { image, source, top: Math.max(8, rect.top + 10), right: Math.max(8, win.innerWidth - rect.right + 10) }
+          active.current = next; setStatus(''); setTarget(next)
+        }
+        const out = (event) => {
+          if (!inside(event.target) || inside(event.relatedTarget)) return
+          clearTimeout(timer); timer = setTimeout(hide, 120)
+        }
+        const key = (event) => { if (event.key === 'Escape') hide() }
+        doc.addEventListener('pointerover', over)
+        doc.addEventListener('pointerout', out)
+        doc.addEventListener('keydown', key)
+        win.addEventListener('scroll', hide, true)
+        win.addEventListener('resize', hide)
+        win.addEventListener('blur', hide)
+        return () => {
+          mounted.current = false; active.current = null; clearTimeout(timer)
+          doc.removeEventListener('pointerover', over); doc.removeEventListener('pointerout', out); doc.removeEventListener('keydown', key)
+          win.removeEventListener('scroll', hide, true); win.removeEventListener('resize', hide); win.removeEventListener('blur', hide)
+        }
+      }, [])
+      const download = async (event) => {
+        event.preventDefault(); event.stopPropagation()
+        const current = active.current, source = generatedImageSource(current?.image)
+        if (!source || current.image.isConnected === false || pending.current) return
+        pending.current = true; setBusy(true); setStatus('')
+        try {
+          const result = await saveImage(source)
+          if (mounted.current && active.current === current && result?.status !== 'cancelled') setStatus(result?.status === 'saved' ? '已保存到下载文件夹' : '已开始下载')
+        } catch {
+          if (mounted.current && active.current === current) setStatus('下载失败，请重试')
+        } finally { pending.current = false; if (mounted.current) setBusy(false) }
+      }
+      if (!target) return null
+      return h('div', { className: 'dbd-image-download', style: { position: 'fixed', top: target.top, right: target.right } },
+        h('button', { type: 'button', ref: button, disabled: busy, 'aria-label': '下载生成图片', 'aria-busy': busy, title: '下载原图', onClick: download }, h(Icon, { name: 'download', size: 16 }), busy ? '下载中…' : '下载'),
+        status ? h('span', { className: 'dbd-image-download-status', role: 'status' }, status) : null)
+    }
     function apply(ctx) {
-      ctx.effect(() => { const id = 'dsh-doubao-dock-styles'; let tag = document.getElementById(id); if (!tag) { tag = document.createElement('style'); tag.id = id; document.head.appendChild(tag) }; tag.textContent = CSS; return () => tag.remove() }, 'doubao: settings stylesheet')
+      ctx.effect(() => { const id = 'dsh-doubao-dock-styles'; let tag = document.getElementById(id); if (!tag) { tag = document.createElement('style'); tag.id = id; document.head.appendChild(tag) }; tag.textContent = CSS + IMAGE_DOWNLOAD_CSS; return () => tag.remove() }, 'doubao: settings stylesheet')
+      ctx.inject?.(['fileActions'], (child) => child.slots.inject('shell.overlay', () => child.slots.register({ name: 'shell.overlay', id: 'dsh-doubao-image-download', inject: () => ({ saveImage: (source) => child.fileActions.save(source, 'download') }) }, GeneratedImageDownload)))
       ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section', id: 'dsh-doubao-dock', order: 37, label: () => '豆包' }, SettingsPage))
       ctx.slots.inject('settings.section.icon', () => ctx.slots.register({ name: 'settings.section.icon', id: 'dsh-doubao-dock' }, () => h(BrandIcon, { size: 18 })))
       const openSettings = () => {
@@ -1430,6 +1502,6 @@ window.__ModuleLoader__.load({
       }
       ctx.slots.inject('conversation.input.right', () => ctx.slots.register({ name: 'conversation.input.right', id: 'dsh-doubao-dock-credits', order: 6, inject: () => ({ openSettings }) }, ComposerAccountChip))
     }
-    return { name: 'dsh-doubao-dock-client', inject: ['slots'], apply, __test: { SettingsPage, AccountForm, ComposerAccountChip, CSS, request, validateModels, parseQuery, modelBadges, modelCreditCost, isLoggingIn, prettyTime, readAccountBackup, downloadAccountBackup, accountImportFeedback, ACCOUNT_BACKUP_MAX_BYTES, ROUTE } }
+    return { name: 'dsh-doubao-dock-client', inject: ['slots'], apply, __test: { SettingsPage, AccountForm, ComposerAccountChip, GeneratedImageDownload, generatedImageSource, CSS, request, validateModels, parseQuery, modelBadges, modelCreditCost, isLoggingIn, prettyTime, readAccountBackup, downloadAccountBackup, accountImportFeedback, ACCOUNT_BACKUP_MAX_BYTES, ROUTE } }
   },
 })

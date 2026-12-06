@@ -148,11 +148,11 @@ test.each(['first-thread', 'existing-cursor'] as const)('cancellation accompanyi
     yield { text: 'resumed' }
     yield { done: true }
   }, store)
-  if (scenario === 'existing-cursor') store.set(base.sessionId!, account, { conversationId: 'existing-thread', sectionId: 'old-section', messageIndex: 8 })
+  if (scenario === 'existing-cursor') store.set(base.sessionId!, account, { conversationId: 'existing-thread', sectionId: 'old-section', messageIndex: 8, requestMode: 'chat' })
   const failed = await collect(adapter.stream({ ...base, signal: controller.signal }))
   assert.deepEqual(failed, [{ type: 'finish', reason: { kind: 'aborted', failure: { message: '请求已取消。', code: 'ABORTED' } } }])
   const expectedId = scenario === 'first-thread' ? 'accepted-before-cancel' : 'existing-thread'
-  assert.deepEqual(conversations.get(base.sessionId!, account), { conversationId: expectedId, sectionId: 'new-section', messageIndex: 9, requestMode: 'task' })
+  assert.deepEqual(conversations.get(base.sessionId!, account), { conversationId: expectedId, sectionId: 'new-section', messageIndex: 9, requestMode: 'chat' })
   await collect(adapter.stream(base))
   assert.equal(calls[1].options.conversation?.conversationId, expectedId)
   assert.equal(calls[1].options.conversation?.sectionId, 'new-section')

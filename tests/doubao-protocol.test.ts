@@ -1,9 +1,59 @@
 import { test } from 'vitest'
 import assert from 'node:assert/strict'
-import { blockState, buildWorkBody, collectText, DAILY_CHECKIN_GROUP, parseCheckinResult, parseDailyCheckin, parseFrames, parseModels, parseQuota, record } from '../src/doubao/protocol.js'
+import { blockState, buildWorkBody, collectImages, collectText, DAILY_CHECKIN_GROUP, parseCheckinResult, parseDailyCheckin, parseFrames, parseModels, parseQuota, record, type DoubaoImage } from '../src/doubao/protocol.js'
 import { DEFAULT_CONTEXT_WINDOW } from '../src/model-context.js'
 import type { ModelConfig } from '../src/types.js'
 const model: ModelConfig = { id: 'auto', modelItemKey: '9', name: '自动', mode: 'work', source: 'manual', enabled: true, contextWindow: 128000, maxTokens: 8192, images: false, reasoning: true, tools: true, thinking: 'enabled', reasoningLevels: [{ id: '3', name: '低', level: 3 }, { id: '8', name: '中', level: 8 }, { id: '5', name: '高', level: 5 }] }
+
+const generatedCreation = (url: string, variant = 'image_ori_raw') => ({
+  id: 'generated-task', type: 1, image: { key: 'generated-key', [variant]: { url, width: 1024, height: 768 } },
+})
+const richMediaImage = (creation: unknown) => ({
+  block_type: 10084, block_id: 'rich-media-result', content: { rich_media_layout_block: { media: [{ type: 6, creation }] } },
+})
+
+test('generated images are collected from the final rich media layout used by Doubao', () => {
+  const image = generatedCreation('https://fixture.invalid/generated.png')
+  const images = collectImages({ message: { content_blocks_v2: [richMediaImage(image)] } })
+  assert.deepEqual(images, [{
+    url: 'https://fixture.invalid/generated.png', variant: 'image_ori_raw', taskId: 'generated-task', key: 'generated-key', width: 1024, height: 768,
+  }])
+})
+
+test('creation and rich media frames share image identity and upgrade previews without duplicate output', () => {
+  const images: DoubaoImage[] = []
+  collectImages({ block_type: 2074, content: { creation_block: { creations: [generatedCreation('https://fixture.invalid/preview.png', 'image_preview')] } } }, images)
+  const original = richMediaImage(generatedCreation('https://fixture.invalid/original.png'))
+  collectImages(original, images)
+  collectImages(original, images)
+  collectImages(richMediaImage(generatedCreation('https://fixture.invalid/thumb.png', 'image_thumb')), images)
+  assert.equal(images.length, 1)
+  assert.equal(images[0].url, 'https://fixture.invalid/original.png')
+  assert.equal(images[0].variant, 'image_ori_raw')
+  assert.equal(images[0].taskId, 'generated-task')
+})
+
+test('image collection excludes other rich media, input attachments and intermediate generation tools', () => {
+  const creation = generatedCreation('https://fixture.invalid/hidden.png')
+  const blocks = [
+    { block_type: 10084, content: { rich_media_layout_block: { media: [{ type: 7, creation }, { type: 1, image: creation.image }] } } },
+    { block_type: 10052, content: { attachment_block: { attachments: [{ type: 1, image: creation.image }] } } },
+    { block_type: 10010, content: { gen_image_block: { images: [{ uri: 'intermediate-image', ...creation.image }] } } },
+  ]
+  assert.deepEqual(collectImages({ content_block: blocks }), [])
+})
+
+test('incomplete rich media frames safely wait for a usable creation image', () => {
+  for (const value of [
+    { block_type: 10084 },
+    { block_type: 10084, content: null },
+    { block_type: 10084, content: { rich_media_layout_block: {} } },
+    { block_type: 10084, content: { rich_media_layout_block: { media: {} } } },
+    { block_type: 10084, content: { rich_media_layout_block: { media: [null, {}, { type: 6 }, { type: 6, creation: null }] } } },
+    richMediaImage({ id: 'waiting-task' }),
+    richMediaImage({ id: 'waiting-task', image: { image_ori_raw: { url: '' } } }),
+  ]) assert.deepEqual(collectImages(value), [])
+})
 
 test('daily check-in discovery requires the actual campaign, task and explicit today state', () => {
   const daily = { checked_in_today: false, continuous_days: 2, reward: { reward_amount: '200' }, reward_status: 1 }

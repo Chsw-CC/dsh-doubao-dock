@@ -133,7 +133,8 @@ test('cancellation during a dialog prevents subsequent process changes', async (
 
 test('missing dialog tools return an actionable prompt without any process changes', async () => {
   running = true
-  await assert.rejects(launchClient(9444, 'linux', env), error => error instanceof BridgeStartupError && error.message.includes('需重启后才能附加'))
+  await assert.rejects(launchClient(9444, 'linux', env), error => error instanceof BridgeStartupError
+    && error.code === 'BRIDGE_RESTART_REQUIRED' && error.message.includes('调试端口') && error.message.includes('手动退出豆包'))
   assert.ok(commands().some(command => command.startsWith('zenity ')))
   assert.ok(commands().some(command => command.startsWith('kdialog ')))
   assert.equal(quits, 0)

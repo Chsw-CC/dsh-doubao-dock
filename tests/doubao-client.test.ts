@@ -7,6 +7,7 @@ import { CheckinRequestError, DOUBAO_PROMPT_MAX_BYTES, DoubaoClient, DoubaoError
 import { DAILY_CHECKIN_GROUP, PATHS, record } from '../src/doubao/protocol.js'
 import type { DoubaoSessionSecret, ModelConfig } from '../src/types.js'
 import type { BridgeTransport } from '../src/doubao/bridge.js'
+import { richMediaImageBlock } from './fixtures/image-output.js'
 const session: DoubaoSessionSecret = { cookie: 'sessionid=private-session; msToken=private-ms-token', userAgent: 'Own Browser/1', referer: 'https://www.doubao.com/chat/', secChUa: '"Chromium";v="147"', query: { aid: 'own-aid', device_id: 'own-device', fp: 'own-fp' }, capturedAt: '2026-11-28' }
 const model: ModelConfig = { id: 'seed-lite-7b', modelItemKey: 'seed-lite-7b', name: 'Lite', mode: 'work', source: 'fallback', enabled: true, contextWindow: 128000, maxTokens: 8192, images: false, reasoning: true, tools: true, thinking: 'enabled' }
 const frame = (event: string, data: unknown): string => `id: 1\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`
@@ -1061,13 +1062,15 @@ const imageBlock = (url: string, variant = 'image_ori_raw'): unknown => ({
   }] } },
 })
 
-test.each(['STREAM_MSG_NOTIFY', 'STREAM_CHUNK', 'CHUNK_DELTA', 'FULL_MSG_NOTIFY'])('%s image-only turns finish without an empty-response error', async eventName => {
-  const image = imageBlock('https://p1-doubao-image.byteimg.com/original.png')
+test.each(['STREAM_MSG_NOTIFY', 'STREAM_CHUNK', 'CHUNK_DELTA', 'FULL_MSG_NOTIFY'].flatMap(eventName => [
+  { eventName, kind: 'creation', image: imageBlock('https://p1-doubao-image.byteimg.com/original.png'), url: 'https://p1-doubao-image.byteimg.com/original.png' },
+  { eventName, kind: 'rich media', image: richMediaImageBlock, url: 'https://fixture.invalid/original-raw.png' },
+]))('$eventName $kind image-only turns finish without an empty-response error', async ({ eventName, image, url }) => {
   const payload = eventName === 'STREAM_MSG_NOTIFY' ? { content: { content_block: [image] } } : image
   const client = new DoubaoClient({ session, fetch: async () => new Response(frame(eventName, payload) + end) })
   const events = await collect(client.streamWorkChat('生成图片', { model, requestMode: 'chat', skill: 'imageGen' }))
   assert.equal(events.flatMap(event => event.images ?? []).length, 1)
-  assert.equal(events.flatMap(event => event.images ?? [])[0].url, 'https://p1-doubao-image.byteimg.com/original.png')
+  assert.equal(events.flatMap(event => event.images ?? [])[0].url, url)
   assert.equal(events.at(-1)?.done, true)
 })
 
