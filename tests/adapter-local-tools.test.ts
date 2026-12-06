@@ -100,3 +100,13 @@ test.each([
   assert.ok(last?.type === 'finish' && last.reason.kind === 'error' && last.reason.failure?.code === scenario.code)
   assert.deepEqual(paths, [PATHS.chat])
 })
+
+test.each(['```doubao-tool', '```doubao-tool\n{"name":"read_file","arguments":{"path":"unfinished.ts"}}'])('a terminal reply with an unfinished tool fence fails without exposing the call: %s', async fence => {
+  const instance = new DoubaoClient({ session, fetch: async () => new Response(metadata(1) + text(`我先读取文件。\n${fence}`, 'unfinished-tool') + end) })
+  const adapter = createDoubaoAdapter({ getAccount: () => account, getModels: () => [model], createClient: () => instance })
+  const chunks = await collect(adapter.stream(base))
+  assert.ok(!chunks.some(chunk => chunk.type === 'tool-call-delta' || chunk.type === 'block-end' && chunk.block.type === 'tool-call'))
+  assert.doesNotMatch(visibleText(chunks), /doubao-tool|"arguments"/)
+  const last = chunks.at(-1)
+  assert.ok(last?.type === 'finish' && last.reason.kind === 'error' && last.reason.failure?.code === 'INVALID_TOOL_CALL')
+})

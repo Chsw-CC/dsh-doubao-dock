@@ -53,6 +53,7 @@ const FENCE_RE = new RegExp(
   `^\\s*\`\`\`\\s*${TOOL_FENCE_LANGUAGE}\\s*\\r?\\n([\\s\\S]*?)\\r?\\n\\s*\`\`\`\\s*`,
   'm',
 )
+const UNFINISHED_FENCE_RE = new RegExp(`^\\s*\`\`\`\\s*${TOOL_FENCE_LANGUAGE}(?=\\s|$)[\\s\\S]*$`, 'm')
 
 const JSON_FENCE_RE = /(?:^|\r?\n)\s*```\s*json\s*\r?\n([\s\S]*?)\r?\n\s*```\s*/gi
 
@@ -189,9 +190,8 @@ function compactText(value: string, maxBytes: number): string {
  * The fence is REMOVED from the visible text: a tool call is not prose, and
  * leaving it in would show the user JSON they never asked to read.
  *
- * Malformed JSON inside a fence is dropped rather than thrown — the caller still
- * has the remaining text, and a hard failure here would turn a half-good answer
- * into an error.
+ * Malformed or unfinished explicit tool fences are removed and rejected so the
+ * caller can report an invalid call without exposing its raw JSON as prose.
  */
 export function parseToolCalls(
   text: string,
@@ -209,6 +209,11 @@ export function parseToolCalls(
     const parsed = parseCallJsonList(raw, false, declaredTools)
     rejectedCalls ||= parsed.rejected
     for (const call of parsed.calls) calls.push({ id: makeId(calls.length), ...call })
+  }
+  const unfinished = UNFINISHED_FENCE_RE.exec(rest)
+  if (unfinished) {
+    rest = rest.slice(0, unfinished.index).trim()
+    rejectedCalls = true
   }
   // Fallback only for JSON objects that look like tool calls. Ordinary JSON code
   // fences stay visible and do not get mistaken for a function invocation.

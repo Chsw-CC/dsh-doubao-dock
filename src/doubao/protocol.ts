@@ -374,13 +374,18 @@ function creationImage(value: unknown): DoubaoImage | undefined {
 
 /** Merge by every stable alias, including identities learned in later frames. */
 export function mergeImage(out: DoubaoImage[], image: DoubaoImage): void {
-  const index = out.findIndex(previous => (image.taskId !== undefined && previous.taskId === image.taskId)
-    || (image.key !== undefined && previous.key === image.key) || previous.url === image.url)
-  if (index < 0) { out.push(image); return }
-  const previous = out[index]
+  const matches = out.flatMap((previous, index) => (image.taskId !== undefined && previous.taskId === image.taskId)
+    || (image.key !== undefined && previous.key === image.key) || previous.url === image.url ? [index] : [])
+  if (!matches.length) { out.push(image); return }
   const rank = (value: DoubaoImage): number => value.variant === undefined ? IMAGE_VARIANTS.length : IMAGE_VARIANTS.indexOf(value.variant)
-  if (rank(image) <= rank(previous)) out[index] = { ...previous, ...image }
-  else out[index] = { ...image, ...previous, taskId: previous.taskId ?? image.taskId, key: previous.key ?? image.key }
+  let merged = out[matches[0]]
+  // A later frame may connect two earlier records that only knew different aliases.
+  for (const next of [...matches.slice(1).map(index => out[index]), image]) {
+    merged = rank(next) <= rank(merged) ? { ...merged, ...next }
+      : { ...next, ...merged, taskId: merged.taskId ?? next.taskId, key: merged.key ?? next.key }
+  }
+  out[matches[0]] = merged
+  for (const index of matches.slice(1).reverse()) out.splice(index, 1)
 }
 
 /** Track creation results across streaming frames, preferring usable original images. */

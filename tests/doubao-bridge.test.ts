@@ -47,6 +47,27 @@ test('bridge target selection and page programs keep the request explicit', () =
   assert.match(jsonPageProgram('https://www.doubao.com/x'), /method: 'GET'/)
 })
 
+test.each([
+  'https://www.doubao.com.attacker.invalid/chat/',
+  'https://www.doubao.com@attacker.invalid/chat/',
+  'https://www.doubao.com:8443/chat/',
+  'http://www.doubao.com/chat/',
+  'doubao://doubao-chat.attacker.invalid/',
+  'doubao://doubao-chat@attacker.invalid/',
+  'doubao://doubao-chat:9222/',
+  'not a URL',
+])('bridge target selection rejects a lookalike or nonofficial page: %s', url => {
+  const fake = { type: 'page', url, webSocketDebuggerUrl: 'ws://untrusted-page' }
+  const official = { type: 'page', url: 'https://www.doubao.com/chat/', webSocketDebuggerUrl: 'ws://official-page' }
+  assert.equal(pickTarget([fake]), undefined)
+  assert.equal(pickTarget([fake, official]), official)
+})
+
+test.each(['doubao://doubao-chat', 'doubao://doubao-chat/chat?source=dock#work', 'https://www.doubao.com/chat/', 'https://www.doubao.com:443/chat/'])('bridge target selection accepts an official page: %s', url => {
+  const target = { type: 'page', url, webSocketDebuggerUrl: 'ws://official-page' }
+  assert.equal(pickTarget([target]), target)
+})
+
 test('a failed bridge launch is attempted once per port until its retry window passes', async () => {
   forgetBridgeAttempts()
   let launches = 0

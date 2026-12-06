@@ -41,7 +41,13 @@ export function pickTarget(list: unknown): Target | undefined {
   if (!Array.isArray(list)) return undefined
   return list.find(item => {
     const target = record(item) as Target | undefined
-    return target?.type === 'page' && /^(doubao:\/\/doubao-chat|https:\/\/www\.doubao\.com)/.test(String(target.url ?? ''))
+    if (target?.type !== 'page' || typeof target.url !== 'string') return false
+    try {
+      const url = new URL(target.url)
+      if (url.username || url.password) return false
+      return url.origin === 'https://www.doubao.com'
+        || (url.protocol === 'doubao:' && url.hostname === 'doubao-chat' && !url.port)
+    } catch { return false }
   }) as Target | undefined
 }
 
