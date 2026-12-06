@@ -350,10 +350,11 @@ export class CdpConnection {
     })
     return connection
   }
-  call(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<Record<string, unknown>> {
+  call(method: string, params: Record<string, unknown> = {}, sessionId?: string, timeoutMs = 5000): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
       const id = ++this.next
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new AuthError('读取登录浏览器超时。', 'BROWSER_TIMEOUT', 504)) }, 5000)
+      const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 120_000) : 5000
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new AuthError('读取登录浏览器超时。', 'BROWSER_TIMEOUT', 504)) }, limit)
       this.pending.set(id, { resolve, reject, timer })
       try { this.socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) })) }
       catch { this.pending.delete(id); clearTimeout(timer); reject(new AuthError('登录浏览器已经关闭。', 'BROWSER_CLOSED')) }
