@@ -45,6 +45,15 @@ test('browser candidates use standard app executables and explicit overrides onl
   assert.ok(mac.includes('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'))
   assert.ok(mac.includes('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'))
   assert.ok(mac.every(path => !path.includes('Doubao.app') && !path.includes('Default') && !path.includes('Cookies')))
+  // Chromium-family browsers a machine may have INSTEAD of Chrome/Edge.
+  assert.ok(mac.includes('/Applications/Arc.app/Contents/MacOS/Arc'))
+  assert.ok(mac.includes('/Applications/Brave Browser.app/Contents/MacOS/Brave Browser'))
+  assert.ok(mac.includes('/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta'))
+  const linux = browserCandidates('linux', {}, '/fixture/home')
+  assert.ok(linux.includes('/snap/bin/chromium'))
+  assert.ok(linux.includes('/var/lib/flatpak/app/com.google.Chrome/current/active/export/bin/com.google.Chrome'))
+  assert.ok(linux.includes('/usr/bin/brave-browser'))
+  assert.ok(linux.includes('/usr/bin/microsoft-edge-beta'))
   const win = browserCandidates('win32', { LOCALAPPDATA: 'C:\\Users\\fixture\\AppData\\Local', DOUBAO_BROWSER_PATH: 'D:\\Browser\\chrome.exe' })
   assert.equal(win[0], 'D:\\Browser\\chrome.exe')
   assert.ok(win.some(path => path.endsWith('Microsoft\\Edge\\Application\\msedge.exe')))
@@ -62,6 +71,26 @@ test('macOS also offers Chromium, which drives the same CDP surface', () => {
   assert.equal(browserCandidates('darwin', { DOUBAO_BROWSER_PATH: '/opt/custom/chrome' }, '/fixture/home')[0], '/opt/custom/chrome')
   // Non-macOS candidate lists are unchanged by the macOS-only addition.
   assert.ok(!browserCandidates('linux', {}, '/fixture/home').includes('/Applications/Chromium.app/Contents/MacOS/Chromium'))
+})
+
+test('Linux still finds Chrome when only its /opt executable exists', () => {
+  const executable = '/opt/google/chrome/chrome'
+  const installedPaths = new Set([executable])
+  assert.equal(browserCandidates('linux', {}, '/fixture/home').find(path => installedPaths.has(path)), executable)
+})
+
+test('additional macOS browsers preserve the existing candidate precedence', () => {
+  const existing = [
+    '/opt/custom/chrome',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    '/fixture/home/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/fixture/home/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/fixture/home/Applications/Chromium.app/Contents/MacOS/Chromium',
+  ]
+  const candidates = browserCandidates('darwin', { DOUBAO_BROWSER_PATH: existing[0] }, '/fixture/home')
+  assert.deepEqual(candidates.slice(0, existing.length), existing)
 })
 
 test('session verification uses the fixed account URL, own UA and Cookie without redirects', async () => {
