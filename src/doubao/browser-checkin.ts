@@ -13,7 +13,7 @@ const COMPATIBILITY_MARKER = 'SamanthaDoubao/2.38.18'
 interface Frame { method?: string; sessionId?: string; params?: Record<string, unknown> }
 export interface CheckinCdp {
   onEvent?: (frame: Frame) => void
-  call(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<Record<string, unknown>>
+  call(method: string, params?: Record<string, unknown>, sessionId?: string, timeoutMs?: number): Promise<Record<string, unknown>>
 }
 /** @internal Injection is for offline tests, never sourced from host configuration. */
 export interface CheckinBrowserRuntime {

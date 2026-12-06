@@ -71,8 +71,8 @@ export async function uploadWorkImagesViaPage(images: readonly WorkInputImage[],
   try {
     await chmod(temp, 0o700)
     runtime = await (options.launch ?? launchCheckinBrowser)({ directory: options.directory, signal: options.signal })
-    const call = (method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> =>
-      runtime!.cdp.call(method, params, runtime!.sessionId)
+    const call = (method: string, params: Record<string, unknown> = {}, timeoutMs = 5000): Promise<Record<string, unknown>> =>
+      runtime!.cdp.call(method, params, runtime!.sessionId, timeoutMs)
     await call('Page.enable')
     await call('Runtime.enable')
     await call('Network.enable', { maxTotalBufferSize: 16_000_000, maxResourceBufferSize: 4_000_000, enableDurableMessages: true })
@@ -82,7 +82,7 @@ export async function uploadWorkImagesViaPage(images: readonly WorkInputImage[],
       return { name, value, domain: '.doubao.com', path: '/', secure: true, httpOnly: !/(?:csrf|xsrf)/i.test(name) && /^(?:session|sid(?:_|$)|uid(?:_|$)|passport)/i.test(name), sameSite: 'Lax' }
     }).filter(cookie => cookie.name && cookie.value)
     await call('Network.setCookies', { cookies })
-    const navigation = await call('Page.navigate', { url: `${DOUBAO_ORIGIN}/chat/` })
+    const navigation = await call('Page.navigate', { url: `${DOUBAO_ORIGIN}/chat/` }, 20_000)
     if (typeof navigation.errorText === 'string' && navigation.errorText) throw pageFailure('官方页面未能打开。')
 
     const timeoutMs = Math.max(5_000, Math.min(120_000, options.timeoutMs ?? DEFAULT_TIMEOUT_MS))
