@@ -21,6 +21,49 @@ const pendingUntilAbort = (signal: AbortSignal | null | undefined, onAbort: () =
   if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true })
 })
 
+test('client abort after SSE_ACK asks the server to stop the accepted turn', async () => {
+  let breakBody: Record<string, unknown> | undefined
+  const client = new DoubaoClient({ session, fetch: async (url, init) => {
+    const endpoint = path(url)
+    if (endpoint === PATHS.chat) return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(frame('SSE_ACK', {
+          ack_client_meta: { conversation_id: 'conversation-1' },
+          query_list: [{ question_id: 'question-1' }],
+        })))
+      },
+    }))
+    if (endpoint === PATHS.breakStream) {
+      breakBody = record(JSON.parse(String(init?.body)))
+      return Response.json({ status_code: 0 })
+    }
+    throw new Error(`unexpected path ${endpoint}`)
+  } })
+  const controller = new AbortController()
+  const iterator = client.streamWorkChat('hi', { model, requestMode: 'chat', signal: controller.signal })[Symbol.asyncIterator]()
+  const accepted = await iterator.next()
+  assert.equal(accepted.value?.conversationId, 'conversation-1')
+  controller.abort()
+  await assert.rejects(iterator.next(), (error: unknown) => (error as Error).name === 'AbortError')
+  await vi.waitFor(() => assert.ok(breakBody))
+  assert.deepEqual(breakBody, {
+    cmd: 2240,
+    uplink_body: {
+      break_stream_msg_uplink_body: {
+        reply_msg_id: 'question-1',
+        message_id: '',
+        conversation_id: 'conversation-1',
+        conversation_type: 3,
+        break_reason: 7,
+      },
+    },
+    sequence_id: (breakBody as { sequence_id?: unknown }).sequence_id,
+    channel: 2,
+    version: '1',
+  })
+  assert.match(String((breakBody as { sequence_id?: unknown }).sequence_id), /^[0-9a-f-]{36}$/)
+})
+
 test('identity lookups preserve string user IDs and normalize safe numeric account IDs', async () => {
   for (const field of ['user_id_str', 'user_id', 'uid']) {
     for (const id of ['12345678901234567890', '000123', 'user-'.repeat(30), 0, 123, Number.MAX_SAFE_INTEGER]) {

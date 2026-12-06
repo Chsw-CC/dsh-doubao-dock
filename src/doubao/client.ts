@@ -302,6 +302,57 @@ export class DoubaoClient {
     finally { clearTimeout(timer) }
   }
 
+  private requestHeaders(body: unknown): Record<string, string> {
+    return {
+      'user-agent': this.session.userAgent,
+      referer: this.session.referer ?? `${DOUBAO_ORIGIN}/chat/`,
+      cookie: [...this.cookies].map(([name, value]) => `${name}=${value}`).join('; '),
+      accept: body === undefined ? 'application/json' : '*/*', 'accept-language': 'zh-CN,zh;q=0.9',
+      'agw-js-conv': 'str', 'x-flow-trace': `${randomUUID().replaceAll('-', '')}-${randomUUID().replaceAll('-', '')}-01`,
+      ...(this.session.secChUa ? { 'sec-ch-ua': this.session.secChUa } : {}),
+      ...(body === undefined ? {} : { 'content-type': 'application/json', origin: DOUBAO_ORIGIN }),
+    }
+  }
+
+  /**
+   * Ask the server to stop the accepted turn. Closing our socket does not stop
+   * generation: Doubao keeps thinking and burning credits until it finishes on
+   * its own. `reply_msg_id` is the USER question id from this turn's SSE_ACK
+   * (`query_list[0].question_id`), not the assistant reply id.
+   *
+   * Fire-and-forget: the caller owns the failure path, and a stop refused after
+   * the turn already ended must not replace the original result.
+   */
+  private async stopGeneration(conversationId: string, questionId: string): Promise<void> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 3000)
+    timer.unref?.()
+    try {
+      const response = await this.fetcher(this.query(PATHS.breakStream), {
+        method: 'POST',
+        headers: this.requestHeaders({}),
+        redirect: 'error',
+        signal: controller.signal,
+        body: JSON.stringify({
+          cmd: 2240,
+          uplink_body: {
+            break_stream_msg_uplink_body: {
+              reply_msg_id: questionId,
+              message_id: '',
+              conversation_id: conversationId,
+              conversation_type: 3,
+              break_reason: 7,
+            },
+          },
+          sequence_id: randomUUID(),
+          channel: 2,
+          version: '1',
+        }),
+      })
+      await response.body?.cancel().catch(() => {})
+    } finally { clearTimeout(timer) }
+  }
+
   private async request(path: string, body: unknown, signal: AbortSignal, onDispatch?: () => void): Promise<Response> {
     this.assertCurrent()
     signal.throwIfAborted()
@@ -320,15 +371,7 @@ export class DoubaoClient {
     signal.throwIfAborted()
     this.assertCurrent()
     if (this.blocked) throw this.blocked
-    const headers: Record<string, string> = {
-      'user-agent': this.session.userAgent,
-      referer: this.session.referer ?? `${DOUBAO_ORIGIN}/chat/`,
-      cookie: [...this.cookies].map(([name, value]) => `${name}=${value}`).join('; '),
-      accept: body === undefined ? 'application/json' : '*/*', 'accept-language': 'zh-CN,zh;q=0.9',
-      'agw-js-conv': 'str', 'x-flow-trace': `${randomUUID().replaceAll('-', '')}-${randomUUID().replaceAll('-', '')}-01`,
-      ...(this.session.secChUa ? { 'sec-ch-ua': this.session.secChUa } : {}),
-      ...(body === undefined ? {} : { 'content-type': 'application/json', origin: DOUBAO_ORIGIN }),
-    }
+    const headers = this.requestHeaders(body)
     onDispatch?.()
     const response = await this.fetcher(this.query(path), {
       method: body === undefined ? 'GET' : 'POST', headers, redirect: 'error', signal,
@@ -617,6 +660,7 @@ export class DoubaoClient {
     const interruptRead = (): void => { wake({ kind: 'responder-error', error: life.signal.reason ?? new DOMException('请求已取消。', 'AbortError') }) }
     life.signal.addEventListener('abort', interruptRead, { once: true })
     if (life.signal.aborted) interruptRead()
+    let stopUpstreamTurn: () => void = () => {}
     try {
       if (requestMode === 'task') runtimeRoot = await mkdtemp(join(tmpdir(), 'dsh-doubao-task-'))
       const body = buildWorkBody(prompt, {
@@ -653,6 +697,19 @@ export class DoubaoClient {
       let chunkText = ''
       let conversation = options.conversation
       let pendingConversation: WorkConversation | undefined
+      let questionId: string | undefined
+      let stopRequested = false
+      /** Stop only an accepted turn that has not already ended or handed off. */
+      stopUpstreamTurn = (): void => {
+        if (stopRequested || streamDone || ended || handoff.calls.length || !questionId || !conversation?.conversationId) return
+        stopRequested = true
+        void this.stopGeneration(conversation.conversationId, questionId).catch(() => {
+          // A stop is best-effort; the caller's result or failure stays authoritative.
+        })
+      }
+      // Registered before the first frame: the client can abort immediately after
+      // SSE_ACK, and the stop request must still address that accepted question.
+      life.signal.addEventListener('abort', stopUpstreamTurn, { once: true })
       const handle = (frame: DoubaoFrame): WorkStreamEvent | undefined => {
         this.assertCurrent()
         diagnostics.frameCount += 1
@@ -670,6 +727,8 @@ export class DoubaoClient {
         if (frame.event === 'STREAM_ERROR') throw workRequestFailure(this.upstream(number(value?.error_code ?? value?.code) ?? -1, string(value?.error_msg ?? value?.msg ?? value?.message), value))
         if (frame.event === 'SSE_ACK') {
           options.onProgress?.()
+          const query = Array.isArray(value?.query_list) ? record(value.query_list[0]) : undefined
+          questionId = string(query?.question_id) ?? questionId
           const id = string(record(value?.ack_client_meta)?.conversation_id)
           return id ? { conversationId: id } : undefined
         }
@@ -747,6 +806,9 @@ export class DoubaoClient {
       if (!visible && !handoff.calls.length) throw new DoubaoError('豆包没有返回正文或可执行的 Harness 工具调用。', 'EMPTY_RESPONSE', 502)
       yield { done: true }
     } catch (error) {
+      // An upstream failure after ACK can leave the server generating; abort
+      // already fired the listener above, so only the non-abort path needs this.
+      if (!life.signal.aborted) stopUpstreamTurn()
       // Some task runtimes emit 710010702 between upload acceptance and complete.
       // Let the in-flight handshake settle, but never reinterpret risk/content errors.
       if (!life.signal.aborted && error instanceof DoubaoError && error.code === 'TASK_RUNTIME_UNAVAILABLE' && responder) {

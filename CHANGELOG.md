@@ -6,6 +6,10 @@
 
 ### 修复
 
+- 用户中断生成时除了关闭本地连接，还会向豆包发送 `break_stream_msg`（`cmd 2240`），用本轮 `SSE_ACK` 的问题 id 停止服务端生成，避免后台继续思考并消耗额度。停止失败只记为本轮结束，不影响已返回内容。
+
+- 续接会话被 `710020202` 拒绝且本轮尚未产生任何可见输出时，自动丢弃旧游标并按完整历史新建一次云端会话，用户不再需要手动 `/compact` 或新开会话；已经输出内容、请求过大或再次失败时不重放。
+
 - macOS 上未安装 Chrome 或 Edge、只装了 Chromium 时，登录与无界面签到提示「未找到 Chrome 或 Edge」而无法继续。Chromium 与两者同为 Blink 内核、提供同等的 CDP 能力（`Storage.getCookies`、`Network.*`、`Target.*`、`Page.navigate`），因此加入 Chromium 候选路径；Chrome 与 Edge 仍优先于 Chromium，`DOUBAO_BROWSER_PATH` 覆盖顺序不变。缺失浏览器的提示与中英文安装说明同步提到 Chromium。
 
 - 扩展 Linux 与 macOS 的浏览器候选：Linux 增加 Chrome Beta/Unstable、Edge 各通道、Brave、Opera、Vivaldi、Snap 与 Flatpak 导出路径；macOS 增加 Chrome Beta/Canary、Edge Beta、Arc、Brave，并保留原有 Chrome、Edge、Chromium 及显式路径的优先级。保留 Linux 的 `/opt/google/chrome/chrome` 回退路径。

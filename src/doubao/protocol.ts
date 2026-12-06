@@ -18,6 +18,7 @@ export const PATHS = {
   campaign: '/alice/ug/campaign/v3/detail/', checkin: '/alice/ug/campaign/landing/checkin',
   ack: '/alice/office/tool_local/msg/ack', upload: '/alice/office/tool_local/upload_command_result',
   complete: '/alice/office/tool_local/msg/complete',
+  breakStream: '/im/message/break_stream_msg',
 } as const
 // The PC campaign's task is discovered before any claim; this is not proof of eligibility.
 export const DAILY_CHECKIN_GROUP = 'pc_incentive_task_mvp_v3'
