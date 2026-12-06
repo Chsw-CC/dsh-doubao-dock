@@ -8,6 +8,9 @@ import { test, vi } from 'vitest'
 import { apply, Config, inject, name } from '../src/index.js'
 import { ROUTES } from '../src/http.js'
 import { DockService, ROUTE_PREFIX } from '../src/service.js'
+import { DockStore } from '../src/store.js'
+import { BridgeStartupError, liveBridge } from '../src/doubao/bridge.js'
+import type { GenerateOptions, HostChunk } from '../src/adapter.js'
 import type { ModelConfig } from '../src/types.js'
 
 type Context = Parameters<typeof apply>[0]
@@ -64,7 +67,7 @@ function fixture(entryId?: string, connectionAvailable = true) {
   return {
     home, ctx, adapters, directories, discoveries, routes, requestedServices, events, accessChecks,
     rejectRequests(status: 401 | 403 | undefined) { rejection = status },
-    activate(config: { enabled?: boolean } = {}) {
+    activate(config: Parameters<typeof apply>[1] = {}) {
       process.env.DOUBAO_DOCK_HOME = home
       try { return apply(ctx, config) }
       finally {
@@ -113,6 +116,9 @@ test('package identity and Config expose an enabled-by-default native plugin', (
   assert.equal(typeof apply, 'function')
   assert.equal(Config({}).enabled, true)
   assert.equal(Config({ enabled: false }).enabled, false)
+  assert.equal(Config({}).autoRestartRunning, false)
+  assert.equal(Config({ autoRestartRunning: true }).autoRestartRunning, true)
+  assert.equal(Config({ autoRestartRunning: false }).autoRestartRunning, false)
 })
 
 test('activation returns a valid void Cordis effect and installs the adapter, directory and discovery', () => {
@@ -135,6 +141,43 @@ test('activation returns a valid void Cordis effect and installs the adapter, di
     assert.equal(f.discoveries[0]?.namespace, name)
     assert.deepEqual(f.requestedServices, [['webServer', 'connection']])
   } finally { f.dispose() }
+})
+
+test('plugin configuration controls automatic restart in the registered adapter, with explicit false overriding the environment', async () => {
+  for (const [config, envRestart, expected] of [
+    [{}, undefined, false],
+    [{ autoRestartRunning: true }, undefined, true],
+    [{}, '1', true],
+    [{ autoRestartRunning: false }, '1', false],
+  ] as const) {
+    const f = fixture()
+    const ensure = vi.spyOn(liveBridge, 'ensure').mockRejectedValue(new BridgeStartupError('请手动退出豆包后重试。'))
+    const previous = process.env.DOUBAO_DOCK_BRIDGE_RESTART
+    if (envRestart === undefined) delete process.env.DOUBAO_DOCK_BRIDGE_RESTART
+    else process.env.DOUBAO_DOCK_BRIDGE_RESTART = envRestart
+    try {
+      const store = new DockStore(f.home)
+      store.saveSession({ cookie: 'sessionid=offline-bridge-config', userAgent: 'Offline Browser', capturedAt: '2026-12-06', query: { aid: 'offline', device_id: 'offline' } }, { userId: 'offline-config-user' }, 'Offline', 'manual')
+      store.mutate(state => { state.models = [{ id: 'offline-bridge-model', modelItemKey: '9', name: 'Offline', mode: 'work', source: 'manual', enabled: true, contextWindow: 128000, maxTokens: 8192, images: false, reasoning: false, tools: false, thinking: 'disabled' }] })
+      f.activate(config)
+      const adapter = f.adapters[0].adapter as { stream(options: GenerateOptions): AsyncIterable<HostChunk> }
+      const chunks: HostChunk[] = []
+      const model = store.snapshot().models.find(model => model.enabled)!
+      assert.ok(model)
+      for await (const chunk of adapter.stream({ model: model.id, messages: [{ role: 'user', content: 'offline' }] })) chunks.push(chunk)
+      assert.equal(ensure.mock.calls.length, 1)
+      assert.equal(ensure.mock.calls[0][1]?.autoRestartRunning, expected)
+      assert.equal(ensure.mock.calls[0][1]?.interactive, true)
+      const last = chunks.at(-1)
+      assert.ok(last?.type === 'finish')
+      assert.equal(last.reason.failure?.code, 'BRIDGE_RESTART_REQUIRED')
+    } finally {
+      ensure.mockRestore()
+      if (previous === undefined) delete process.env.DOUBAO_DOCK_BRIDGE_RESTART
+      else process.env.DOUBAO_DOCK_BRIDGE_RESTART = previous
+      f.dispose()
+    }
+  }
 })
 
 test('settings namespaces follow the loader entry id and safely fall back when empty', () => {

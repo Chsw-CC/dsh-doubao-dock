@@ -184,7 +184,7 @@ test('a store shared by remounted adapters resumes the committed thread', async 
 })
 
 test.each(['session-title', 'compaction', 'without-session'] as const)('%s calls never read or write an ordinary conversation binding', async purpose => {
-  const forbidden: ConversationStore = { get: () => { throw new Error('unexpected store read') }, set: () => { throw new Error('unexpected store write') } }
+  const forbidden: ConversationStore = { get: () => { throw new Error('unexpected store read') }, set: () => { throw new Error('unexpected store write') }, forget: () => { throw new Error('unexpected store delete') } }
   const { adapter, calls } = setup(undefined, forbidden)
   const chunks = await collect(adapter.stream({ ...base, ...(purpose === 'without-session' ? { sessionId: undefined } : { purpose }) }))
   assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })

@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { CheckinRequestError, DOUBAO_PROMPT_MAX_BYTES, DoubaoClient, DoubaoError, WorkRequestError, WorkRiskDiagnosticError, formatWorkRequestError, formatWorkRiskDiagnostics, type WorkStreamEvent } from '../src/doubao/client.js'
 import { DAILY_CHECKIN_GROUP, PATHS, record } from '../src/doubao/protocol.js'
 import type { DoubaoSessionSecret, ModelConfig } from '../src/types.js'
+import type { BridgeTransport } from '../src/doubao/bridge.js'
 const session: DoubaoSessionSecret = { cookie: 'sessionid=private-session; msToken=private-ms-token', userAgent: 'Own Browser/1', referer: 'https://www.doubao.com/chat/', secChUa: '"Chromium";v="147"', query: { aid: 'own-aid', device_id: 'own-device', fp: 'own-fp' }, capturedAt: '2026-11-28' }
 const model: ModelConfig = { id: 'seed-lite-7b', modelItemKey: 'seed-lite-7b', name: 'Lite', mode: 'work', source: 'fallback', enabled: true, contextWindow: 128000, maxTokens: 8192, images: false, reasoning: true, tools: true, thinking: 'enabled' }
 const frame = (event: string, data: unknown): string => `id: 1\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`
@@ -337,6 +338,45 @@ test('initial notify text, incremental answer, public reasoning and final split 
   assert.equal(events.map(event => event.text ?? '').join(''), '你好')
   assert.equal(events.map(event => event.reasoning ?? '').join(''), '摘要')
   assert.deepEqual(events.at(-1), { done: true })
+})
+
+test.each(['STREAM_CHUNK', 'CHUNK_DELTA'] as const)('%s preserves overlapping and repeated deltas without inferring a first replay', async eventName => {
+  // Synthetic delta cases, not evidence of an upstream snapshot/replay protocol.
+  const cases = [
+    { notify: ['哈'], chunks: [textBlock('哈哈')], expected: '哈哈哈' },
+    { notify: ['1'], chunks: [textBlock('10')], expected: '110' },
+    { notify: ['哈'], chunks: [textBlock('哈'), textBlock('哈')], expected: '哈哈哈' },
+    { notify: [], chunks: [textBlock('哈'), textBlock('哈哈')], expected: '哈哈哈' },
+    { notify: [''], chunks: [textBlock('1'), textBlock('10')], expected: '110' },
+    { notify: ['哈'], chunks: [textBlock(''), textBlock('哈哈')], expected: '哈哈哈' },
+    { notify: ['哈'], chunks: [textBlock('摘要', 'thinking', '', 10040), textBlock('哈哈')], expected: '哈哈哈', reasoning: '摘要' },
+    { notify: ['哈'], chunks: [textBlock('哈哈', 'another-answer')], expected: '哈哈哈' },
+    { notify: ['哈', '哈'], chunks: [textBlock('哈哈')], expected: '哈哈哈哈' },
+    { notify: ['答案'], chunks: [textBlock('答案'), textBlock('续')], expected: '答案答案续' },
+    { notify: ['答'], chunks: [textBlock('答案'), textBlock('答案续')], expected: '答答案答案续' },
+  ]
+  for (const requestMode of ['chat', 'task'] as const) for (const sample of cases) {
+    const raw = sample.notify.map(text => frame('STREAM_MSG_NOTIFY', { content: { content_block: [textBlock(text)] } })).join('')
+      + sample.chunks.map(chunk => frame(eventName, chunk)).join('') + end
+    const client = new DoubaoClient({ session, fetch: async url => path(url) === PATHS.chat ? new Response(raw) : finishedAck() })
+    const events = await collect(client.streamWorkChat('hi', { model, requestMode }))
+    assert.equal(events.map(event => event.text ?? '').join(''), sample.expected, `${requestMode}: ${JSON.stringify(sample)}`)
+    assert.equal(events.map(event => event.reasoning ?? '').join(''), sample.reasoning ?? '')
+    assert.deepEqual(events.at(-1), { done: true })
+  }
+})
+
+test.each(['STREAM_CHUNK', 'CHUNK_DELTA'] as const)('%s does not infer cumulative semantics from the summary field', async eventName => {
+  const summary = (text: string) => ({ block_type: 10040, block_id: 'thinking', content: { text_block: { summary: text } } })
+  for (const requestMode of ['chat', 'task'] as const) for (const [first, second] of [['哈', '哈哈'], ['1', '10'], ['哈', '哈']]) {
+    const raw = frame('STREAM_MSG_NOTIFY', { content: { content_block: [summary(first)] } })
+      + frame(eventName, summary(second)) + frame(eventName, textBlock('答案')) + end
+    const client = new DoubaoClient({ session, fetch: async url => path(url) === PATHS.chat ? new Response(raw) : finishedAck() })
+    const events = await collect(client.streamWorkChat('hi', { model, requestMode }))
+    assert.equal(events.map(event => event.reasoning ?? '').join(''), first + second)
+    assert.equal(events.map(event => event.text ?? '').join(''), '答案')
+    assert.deepEqual(events.at(-1), { done: true })
+  }
 })
 
 test('socket close without SSE_REPLY_END is never a successful work response', async () => {
@@ -855,4 +895,202 @@ test('local ACK failures also block replay because chat acceptance already opene
     : new Response(new ReadableStream<Uint8Array>({ start() {}, cancel() { cancelled = true } })) })
   await assert.rejects(collect(client.streamWorkChat('hi', { model, onProgress: () => { progress++ } })), (error: unknown) => error instanceof DoubaoError && error.code === 'ACCOUNT_RATE_LIMITED')
   assert.ok(progress > 0); assert.equal(cancelled, true)
+})
+
+
+const acceptedTurn = frame('SSE_ACK', {
+  ack_client_meta: { conversation_id: 'accepted-conversation' },
+  query_list: [{ question_id: 'accepted-question' }],
+})
+
+test.each(['abort', 'return', 'upstream-error', 'eof'] as const)('%s stops an ACKed unfinished turn exactly once', async reason => {
+  const stops: Array<{ body: Record<string, unknown>; signal: AbortSignal | null | undefined }> = []
+  const controller = new AbortController()
+  const client = new DoubaoClient({ session, fetch: async (url, init) => {
+    if (path(url) === PATHS.breakStream) {
+      stops.push({ body: record(JSON.parse(String(init?.body)))!, signal: init?.signal })
+      return Response.json({ code: 0 })
+    }
+    assert.equal(path(url), PATHS.chat)
+    if (reason === 'eof') return new Response(acceptedTurn)
+    if (reason === 'upstream-error') return new Response(acceptedTurn + frame('STREAM_ERROR', { error_code: 999999 }))
+    return new Response(new ReadableStream<Uint8Array>({ start(stream) { stream.enqueue(new TextEncoder().encode(acceptedTurn)) } }))
+  } })
+  const iterator = client.streamWorkChat('hi', { model, requestMode: 'chat', signal: controller.signal })
+  assert.equal((await iterator.next()).value?.conversationId, 'accepted-conversation')
+  if (reason === 'return') await iterator.return(undefined)
+  else {
+    if (reason === 'abort') controller.abort()
+    await assert.rejects(iterator.next(), (error: unknown) => reason === 'abort' ? (error as Error).name === 'AbortError'
+      : error instanceof DoubaoError && error.code === (reason === 'eof' ? 'STREAM_CLOSED' : 'UPSTREAM_ERROR'))
+  }
+  assert.equal(stops.length, 1)
+  assert.notEqual(stops[0].signal, controller.signal)
+  assert.deepEqual(record(record(stops[0].body.uplink_body)?.break_stream_msg_uplink_body), {
+    reply_msg_id: 'accepted-question', message_id: '', conversation_id: 'accepted-conversation',
+    conversation_type: 3, break_reason: 7,
+  })
+  assert.equal(stops[0].body.cmd, 2240)
+  assert.match(String(stops[0].body.sequence_id), /^[0-9a-f-]{36}$/)
+  assert.equal(stops[0].body.channel, 2)
+  assert.equal(stops[0].body.version, '1')
+})
+
+test('a stop owns its three-second deadline and cannot delay or replace cancellation', async () => {
+  vi.useFakeTimers()
+  try {
+    let stopSignal: AbortSignal | null | undefined
+    let stopAborted = false
+    const controller = new AbortController()
+    const client = new DoubaoClient({ session, fetch: async (url, init) => {
+      if (path(url) === PATHS.breakStream) {
+        stopSignal = init?.signal
+        return pendingUntilAbort(stopSignal, () => { stopAborted = true })
+      }
+      return new Response(new ReadableStream<Uint8Array>({ start(stream) { stream.enqueue(new TextEncoder().encode(acceptedTurn)) } }))
+    } })
+    const iterator = client.streamWorkChat('hi', { model, requestMode: 'chat', signal: controller.signal })
+    await iterator.next()
+    controller.abort()
+    await assert.rejects(iterator.next(), (error: unknown) => (error as Error).name === 'AbortError')
+    assert.ok(stopSignal)
+    assert.equal(stopSignal.aborted, false)
+    await vi.advanceTimersByTimeAsync(2999)
+    assert.equal(stopAborted, false)
+    await vi.advanceTimersByTimeAsync(1)
+    assert.equal(stopAborted, true)
+  } finally { vi.useRealTimers() }
+})
+
+test('an ACKed request timeout stops the server and preserves the timeout failure', async () => {
+  vi.useFakeTimers()
+  try {
+    let stops = 0
+    const client = new DoubaoClient({ session, timeoutMs: 50, fetch: async url => {
+      if (path(url) === PATHS.breakStream) { stops++; throw new Error('stop refused') }
+      return new Response(new ReadableStream<Uint8Array>({ start(stream) { stream.enqueue(new TextEncoder().encode(acceptedTurn)) } }))
+    } })
+    const iterator = client.streamWorkChat('hi', { model, requestMode: 'chat' })
+    await iterator.next()
+    const result = iterator.next().catch((error: unknown) => error)
+    await vi.advanceTimersByTimeAsync(50)
+    const error = await result
+    assert.ok(error instanceof DoubaoError)
+    assert.equal(error.code, 'TIMEOUT')
+    assert.equal(stops, 1)
+  } finally { vi.useRealTimers() }
+})
+
+test.each([true, false])('a normally completed turn sends no stop (ACK %s)', async acknowledged => {
+  const requests: string[] = []
+  const controller = new AbortController()
+  const client = new DoubaoClient({ session, fetch: async url => {
+    requests.push(path(url))
+    return new Response((acknowledged ? acceptedTurn : '') + frame('STREAM_CHUNK', textBlock('done')) + end)
+  } })
+  const events = await collect(client.streamWorkChat('hi', { model, requestMode: 'chat', signal: controller.signal }))
+  assert.equal(events.at(-1)?.done, true)
+  controller.abort()
+  assert.deepEqual(requests, [PATHS.chat], 'cleanup must remove the abort listener')
+})
+
+test('cancellation without an ACK never guesses a question to stop', async () => {
+  const requests: string[] = []
+  const controller = new AbortController()
+  const client = new DoubaoClient({ session, fetch: async url => {
+    requests.push(path(url))
+    return new Response(new ReadableStream<Uint8Array>({ start(stream) { stream.enqueue(new TextEncoder().encode(frame('STREAM_CHUNK', textBlock('partial')))) } }))
+  } })
+  const iterator = client.streamWorkChat('hi', { model, requestMode: 'chat', signal: controller.signal })
+  await iterator.next()
+  controller.abort()
+  await assert.rejects(iterator.next(), (error: unknown) => (error as Error).name === 'AbortError')
+  assert.deepEqual(requests, [PATHS.chat])
+})
+
+test('an ACKed 710010702 handoff settles complete before considering cancellation', async () => {
+  let stream: ReadableStreamDefaultController<Uint8Array> | undefined
+  const requests: string[] = []
+  const client = new DoubaoClient({ session, fetch: async url => {
+    const endpoint = path(url)
+    requests.push(endpoint)
+    if (endpoint === PATHS.chat) return new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; controller.enqueue(new TextEncoder().encode(acceptedTurn)) } }))
+    if (endpoint === PATHS.ack) return Response.json({ code: 0, data: { msgs: [{ body: { cmd_call: { id: 'work_apply', input: JSON.stringify({ operations: [{ type: 'write_file', path: 'a.txt', content: 'x' }] }) } } }] } })
+    if (endpoint === PATHS.upload) stream?.enqueue(new TextEncoder().encode(frame('STREAM_ERROR', { error_code: 710010702 })))
+    if (endpoint === PATHS.complete) await new Promise(resolve => setTimeout(resolve, 5))
+    return Response.json({ code: 0 })
+  } })
+  const events = await collect(client.streamWorkChat('write', { model, declaredTools: [{ type: 'function', function: { name: 'write_file' } }] }))
+  assert.equal(events.at(-1)?.handoff, true)
+  assert.equal(events.at(-1)?.toolCalls?.length, 1)
+  assert.deepEqual(requests, [PATHS.chat, PATHS.ack, PATHS.upload, PATHS.complete])
+})
+
+test('signed-page generations are stopped through the same bridge with an independent signal', async () => {
+  const controller = new AbortController()
+  let direct = 0, stopped = 0
+  const bridgeTransport: BridgeTransport = {
+    available: async () => true,
+    ensure: async () => true,
+    json: async (url, _body, _port, signal) => {
+      if (path(url) === PATHS.identity) return { status: 200, text: JSON.stringify({ data: { name: '测试账号', user_id_str: 'bridge-user', error_code: 0 } }) }
+      assert.equal(path(url), PATHS.breakStream)
+      assert.equal(signal?.aborted, false)
+      stopped++
+      return { status: 200, text: '{"code":0}' }
+    },
+    stream: async function * (_url, _body, _port, signal) {
+      yield acceptedTurn
+      await pendingUntilAbort(signal)
+    },
+  }
+  const client = new DoubaoClient({ session, identity: { userId: 'bridge-user' }, bridge: true, bridgeTransport,
+    fetch: async () => { direct++; return Response.json({ code: 710022004, decision: { type: 'verify' } }, { status: 429 }) },
+  })
+  const iterator = client.streamWorkChat('hi', { model, requestMode: 'chat', signal: controller.signal })
+  await iterator.next()
+  controller.abort()
+  await assert.rejects(iterator.next(), (error: unknown) => (error as Error).name === 'AbortError')
+  assert.equal(stopped, 1)
+  assert.equal(direct, 1)
+})
+
+const imageBlock = (url: string, variant = 'image_ori_raw'): unknown => ({
+  block_type: 2074, block_id: 'image-result', content: { creation_block: { creations: [{
+    id: 'image-task', image: { [variant]: { url, width: 1024, height: 1024 } },
+  }] } },
+})
+
+test.each(['STREAM_MSG_NOTIFY', 'STREAM_CHUNK', 'CHUNK_DELTA', 'FULL_MSG_NOTIFY'])('%s image-only turns finish without an empty-response error', async eventName => {
+  const image = imageBlock('https://p1-doubao-image.byteimg.com/original.png')
+  const payload = eventName === 'STREAM_MSG_NOTIFY' ? { content: { content_block: [image] } } : image
+  const client = new DoubaoClient({ session, fetch: async () => new Response(frame(eventName, payload) + end) })
+  const events = await collect(client.streamWorkChat('生成图片', { model, requestMode: 'chat', skill: 'imageGen' }))
+  assert.equal(events.flatMap(event => event.images ?? []).length, 1)
+  assert.equal(events.flatMap(event => event.images ?? [])[0].url, 'https://p1-doubao-image.byteimg.com/original.png')
+  assert.equal(events.at(-1)?.done, true)
+})
+
+test('image previews are emitted once and a better URL for the same task produces an update', async () => {
+  const preview = imageBlock('https://p1-doubao-image.byteimg.com/preview.png', 'image_preview')
+  const original = imageBlock('https://p1-doubao-image.byteimg.com/original.png')
+  const client = new DoubaoClient({ session, fetch: async () => new Response(
+    frame('STREAM_CHUNK', preview) + frame('STREAM_CHUNK', preview) + frame('STREAM_CHUNK', original) + end,
+  ) })
+  const events = await collect(client.streamWorkChat('生成图片', { model, requestMode: 'chat', skill: 'imageGen' }))
+  const updates = events.filter(event => event.images)
+  assert.equal(updates.length, 2)
+  assert.equal(updates[0].images?.[0].url, 'https://p1-doubao-image.byteimg.com/preview.png', 'later upgrades must not mutate an earlier event')
+  assert.equal(updates[1].images?.[0].url, 'https://p1-doubao-image.byteimg.com/original.png')
+})
+
+test('work client forwards project binding and image skill into a new chat request', async () => {
+  let body: Record<string, unknown> | undefined
+  const client = new DoubaoClient({ session, fetch: async (_url, init) => {
+    body = record(JSON.parse(String(init?.body)))
+    return new Response(frame('STREAM_CHUNK', imageBlock('https://p1-doubao-image.byteimg.com/original.png')) + end)
+  } })
+  await collect(client.streamWorkChat('生成图片', { model, requestMode: 'chat', project: { projectId: '123', projectName: 'Project' }, skill: 'imageGen' }))
+  assert.equal(record(record(body?.option)?.conversation_init_option)?.project_id, '123')
+  assert.equal(record(JSON.parse(String(record(body?.ext)?.input_skill)))?.skill_id, '3')
 })

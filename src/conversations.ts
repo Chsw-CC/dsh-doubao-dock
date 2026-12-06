@@ -19,6 +19,8 @@ export interface WorkConversation {
 export interface ConversationStore {
   get(sessionId: string, account: Account): WorkConversation | undefined
   set(sessionId: string, account: Account, value: WorkConversation): void
+  /** Remove a rejected cloud cursor while retaining unrelated account bindings. */
+  forget(sessionId: string, account: Account): void
 }
 
 interface Binding {
@@ -119,6 +121,13 @@ export class MemoryConversationStore implements ConversationStore {
     this.commit(entryKey, binding, bytes, singleBytes)
   }
 
+  forget(sessionId: string, account: Account): void {
+    const entryKey = key(owner(sessionId, account))
+    if (!this.bindings.delete(entryKey)) return
+    this.bindingBytes.delete(entryKey)
+    this.bytes = serializedBytes([...this.bindings.values()])
+  }
+
   protected commit(entryKey: string, binding: Binding, bytes: number, singleBytes: number): void {
     this.bindings.set(entryKey, binding)
     this.bindingBytes.set(entryKey, singleBytes)
@@ -157,7 +166,21 @@ export class FileConversationStore extends MemoryConversationStore {
   protected override commit(entryKey: string, binding: Binding, bytes: number, singleBytes: number): void {
     const draft = new Map(this.bindings)
     draft.set(entryKey, binding)
-    const serialized = serialize([...draft.values()])
+    this.persist([...draft.values()])
+    super.commit(entryKey, binding, bytes, singleBytes)
+  }
+
+  override forget(sessionId: string, account: Account): void {
+    const entryKey = key(owner(sessionId, account))
+    if (!this.bindings.has(entryKey)) return
+    const draft = new Map(this.bindings)
+    draft.delete(entryKey)
+    this.persist([...draft.values()])
+    super.forget(sessionId, account)
+  }
+
+  private persist(bindings: readonly Binding[]): void {
+    const serialized = serialize(bindings)
     mkdirSync(this.directory, { recursive: true, mode: 0o700 })
     chmodSync(this.directory, 0o700)
     const temporary = join(this.directory, `.conversation-bindings-${randomUUID()}.tmp`)
@@ -165,7 +188,6 @@ export class FileConversationStore extends MemoryConversationStore {
       writeFileSync(temporary, serialized, { mode: 0o600, flag: 'wx' })
       chmodSync(temporary, 0o600)
       renameSync(temporary, this.file)
-      super.commit(entryKey, binding, bytes, singleBytes)
     } finally {
       try { rmSync(temporary, { force: true }) } catch { /* Preserve the committed replacement or original write error. */ }
     }

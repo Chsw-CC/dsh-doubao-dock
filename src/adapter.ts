@@ -1,7 +1,9 @@
 /** Native Harness adapter for the Doubao subscription account's Work mode. */
 import { createHash, randomUUID } from 'node:crypto'
 import type { Account, ModelConfig } from './types.js'
-import { DoubaoClient, DoubaoError } from './doubao/client.js'
+import { DOUBAO_PROMPT_MAX_BYTES, DoubaoClient, DoubaoError, WorkRequestError, type DoubaoClientOptions } from './doubao/client.js'
+import { mergeImage, type DoubaoImage } from './doubao/protocol.js'
+import { createThinkingLoopGuard, thinkingGuardEnabled } from './doubao/thinking-guard.js'
 import { acquireAccountGeneration } from './doubao/generation-queue.js'
 import { getAccountScheduler } from './doubao/request-scheduler.js'
 export { ACCOUNT_GENERATION_QUEUE_LIMIT } from './doubao/generation-queue.js'
@@ -42,7 +44,9 @@ export interface AdapterDeps {
   attachments?: () => unknown
   onError?: (error: unknown, account?: Account) => void
   createClient?: (account: Account) => DoubaoClient
+  clientOptions?: Partial<DoubaoClientOptions>
   conversations?: ConversationStore
+  project?: () => { projectId: string; projectName?: string } | undefined
 }
 
 function flatten(content: Block[] | string): string {
@@ -192,7 +196,7 @@ export class DoubaoAdapter extends LlmAdapterBase {
     const old = this.clients.get(signature)
     if (old) return old
     this.clients.clear()
-    const client = this.deps.createClient?.(account) ?? new DoubaoClient({ session: account.session, accountId: account.id })
+    const client = this.deps.createClient?.(account) ?? new DoubaoClient({ session: account.session, accountId: account.id, identity: account.identity, ...this.deps.clientOptions })
     this.clients.set(signature, client)
     return client
   }
@@ -291,10 +295,11 @@ export class DoubaoAdapter extends LlmAdapterBase {
       if (!current) throw new DoubaoError('请先在豆包驿站登录豆包账号。', 'MISSING_CREDENTIAL', 401)
       if (!model || model.mode !== 'work') throw new DoubaoError('请选择已配置的豆包工作模型。', 'UNKNOWN_MODEL', 422)
       const compaction = options.purpose === 'compaction'
-      const tools: InboundTool[] = model.tools && !compaction ? (options.tools ?? []).map(tool => ({ type: 'function', function: {
+      const imageTurn = !compaction && model.id === 'image-gen'
+      const tools: InboundTool[] = model.tools && !compaction && !imageTurn ? (options.tools ?? []).map(tool => ({ type: 'function', function: {
         name: tool.name, description: tool.description ?? '', parameters: typeof tool.parameters === 'object' && tool.parameters !== null ? tool.parameters as Record<string, unknown> : { type: 'object', properties: {} },
       } })) : []
-      const sessionId = compaction ? undefined : options.sessionId || undefined
+      const sessionId = compaction || imageTurn ? undefined : options.sessionId || undefined
       if (sessionId) {
         const key = JSON.stringify([sessionId, current.id, current.identity?.userId ?? null])
         if (this.activeConversations.has(key)) throw new DoubaoError('当前会话已有进行中的豆包请求，请等待该请求结束。', 'CONVERSATION_BUSY', 409)
@@ -308,14 +313,16 @@ export class DoubaoAdapter extends LlmAdapterBase {
       options.signal?.throwIfAborted()
       if (this.deps.isAccountCurrent && !this.deps.isAccountCurrent(current)) throw new DoubaoError('账号已移除或会话已更新，请重新发起请求。', 'ACCOUNT_CHANGED', 409, undefined, true)
       const client = this.client(structuredClone(current))
+      const project = this.deps.project?.()
       let conversation: WorkConversation | undefined = sessionId ? this.conversations.get(sessionId, current) : undefined
       // Old bindings were created only through the native task protocol. Keep
       // that protocol while resuming them; new text-only threads need no sandbox.
-      const requestMode: 'chat' | 'task' = !compaction && conversation && conversation.requestMode === undefined
+      const requestMode: 'chat' | 'task' = imageTurn ? 'chat' : !compaction && conversation && conversation.requestMode === undefined
         ? 'task' : tools.length ? 'task' : 'chat'
       // A protocol change starts a new upstream thread with the full Harness
       // history. An old cursor or suffix is not valid in the other protocol.
       if (conversation && (conversation.requestMode ?? 'task') !== requestMode) conversation = undefined
+      const startedWithContinuation = conversation !== undefined
       const messages = projectMessages(options.messages ?? [], options.signal)
       const context = {
         systemHash: semanticHash({ system: options.system ?? '', model: { id: model.id, modelItemKey: model.modelItemKey, mode: model.mode } }),
@@ -323,11 +330,12 @@ export class DoubaoAdapter extends LlmAdapterBase {
         messageHashes: messages.map(message => message.hash),
       }
       const previous = conversation?.context
-      const incremental = !options.purpose && previous !== undefined && previous.messageHashes.length > 0
+      let incremental = !options.purpose && previous !== undefined && previous.messageHashes.length > 0
         && previous.systemHash === context.systemHash && previous.toolsHash === context.toolsHash
         && previous.messageHashes.length < context.messageHashes.length
         && previous.messageHashes.every((hash, index) => context.messageHashes[index] === hash)
-      const prompt = incremental ? messages.slice(previous.messageHashes.length).map(message => message.text).join('\n\n') : buildWorkPrompt(options, tools)
+      const fullPrompt = (): string => `${imageTurn ? '生成图片：' : ''}${buildWorkPrompt(options, tools)}`
+      let prompt = incremental && previous ? messages.slice(previous.messageHashes.length).map(message => message.text).join('\n\n') : fullPrompt()
       if (sessionId) {
         // A failed or cancelled attempt may have changed the cloud thread even without a new ACK.
         if (conversation) {
@@ -340,38 +348,75 @@ export class DoubaoAdapter extends LlmAdapterBase {
       let fenceSeen = false
       let ended = false
       let localCalls: EmulatedToolCall[] = []
+      let retriedFresh = false
+      const images: DoubaoImage[] = []
       // Harness materializes the normal model default before invoking compaction.
       const reasoningEffort = compaction ? model.reasoningLevels?.[0]?.id ?? '3' : options.reasoningEffort ?? model.defaultReasoningEffort
-      for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort, requestMode, requestKind: compaction ? 'compaction' : 'harness', declaredTools: tools, signal: options.signal, onProgress: progress, ...(conversation ? { conversation, clearContext: !incremental } : {}) })) {
-        if (sessionId && event.conversation) {
-          const { context: _upstreamContext, ...cursor } = event.conversation
-          conversation = { ...(conversation?.conversationId === cursor.conversationId ? conversation : {}), ...cursor, requestMode }
-          this.conversations.set(sessionId, current, conversation)
-        }
-        // An ACK can arrive with cancellation: retain its accepted thread before stopping output.
-        options.signal?.throwIfAborted()
-        if (event.text || event.reasoning || event.conversationId || event.toolCalls?.length || event.handoff || event.done) progress()
-        if (event.reasoning) {
-          if (!reasoningBlock) { reasoningBlock = { index: nextIndex++, text: '' }; yield { type: 'block-start', index: reasoningBlock.index, blockType: 'reasoning' } }
-          reasoningBlock.text += event.reasoning
-          yield { type: 'reasoning-delta', index: reasoningBlock.index, text: event.reasoning }
-        }
-        if (event.text) {
-          if (!tools.length) yield* emitText(event.text)
-          else {
-            pendingText += event.text
-            if (!fenceSeen) {
-              const fence = pendingText.indexOf('```')
-              if (fence >= 0) { yield* emitText(pendingText.slice(0, fence)); pendingText = pendingText.slice(fence); fenceSeen = true }
-              else if (pendingText.length > 2) { yield* emitText(pendingText.slice(0, -2)); pendingText = pendingText.slice(-2) }
+      for (;;) {
+        const guard = thinkingGuardEnabled() ? createThinkingLoopGuard() : undefined
+        let reasoningStopped = false
+        let receivedOutput = false
+        try {
+          for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort, requestMode, requestKind: compaction ? 'compaction' : 'harness', declaredTools: tools, ...(imageTurn ? { skill: 'imageGen' as const } : {}), ...(project ? { project } : {}), signal: options.signal, onProgress: progress, ...(conversation ? { conversation, clearContext: !incremental } : {}) })) {
+            if (sessionId && event.conversation) {
+              const { context: _upstreamContext, ...cursor } = event.conversation
+              conversation = { ...(conversation?.conversationId === cursor.conversationId ? conversation : {}), ...cursor, requestMode }
+              this.conversations.set(sessionId, current, conversation)
             }
+            // An ACK can arrive with cancellation: retain its accepted thread before stopping output.
+            options.signal?.throwIfAborted()
+            if (event.text || event.reasoning || event.images?.length || event.conversationId || event.toolCalls?.length || event.handoff || event.done) progress()
+            receivedOutput ||= Boolean(event.text || event.reasoning || event.images?.length || event.toolCalls?.length || event.handoff)
+            if (event.reasoning) {
+              if (!reasoningStopped && guard?.observe(event.reasoning)) reasoningStopped = true
+              if (!reasoningStopped) {
+                if (!reasoningBlock) { reasoningBlock = { index: nextIndex++, text: '' }; yield { type: 'block-start', index: reasoningBlock.index, blockType: 'reasoning' } }
+                reasoningBlock.text += event.reasoning
+                yield { type: 'reasoning-delta', index: reasoningBlock.index, text: event.reasoning }
+              }
+            }
+            if (event.text) {
+              if (!tools.length) yield* emitText(event.text)
+              else {
+                pendingText += event.text
+                if (!fenceSeen) {
+                  const fence = pendingText.indexOf('```')
+                  if (fence >= 0) { yield* emitText(pendingText.slice(0, fence)); pendingText = pendingText.slice(fence); fenceSeen = true }
+                  else if (pendingText.length > 2) { yield* emitText(pendingText.slice(0, -2)); pendingText = pendingText.slice(-2) }
+                }
+              }
+            }
+            for (const image of event.images ?? []) mergeImage(images, image)
+            if (event.toolCalls) localCalls = event.toolCalls
+            if (event.handoff && event.toolCalls?.length) ended = true
+            if (event.done) ended = true
           }
+          break
+        } catch (error) {
+          const retryable = !retriedFresh && startedWithContinuation && sessionId !== undefined && conversation !== undefined && !options.signal?.aborted
+            && error instanceof WorkRequestError && error.code === 'INVALID_REQUEST'
+            && error.upstreamCode === 710020202 && error.promptBytes <= DOUBAO_PROMPT_MAX_BYTES
+            && !receivedOutput && !textBlock && !reasoningBlock && !pendingText && !localCalls.length && !images.length && !ended
+          if (!retryable) throw error
+          // Finish cleanup of the rejected continuation before trying the full history once.
+          const freshPrompt = fullPrompt()
+          if (Buffer.byteLength(freshPrompt, 'utf8') > DOUBAO_PROMPT_MAX_BYTES) throw error
+          this.conversations.forget(sessionId, current)
+          retriedFresh = true
+          conversation = undefined
+          incremental = false
+          prompt = freshPrompt
+          pendingText = ''
+          fenceSeen = false
+          ended = false
+          localCalls = []
+          images.length = 0
+          nextIndex = 0
         }
-        if (event.toolCalls) localCalls = event.toolCalls
-        if (event.handoff && event.toolCalls?.length) ended = true
-        if (event.done) ended = true
       }
       if (!ended) throw new DoubaoError('工作响应未完成，未执行模型提出的工具调用。', 'STREAM_CLOSED', 502)
+      if (compaction && images.length && !textBlock) throw new DoubaoError('上下文压缩未返回文本摘要。', 'EMPTY_RESPONSE', 502)
+      if (!compaction && images.length) yield* emitText(images.map(image => `![生成图片](${image.url})`).join('\n\n'))
       const parsed = tools.length ? parseToolCalls(pendingText, tools, () => `doubao-${randomUUID()}`) : { text: '', calls: [], rejectedCalls: false }
       yield* emitText(parsed.text)
       if (parsed.rejectedCalls && !parsed.calls.length && !localCalls.length) throw new DoubaoError('模型提出的工具未在本轮声明，或参数不符合声明，调用未执行。', 'INVALID_TOOL_CALL', 422)

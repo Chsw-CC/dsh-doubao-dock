@@ -1,24 +1,52 @@
-import { existsSync,mkdirSync,readFileSync,renameSync,writeFileSync,chmodSync,rmSync,statSync } from 'node:fs'
+import { existsSync,mkdirSync,renameSync,writeFileSync,chmodSync,rmSync,openSync,closeSync,readSync,fstatSync,fsyncSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash,randomUUID } from 'node:crypto'
 import type { DockState, Account, PublicAccount, DoubaoSessionSecret, SessionIdentity, Health, QuotaSummary, CheckinStatus, CheckinCheck, VerifiedAccountImport, Activity, ActivityMetadata, ActivityItem } from './types.js'
 import { text,validateSession,validateModels,object,InputError } from './validation.js'
+import { sealSecret,unsealSecret } from './sealed-store.js'
 export function configDirectory(env:NodeJS.ProcessEnv=process.env):string{return env.DOUBAO_DOCK_HOME||join(env.APPDATA||env.XDG_CONFIG_HOME||join(homedir(),'.config'),'dsh-doubao-dock')}
 const ACTIVITY_LOG_MAX_BYTES=1024*1024
+const STATE_MAX_LOGICAL_BYTES=4_000_000
+const STATE_MAX_ENCODED_BYTES=6_000_000
+interface RecoveryAccount extends Omit<Account,'session'>{backupFile?:string}
+export interface CredentialRecoverySummary {
+  accountCount:number
+  accounts:Array<{id:string;label:string}>
+  backupFiles:string[]
+  pendingBackup:boolean
+}
 function empty():DockState{return{version:2,accounts:[],activeAccountId:null,autoSwitch:false,accountPoolIds:[],models:[],activities:[],health:{},quota:{},autoCheckin:false,checkins:{},checkinChecks:{}}}
 export class DockStore {
   private data:DockState
+  private recoveryAccounts:RecoveryAccount[]=[]
+  private recoverySource?:string
+  private readonly sealedSessions=new Map<string,{hash:string;sealed:string}>()
   readonly file:string
   constructor(readonly directory=configDirectory()){
     this.file=join(directory,'state.json');this.data=empty()
+    let migrated=false,newRecovery=false
     if(existsSync(this.file)){
       try{
-        if(statSync(this.file).size>4_000_000)throw Error()
-        const raw=object(JSON.parse(readFileSync(this.file,'utf8')))
+        const source=readBoundedState(this.file),raw=object(JSON.parse(source))
         if(raw.version!==2||!Array.isArray(raw.accounts)||raw.accounts.length>50)throw Error()
-        const accounts:Account[]=raw.accounts.map(row=>{const a=object(row);if(!['browser','manual','local'].includes(String(a.source)))throw Error();return{id:text(a.id,'账号ID'),label:text(a.label,'账号名称',80),session:validateSession(a.session),source:a.source as Account['source'],createdAt:text(a.createdAt,'创建时间'),identity:readIdentity(a.identity)}})
-        if(new Set(accounts.map(a=>a.id)).size!==accounts.length)throw Error()
+        this.recoveryAccounts=readRecoveryAccounts(raw.credentialRecovery)
+        const ids=new Set<string>(),accounts:Account[]=[]
+        for(const row of raw.accounts){
+          const a=object(row),metadata=readAccountMetadata(a)
+          if(ids.has(metadata.id))throw Error()
+          ids.add(metadata.id)
+          const sessionRow=object(a.session)
+          if(typeof sessionRow.sealed==='string'){
+            try{
+              const session=validateSession(JSON.parse(unsealSecret(directory,sessionRow.sealed)))
+              accounts.push({...metadata,session})
+              if(process.platform==='win32'&&sessionRow.sealed.startsWith('dpapi:'))this.sealedSessions.set(metadata.id,{hash:sessionHash(session),sealed:sessionRow.sealed})
+            }catch{
+              this.recoveryAccounts.push(metadata);this.recoverySource=source;newRecovery=true
+            }
+          }else{accounts.push({...metadata,session:validateSession(a.session)});migrated=true}
+        }
         this.data={...empty(),accounts,models:validateModels(raw.models),activeAccountId:accounts.some(a=>a.id===raw.activeAccountId)?raw.activeAccountId as string:accounts[0]?.id??null}
         this.data.accountPoolIds=Array.isArray(raw.accountPoolIds)?[...new Set(raw.accountPoolIds.filter((id):id is string=>typeof id==='string'&&accounts.some(account=>account.id===id)))]:[]
         this.data.autoSwitch=raw.autoSwitch===true&&this.data.accountPoolIds.length>0
@@ -28,8 +56,42 @@ export class DockStore {
         if(raw.checkins&&typeof raw.checkins==='object'&&!Array.isArray(raw.checkins))for(const account of accounts){const status=readCheckin((raw.checkins as Record<string,unknown>)[account.id]);if(status)this.data.checkins[account.id]=status}
         if(raw.checkinChecks&&typeof raw.checkinChecks==='object'&&!Array.isArray(raw.checkinChecks))for(const account of accounts){const check=readCheckinCheck((raw.checkinChecks as Record<string,unknown>)[account.id]);if(check)this.data.checkinChecks[account.id]=check}
         if(Array.isArray(raw.activities))this.data.activities=boundedActivities(raw.activities.slice(0,200).flatMap(row=>{const activity=readActivity(row);return activity?[activity]:[]}))
+        if(logicalStateBytes(this.data,this.recoveryAccounts)>STATE_MAX_LOGICAL_BYTES)throw Error('logical state too large')
       }catch{throw new Error('豆包驿站配置无法读取。为保护原数据，已停止加载；请备份并检查 state.json 后重试。')}
     }
+    // A failed migration never replaces the original. Recovery stays usable in
+    // memory even on a read-only filesystem; mutations retry the durable backup.
+    if(migrated||newRecovery){try{this.commit(()=>undefined,[],!newRecovery&&!this.recoveryAccounts.length)}catch{/* Preserve original disk data and allow the login UI to start. */}}
+  }
+  credentialRecovery():CredentialRecoverySummary|undefined{
+    if(!this.recoveryAccounts.length)return undefined
+    return{accountCount:this.recoveryAccounts.length,accounts:this.recoveryAccounts.map(({id,label})=>({id,label})),backupFiles:[...new Set(this.recoveryAccounts.flatMap(account=>account.backupFile?[account.backupFile]:[]))],pendingBackup:this.recoverySource!==undefined}
+  }
+  private preserveRecoverySource():void{
+    if(this.recoverySource===undefined)return
+    mkdirSync(this.directory,{recursive:true,mode:0o700});chmodSync(this.directory,0o700)
+    const backupFile=`state.credential-recovery-${randomUUID()}.json`,path=join(this.directory,backupFile)
+    const fd=openSync(path,'wx',0o600)
+    try{writeFileSync(fd,this.recoverySource,'utf8');fsyncSync(fd)}finally{closeSync(fd)}
+    chmodSync(path,0o600)
+    if(process.platform!=='win32'){
+      const directoryFd=openSync(this.directory,'r')
+      try{fsyncSync(directoryFd)}finally{closeSync(directoryFd)}
+    }
+    // Do not discard the source or permit state replacement until its backup
+    // has been synchronously flushed to disk.
+    for(const account of this.recoveryAccounts)if(!account.backupFile)account.backupFile=backupFile
+    this.recoverySource=undefined
+  }
+  private serialize(draft:DockState,recovery:RecoveryAccount[],createKey:boolean):string{
+    const persisted=structuredClone(draft)
+    for(const account of persisted.accounts){
+      const hash=sessionHash(account.session),cached=process.platform==='win32'?this.sealedSessions.get(account.id):undefined
+      const sealed=cached?.hash===hash?cached.sealed:sealSecret(this.directory,JSON.stringify(account.session),{createKey})
+      if(process.platform==='win32')this.sealedSessions.set(account.id,{hash,sealed})
+      ;(account as unknown as {session:unknown}).session={sealed}
+    }
+    return JSON.stringify({...persisted,...(recovery.length?{credentialRecovery:{version:1,accounts:recovery}}:{})},null,2)+'\n'
   }
   snapshot():DockState
   snapshot<K extends keyof DockState>(...keys:K[]):Pick<DockState,K>
@@ -37,21 +99,30 @@ export class DockStore {
     return structuredClone(keys.length?Object.fromEntries(keys.map(key=>[key,this.data[key]])):this.data)
   }
   mutate<T>(update:(draft:DockState)=>T):T{
+    // Background activity, quota updates and renames cannot create/rotate a
+    // missing recovery key. Only a verified login/import authorizes that step.
+    return this.commit(update,[],!this.recoveryAccounts.length)
+  }
+  private commit<T>(update:(draft:DockState)=>T,recoveredAccountIds:readonly string[],createKey:boolean):T{
     const draft=this.snapshot(),result=update(draft)
-    const serialized=JSON.stringify(draft,null,2)+'\n'
-    if(Buffer.byteLength(serialized,'utf8')>4_000_000)throw new InputError('本机账号配置超过 4 MB 上限，请减少账号或请求身份参数后重试')
+    this.preserveRecoverySource()
+    const recovery=this.recoveryAccounts.filter(account=>!recoveredAccountIds.includes(account.id))
+    if(logicalStateBytes(draft,recovery)>STATE_MAX_LOGICAL_BYTES)throw new InputError('本机账号配置超过 4 MB 上限，请减少账号或请求身份参数后重试')
+    const serialized=this.serialize(draft,recovery,createKey)
+    if(Buffer.byteLength(serialized,'utf8')>STATE_MAX_ENCODED_BYTES)throw new InputError('本机密封账号配置超过存储上限，请减少账号后重试')
     mkdirSync(this.directory,{recursive:true,mode:0o700});chmodSync(this.directory,0o700)
     const tmp=join(this.directory,`.state-${randomUUID()}.tmp`)
-    try{writeFileSync(tmp,serialized,{mode:0o600,flag:'wx'});chmodSync(tmp,0o600);renameSync(tmp,this.file);this.data=draft;return result}finally{try{rmSync(tmp,{force:true})}catch{/* A cleanup failure cannot turn a committed atomic replacement into a failed write. */}}
+    try{writeFileSync(tmp,serialized,{mode:0o600,flag:'wx'});chmodSync(tmp,0o600);renameSync(tmp,this.file);this.data=draft;this.recoveryAccounts=recovery;return result}finally{try{rmSync(tmp,{force:true})}catch{/* A cleanup failure cannot turn a committed atomic replacement into a failed write. */}}
   }
   publicAccounts():PublicAccount[]{return structuredClone(this.data.accounts.map(({session:_session,...account})=>({...account,sessionHint:'已保存',health:this.data.health[account.id],quota:this.data.quota[account.id],checkin:this.data.checkins[account.id],checkinCheck:this.data.checkinChecks[account.id]})))}
   account(id?:string):Account|undefined{const account=this.data.accounts.find(a=>a.id===(id??this.data.activeAccountId));return account?structuredClone(account):undefined}
   saveSession(session:DoubaoSessionSecret,identity:SessionIdentity,label:string|undefined,source:Account['source']):{id:string;updated:boolean}{
     const secret=validateSession(session),safeIdentity=readIdentity(identity)
     const existing=safeIdentity?.userId?this.data.accounts.find(a=>a.identity?.userId===safeIdentity.userId):undefined
-    const id=existing?.id??randomUUID(),accountLabel=text(label||existing?.label||safeIdentity?.nickname?.slice(0,80)||'豆包工作账号','账号名称',80)
-    this.mutate(d=>{if(!existing&&d.accounts.length>=50)throw new InputError('最多保存 50 个账号');const a:Account={id,label:accountLabel,session:secret,identity:safeIdentity,source,createdAt:existing?.createdAt??new Date().toISOString()};if(existing)d.accounts[d.accounts.findIndex(x=>x.id===id)]=a;else d.accounts.push(a);if(!existing)d.activeAccountId=id;delete d.health[id];delete d.quota[id];delete d.checkinChecks[id];if(!['success','already'].includes(d.checkins[id]?.status))delete d.checkins[id]})
-    return{id,updated:Boolean(existing)}
+    const recovered=safeIdentity?.userId?this.recoveryAccounts.find(a=>a.identity?.userId===safeIdentity.userId):undefined
+    const id=existing?.id??recovered?.id??randomUUID(),accountLabel=text(label||existing?.label||recovered?.label||safeIdentity?.nickname?.slice(0,80)||'豆包工作账号','账号名称',80)
+    this.commit(d=>{if(!existing&&d.accounts.length>=50)throw new InputError('最多保存 50 个账号');const a:Account={id,label:accountLabel,session:secret,identity:safeIdentity,source,createdAt:existing?.createdAt??recovered?.createdAt??new Date().toISOString()};if(existing)d.accounts[d.accounts.findIndex(x=>x.id===id)]=a;else d.accounts.push(a);if(!existing)d.activeAccountId=id;delete d.health[id];delete d.quota[id];delete d.checkinChecks[id];if(!['success','already'].includes(d.checkins[id]?.status))delete d.checkins[id]},recovered?[recovered.id]:[],true)
+    return{id,updated:Boolean(existing||recovered)}
   }
   importAccounts(entries:readonly VerifiedAccountImport[]):{added:number;updated:number;changedSessionIds:string[]}{
     const unique=new Map<string,VerifiedAccountImport>()
@@ -60,22 +131,25 @@ export class DockStore {
       unique.set(userId,{label:text(entry.label,'账号名称',80),session:validateSession(entry.session),identity:{...identity,userId}})
     }
     if(!unique.size)return{added:0,updated:0,changedSessionIds:[]}
-    return this.mutate(d=>{
-      const added=[...unique.keys()].filter(userId=>!d.accounts.some(account=>account.identity?.userId===userId)).length
-      if(d.accounts.length+added>50)throw new InputError('导入后将超过最多 50 个账号的上限，请先移除部分账号')
+    const recovered=this.recoveryAccounts.filter(account=>account.identity?.userId&&unique.has(account.identity.userId))
+    return this.commit(d=>{
+      const incoming=[...unique.keys()].filter(userId=>!d.accounts.some(account=>account.identity?.userId===userId))
+      const added=incoming.filter(userId=>!recovered.some(account=>account.identity?.userId===userId)).length
+      if(d.accounts.length+incoming.length>50)throw new InputError('导入后将超过最多 50 个账号的上限，请先移除部分账号')
       const active=d.activeAccountId,hadAccounts=d.accounts.length>0,changedSessionIds:string[]=[]
       for(const entry of unique.values()){
         const existing=d.accounts.find(account=>account.identity?.userId===entry.identity.userId)
-        const id=existing?.id??randomUUID()
-        if(existing&&JSON.stringify(existing.session)!==JSON.stringify(entry.session))changedSessionIds.push(id)
-        const account:Account={id,label:entry.label,session:entry.session,identity:entry.identity,source:'manual',createdAt:existing?.createdAt??new Date().toISOString()}
+        const recoveredAccount=recovered.find(account=>account.identity?.userId===entry.identity.userId)
+        const id=existing?.id??recoveredAccount?.id??randomUUID()
+        if(recoveredAccount||(existing&&JSON.stringify(existing.session)!==JSON.stringify(entry.session)))changedSessionIds.push(id)
+        const account:Account={id,label:entry.label,session:entry.session,identity:entry.identity,source:'manual',createdAt:existing?.createdAt??recoveredAccount?.createdAt??new Date().toISOString()}
         if(existing)d.accounts[d.accounts.findIndex(row=>row.id===id)]=account;else d.accounts.push(account)
         delete d.health[id];delete d.quota[id];delete d.checkinChecks[id]
         if(!['success','already'].includes(d.checkins[id]?.status))delete d.checkins[id]
       }
       d.activeAccountId=hadAccounts?active:d.accounts[0]?.id??null
       return{added,updated:unique.size-added,changedSessionIds}
-    })
+    },recovered.map(account=>account.id),true)
   }
   rename(id:string,label:unknown):void{const value=text(label,'账号名称',80);this.mutate(d=>{const a=d.accounts.find(a=>a.id===id);if(!a)throw new InputError('账号不存在');a.label=value})}
   activity(action:string,status:'success'|'error',metadata?:ActivityMetadata):void{
@@ -83,6 +157,33 @@ export class DockStore {
     if(!activity)return
     this.mutate(d=>{d.activities=boundedActivities([activity,...d.activities])})
   }
+}
+function sessionHash(session:DoubaoSessionSecret):string{return createHash('sha256').update(JSON.stringify(session)).digest('base64url')}
+function logicalStateBytes(state:DockState,recovery:RecoveryAccount[]):number{return Buffer.byteLength(JSON.stringify({...state,...(recovery.length?{credentialRecovery:{version:1,accounts:recovery}}:{})},null,2)+'\n','utf8')}
+function readBoundedState(path:string):string{
+  const fd=openSync(path,'r')
+  try{
+    if(fstatSync(fd).size>STATE_MAX_ENCODED_BYTES)throw Error('state too large')
+    const buffer=Buffer.allocUnsafe(STATE_MAX_ENCODED_BYTES+1)
+    let size=0,count=0
+    do{count=readSync(fd,buffer,size,buffer.length-size,null);size+=count}while(count&&size<buffer.length)
+    if(size>STATE_MAX_ENCODED_BYTES)throw Error('state too large')
+    return buffer.subarray(0,size).toString('utf8')
+  }finally{closeSync(fd)}
+}
+function readAccountMetadata(a:Record<string,unknown>):Omit<Account,'session'>{
+  if(!['browser','manual','local'].includes(String(a.source)))throw Error()
+  return{id:text(a.id,'账号ID'),label:text(a.label,'账号名称',80),source:a.source as Account['source'],createdAt:text(a.createdAt,'创建时间'),identity:readIdentity(a.identity)}
+}
+function readRecoveryAccounts(value:unknown):RecoveryAccount[]{
+  if(value===undefined)return[]
+  const raw=object(value)
+  if(raw.version!==1||!Array.isArray(raw.accounts)||raw.accounts.length>1000)throw Error()
+  return raw.accounts.map(row=>{
+    const account=object(row),backupFile=text(account.backupFile,'凭据恢复备份文件',100)
+    if(!/^state\.credential-recovery-[a-f0-9-]+\.json$/.test(backupFile))throw Error()
+    return{...readAccountMetadata(account),backupFile}
+  })
 }
 function boundedActivities(activities:readonly Activity[]):Activity[]{
   const result:Activity[]=[]

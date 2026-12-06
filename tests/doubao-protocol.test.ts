@@ -166,15 +166,123 @@ test('SSE frame parser retains event names, CRLF, partial tails and reasoning pa
   assert.deepEqual(collectText({ block_type: 10000, block_id: 'answer', content: { text_block: { text: '答案' } } }, state), { text: '答案', reasoning: '' })
 })
 
-test('late thinking finish titles never hijack id-less answer deltas; cumulative summaries deduplicate', () => {
+test('late thinking finish titles never hijack id-less answer deltas', () => {
   const state = blockState()
   collectText({ block_type: 10040, block_id: 'thinking', is_finish: false }, state)
   assert.equal(collectText({ text: '公开摘要' }, state).reasoning, '公开摘要')
   collectText({ block_type: 10000, block_id: 'answer', content: { text_block: { text: '' } } }, state)
   collectText({ block_type: 10040, block_id: 'thinking', is_finish: true, content: { thinking_block: { finish_title: '核对完成' } } }, state)
   assert.equal(collectText({ text: '最终答案' }, state).text, '最终答案')
-  const summary = (text: string) => collectText({ block_type: 10000, block_id: 'sum', parent_id: 'thinking', is_finish: true, content: { text_block: { summary: text } } }, state).reasoning
+})
+
+test.each([['哈', '哈哈'], ['1', '10'], ['哈', '哈']])('ordinary text and summary deltas append %s + %s verbatim', (first, second) => {
+  for (const field of ['text', 'summary'] as const) {
+    const state = blockState()
+    const update = (value: string) => collectText({ block_type: field === 'summary' ? 10040 : 10000, block_id: 'same-block', content: { text_block: { [field]: value } } }, state)
+    const output = [update(first), update(second)]
+    assert.equal(output.map(part => part[field === 'summary' ? 'reasoning' : 'text']).join(''), first + second)
+  }
+  const state = blockState()
+  assert.equal(collectText({ id: 'answer', text: first }, state).text, first)
+  assert.equal(collectText({ id: 'answer', text: second }, state).text, second)
+})
+
+test.each([false, true])('summary deltas append while identical thinking titles deduplicate (late title: %s)', late => {
+  const state = blockState()
+  const title = { thinking_block: { finish_title: '核对完成' } }
+  const summary = { block_type: 10040, block_id: 'thinking', content: { text_block: { summary: '核对完成' }, ...(!late ? title : {}) } }
+  assert.equal(collectText(summary, state).reasoning, '核对完成')
+  if (late) assert.equal(collectText({ block_type: 10040, block_id: 'thinking', is_finish: true, content: title }, state).reasoning, '')
+  assert.equal(collectText(summary, state).reasoning, '核对完成', 'title metadata must not suppress an ordinary summary delta')
+})
+
+// These synthetic tests define the local caller contract, not upstream semantics.
+test('explicit cumulative summary snapshots emit the first value and only new suffixes', () => {
+  const state = blockState()
+  const summary = (text: string) => collectText({ block_type: 10040, block_id: 'sum', content: { text_block: { summary: text } } }, state, 'snapshot').reasoning
   assert.equal(summary('第一步'), '第一步')
+  assert.equal(summary('第一步'), '')
   assert.equal(summary('第一步；第二步'), '；第二步')
   assert.equal(summary('第一步；第二步'), '')
+})
+
+test.each(['text', 'summary'] as const)('first replay suppresses earlier %s deltas only when explicitly identified as a snapshot', field => {
+  const state = blockState()
+  const node = (value: string) => ({ block_type: field === 'summary' ? 10040 : 10000, block_id: 'answer', content: { text_block: { [field]: value } } })
+  const channel = field === 'summary' ? 'reasoning' : 'text'
+  assert.equal(collectText(node('哈'), state)[channel], '哈')
+  assert.equal(collectText(node('哈哈'), state)[channel], '哈哈')
+  assert.equal(collectText(node('哈哈哈'), state, 'snapshot')[channel], '')
+  assert.equal(collectText(node('哈哈哈哈'), state, 'snapshot')[channel], '哈')
+  assert.equal(collectText(node('哈'), state)[channel], '哈')
+  assert.equal(collectText(node('哈哈哈哈哈'), state, 'snapshot')[channel], '')
+})
+
+test('explicit snapshots share identified text history across block and id shapes, including nested blocks', () => {
+  const state = blockState()
+  const block = (text: string) => ({ block_type: 10000, block_id: 'answer', content: { text_block: { text } } })
+  assert.equal(collectText({ content_block: [block('哈')] }, state, 'snapshot').text, '哈')
+  assert.equal(collectText({ id: 'answer', text: '哈' }, state, 'snapshot').text, '')
+  assert.equal(collectText({ data: { content_block: [block('哈哈')] } }, state, 'snapshot').text, '哈')
+  assert.equal(collectText({ id: 'answer', text: '哈哈' }, state, 'snapshot').text, '')
+  assert.equal(collectText(block('哈哈'), blockState(), 'snapshot').text, '哈哈', 'a new stream has no replay baseline')
+})
+
+test('snapshot history is isolated by block, output channel and source field', () => {
+  const state = blockState()
+  const summary = (id: string) => ({ block_type: 10040, block_id: id, content: { text_block: { summary: 'same' } } })
+  assert.equal(collectText(summary('a'), state, 'snapshot').reasoning, 'same')
+  assert.equal(collectText(summary('b'), state, 'snapshot').reasoning, 'same')
+  assert.equal(collectText(summary('a'), state, 'snapshot').reasoning, '')
+  const thinkingText = { block_type: 10040, block_id: 'a', content: { text_block: { text: 'same' } } }
+  assert.equal(collectText(thinkingText, state, 'snapshot').reasoning, 'same', 'summary does not identify text coverage')
+  assert.equal(collectText(thinkingText, state, 'snapshot').reasoning, '')
+  const answer = { block_type: 10000, block_id: 'a', content: { text_block: { text: 'same' } } }
+  assert.equal(collectText(answer, state, 'snapshot').text, 'same', 'reasoning does not identify answer coverage')
+  assert.equal(collectText(answer, state, 'snapshot').text, '')
+})
+
+test('snapshots without stable block identity append, even with the same parent or contents', () => {
+  const state = blockState()
+  collectText({ block_type: 10040, block_id: 'parent' }, state)
+  for (let repeat = 0; repeat < 2; repeat++) {
+    assert.equal(collectText({ text: 'same' }, state, 'snapshot').reasoning, 'same')
+    assert.equal(collectText({ block_type: 10000, content: { text_block: { text: 'same' } } }, state, 'snapshot').text, 'same')
+    assert.equal(collectText({ block_type: 10000, parent_id: 'parent', content: { text_block: { summary: 'same' } } }, state, 'snapshot').reasoning, 'same')
+  }
+})
+
+test('shortened or revised snapshots emit whole values and establish a new baseline', () => {
+  const state = blockState()
+  const snapshot = (text: string) => collectText({ id: 'answer', text }, state, 'snapshot').text
+  assert.equal(snapshot('答案'), '答案')
+  assert.equal(snapshot('答'), '答')
+  assert.equal(snapshot('答'), '')
+  assert.equal(snapshot('答复'), '复')
+  assert.equal(snapshot('修订'), '修订')
+  assert.equal(snapshot('修订'), '')
+  assert.equal(snapshot(''), '')
+  assert.equal(snapshot('修订'), '修订')
+})
+
+test.each(['text', 'summary'] as const)('empty %s block snapshots reset their own baseline', field => {
+  const state = blockState()
+  const snapshot = (value: string) => collectText({ block_type: field === 'summary' ? 10040 : 10000, block_id: 'answer', content: { text_block: { [field]: value } } }, state, 'snapshot')[field === 'summary' ? 'reasoning' : 'text']
+  assert.equal(snapshot('哈'), '哈')
+  assert.equal(snapshot('哈'), '')
+  assert.equal(snapshot(''), '')
+  assert.equal(snapshot('哈'), '哈')
+})
+
+test.each([
+  ['text', 10000, 'text'],
+  ['text', 10040, 'reasoning'],
+  ['summary', 10040, 'reasoning'],
+] as const)('explicitly empty text/summary pairs reset the %s baseline in block type %s', (field, type, channel) => {
+  const state = blockState()
+  const snapshot = (value: string) => collectText({ block_type: type, block_id: 'answer', content: { text_block: { text: '', summary: '', [field]: value } } }, state, 'snapshot')[channel]
+  assert.equal(snapshot('哈'), '哈')
+  assert.equal(snapshot('哈'), '')
+  assert.equal(snapshot(''), '')
+  assert.equal(snapshot('哈'), '哈')
 })
