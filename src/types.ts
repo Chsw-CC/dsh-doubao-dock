@@ -37,6 +37,7 @@ export interface ModelConfig {
   enabled: boolean
   contextWindow: number
   maxTokens: number
+  /** Native image input, configured per model when the upstream menu omits modality metadata. */
   images: boolean
   reasoning: boolean
   tools: boolean

@@ -799,7 +799,7 @@ window.__ModuleLoader__.load({
         if (!model.name?.trim()) return '请填写模型显示名称。'
         if (!Number.isInteger(Number(model.contextWindow)) || Number(model.contextWindow) < MIN_CONTEXT_WINDOW || Number(model.contextWindow) > MAX_CONTEXT_WINDOW) return '上下文长度必须为 81,920–1,000,000 之间的整数。'
         if (!Number.isInteger(Number(model.maxTokens)) || Number(model.maxTokens) < 1 || Number(model.maxTokens) > 8192) return '最大输出必须为 1–8,192 之间的整数。'
-        if (model.images) return '当前版本暂不支持图片输入。'
+        if (model.id === 'image-gen' && model.images) return 'Seedream 生图入口暂未接入图片输入。'
         if (model.mode !== 'work' || !['remote', 'fallback', 'manual'].includes(model.source)) return '工作模型来源无效。'
         if (!['auto', 'enabled', 'disabled'].includes(model.thinking)) return '请选择有效的思考模式。'
         if (model.defaultReasoningEffort !== undefined && (!model.reasoning || !model.reasoningLevels?.some((level) => level.id === model.defaultReasoningEffort))) return '请选择目录提供的默认推理强度。'
@@ -1107,7 +1107,7 @@ window.__ModuleLoader__.load({
         if (busyRef.current || !dirty) return
         const error = validateModels(models)
         if (error) { setModelSaveStatus({ state: 'error', text: error }); return }
-        const submitted = models.map((m) => ({ ...m, contextWindow: Number(m.contextWindow), maxTokens: Number(m.maxTokens), images: false }))
+        const submitted = models.map((m) => ({ ...m, contextWindow: Number(m.contextWindow), maxTokens: Number(m.maxTokens) }))
         busyRef.current = true; stateRevision.current += 1; setBusy('/models/save'); setFlash(null)
         setModelSaveStatus({ state: 'saving', text: '正在保存模型配置…' })
         let saved = false
@@ -1264,7 +1264,9 @@ window.__ModuleLoader__.load({
                   h('label', { className: 'dbd-model-title', htmlFor: `dbd-model-check-${model.id}` }, h('strong', null, model.name)),
                   modelBadges(model).map((tag) => h('span', { className: 'dbd-badge dbd-model-badge', 'data-promo': tag.promo, key: tag.text }, tag.text))),
                 h('div', { className: 'dbd-model-controls' },
-                  h('label', { className: 'dbd-model-flag', title: '当前版本暂不支持图片输入' }, h('input', { type: 'checkbox', checked: false, disabled: true, 'aria-label': `图片输入 — ${model.name}` }), '图片'),
+                  model.id === 'image-gen'
+                    ? h('span', { className: 'dbd-model-flag', 'data-checked': true, title: '此入口通过 Seedream 生成图片，暂未接入图片输入', 'aria-label': `生图输出 — ${model.name}` }, '生图输出')
+                    : h('label', { className: 'dbd-model-flag', 'data-checked': model.images, title: '仅在模型本身支持图片输入时开启；豆包目录未提供图片能力，请按模型实际能力配置' }, h('input', { type: 'checkbox', checked: model.images, disabled: !!busy || !model.enabled, 'aria-label': `图片输入 — ${model.name}`, onChange: (e) => editModel(model.id, 'images', e.target.checked) }), '图片输入'),
                   h('label', { className: 'dbd-model-flag', 'data-checked': model.reasoning && model.thinking !== 'disabled', title: model.reasoning ? '勾选请求开启思考，取消请求关闭思考；实际效果由模型决定' : '当前目录未标记该模型支持思考' }, h('input', { type: 'checkbox', checked: model.reasoning && model.thinking !== 'disabled', disabled: !!busy || !model.enabled || !model.reasoning, 'aria-label': `开启思考 — ${model.name}`, onChange: (e) => editModel(model.id, 'thinking', e.target.checked ? 'enabled' : 'disabled') }), '开启思考'))),
               h('div', { className: 'dbd-model-meta' },
                 h('span', null, `上下文预算 ${formatModelTokens(model.contextWindow)}`),

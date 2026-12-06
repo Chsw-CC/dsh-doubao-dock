@@ -189,8 +189,8 @@ Records preserve account-name snapshots after an account is renamed or removed. 
 
 ## Supported scope and notes
 
-- **Supported:** Text workflows, streaming replies, visible reasoning, and Harness tool handoff. Unreleased source also supports Seedream image generation. Harness handles tool execution and approval; the plugin passes requests and results for tools declared in the current turn.
-- **Unavailable:** Image input, Doubao client CUA, and cloud computers.
+- **Supported:** Text workflows, streaming replies, visible reasoning, and Harness tool handoff. Unreleased source also supports image input for ordinary models and Seedream image generation. Enable image input on the Models page only when the model itself supports it; the current Doubao catalog does not provide complete image capability metadata, so the plugin does not enable it for every model. Harness handles tool execution and approval; the plugin passes requests and results for tools declared in the current turn.
+- **Unavailable:** Doubao client CUA and cloud computers.
 - **Account pool:** Automatic switching requires opting in. It tries another selected account only for explicit account allowance or rate-limit errors before any upstream progress is observed.
 - **Check-in:** Manual claims and opt-in automatic check-in cover all saved accounts. Automatic check-in requires the host to be running. Check the official page before retrying an unconfirmed result or responding to a verification requirement.
 - **Locally stored login credentials:** Unreleased source seals saved sessions; exported account backups remain plaintext, and old state or recovery backups may also contain plaintext credentials. Conversation requests are sent to Doubao and create cloud conversations. See [Security](SECURITY.md) for permissions and data handling boundaries.

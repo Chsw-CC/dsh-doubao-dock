@@ -92,6 +92,23 @@ test('catalog refresh preserves a large saved context budget across reloads',asy
  assert.equal(service.getModels()[0].contextWindow,512000)
  assert.equal(new DockStore(store.directory).snapshot().models[0].contextWindow,512000)
 })
+test('catalog refresh preserves image input by literal model key and leaves new models disabled for images',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'doubao-model-images-'));t.onTestFinished(()=>rmSync(dir,{recursive:true,force:true}))
+ const store=new DockStore(dir)
+ store.saveSession(session,{userId:'image-capability-user'},'账号','browser')
+ const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store,createClient:()=>({listModels:async()=>[
+  {...model,id:'changed-catalog-id'},
+  {...model,id:'new-text-model',modelItemKey:'new-key'},
+ ]})as unknown as DoubaoClient})
+ t.onTestFinished(()=>service.dispose())
+ await service.dispatch('POST','/models/save',{models:[{...model,images:true}]})
+ await service.dispatch('POST','/models/discover',{})
+ const models=service.getModels()
+ assert.equal(models.find(row=>row.modelItemKey==='5'&&row.id!=='image-gen')?.images,true)
+ assert.equal(models.find(row=>row.id==='new-text-model')?.images,false)
+ assert.equal(models.find(row=>row.id==='image-gen')?.images,false)
+ assert.equal(new DockStore(dir).snapshot().models.find(row=>row.id==='changed-catalog-id')?.images,true)
+})
 test('HTTP rejects cross-site writes, malformed JSON and unsupported methods',async t=>{
  const{service}=setup(t),server=createServer((req,res)=>{void handleHttp(service,req,res)})
  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));t.onTestFinished(()=>{server.close()});const address=server.address();assert.ok(address&&typeof address==='object')

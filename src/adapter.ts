@@ -1,8 +1,9 @@
 /** Native Harness adapter for the Doubao subscription account's Work mode. */
 import { createHash, randomUUID } from 'node:crypto'
 import type { Account, ModelConfig } from './types.js'
-import { DOUBAO_PROMPT_MAX_BYTES, DoubaoClient, DoubaoError, WorkRequestError, type DoubaoClientOptions } from './doubao/client.js'
+import { DOUBAO_PROMPT_MAX_BYTES, DoubaoClient, DoubaoError, WorkRequestError, type DoubaoClientOptions, type WorkInputImage } from './doubao/client.js'
 import { mergeImage, type DoubaoImage } from './doubao/protocol.js'
+import { MAX_INPUT_IMAGE_BYTES, MAX_INPUT_IMAGES } from './doubao/image-input.js'
 import { createThinkingLoopGuard, thinkingGuardEnabled } from './doubao/thinking-guard.js'
 import { acquireAccountGeneration } from './doubao/generation-queue.js'
 import { getAccountScheduler } from './doubao/request-scheduler.js'
@@ -25,7 +26,7 @@ export type HostChunk =
   | { type: 'text-delta' | 'reasoning-delta'; index: number; text: string }
   | { type: 'tool-call-delta'; index: number; id: string; name?: string; argumentsDelta: string }
   | { type: 'block-end'; index: number; block: Block }
-  | { type: 'finish'; reason: { kind: string; failure?: { message: string; code: string; status?: number } } }
+  | { type: 'finish'; reason: { kind: string; failure?: { message: string; code: string; status?: number; offloadImages?: number } } }
 export interface AccountPoolBinding {
   resolve: () => Account | undefined
   /** Record the failed account and select an untried member from this request's snapshot. */
@@ -51,6 +52,19 @@ export interface AdapterDeps {
 
 function flatten(content: Block[] | string): string {
   return typeof content === 'string' ? content : content.filter(block => block.type === 'text').map(block => block.text ?? '').join('')
+}
+
+interface ProjectedImage { block: Block; name: string }
+interface ProjectedMessage { text: string; hash: string; images: ProjectedImage[] }
+/** Ask Harness to durably omit the oldest images before rebuilding the request. */
+class ImageOffloadRequiredError extends DoubaoError {
+  constructor(readonly offloadImages: number) {
+    super(`请求图片超过 ${MAX_INPUT_IMAGES} 张，需先卸载最早的 ${offloadImages} 张图片。`, 'IMAGE_OFFLOAD_REQUIRED', 422, undefined, true)
+  }
+}
+interface ImageAttachmentService {
+  readImageRequest?: (ref: Record<string, unknown>, target: object, signal?: AbortSignal) => Promise<{ data: Uint8Array; mediaType: string }>
+  readImage?: (ref: Record<string, unknown>, signal?: AbortSignal) => Promise<{ data: Uint8Array }>
 }
 
 /** Title helpers must not create a second account-backed Doubao conversation. */
@@ -94,8 +108,7 @@ function assistantCalls(message: Message): Array<{ id?: string; name?: string; a
   }) : []
 }
 
-function renderMessage(message: Message): string | undefined {
-  const text = flatten(message.content)
+function renderMessage(message: Message, text = flatten(message.content)): string | undefined {
   if (message.role === 'tool') return `[tool result ${message.toolCallId ?? message.source?.callId ?? ''}] ${text}`
   if (message.role === 'assistant') {
     const calls = assistantCalls(message).map(call => '```doubao-tool\n' + JSON.stringify({ name: call.name, arguments: call.arguments }) + '\n```').join('\n')
@@ -114,17 +127,30 @@ function semanticHash(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex')
 }
 
-function projectMessages(messages: readonly Message[], signal?: AbortSignal): Array<{ text: string; hash: string }> {
+function projectMessages(messages: readonly Message[], signal?: AbortSignal): ProjectedMessage[] {
+  let imageIndex = 0
   return messages.flatMap(message => {
     signal?.throwIfAborted()
-    const text = renderMessage(message)
+    const images: ProjectedImage[] = []
+    const content = typeof message.content === 'string' ? message.content : message.content.map(block => {
+      if (block.type === 'text') return block.text ?? ''
+      if (block.type !== 'image') return ''
+      const name = `image-${++imageIndex}`
+      if (block.offloaded === true) return `\n[图片附件 ${name} 已卸载：为符合请求图片上限，未发送图片内容；如需查看，请重新上传。]\n`
+      images.push({ block, name })
+      return `\n[图片附件 ${name}]\n`
+    }).join('')
+    const text = renderMessage(message, content)
     if (text === undefined) return []
-    const projection = message.role === 'assistant'
+    let projection: Record<string, unknown> = message.role === 'assistant'
       ? { role: message.role, text: flatten(message.content), calls: assistantCalls(message) }
       : message.role === 'tool'
         ? { role: message.role, text: flatten(message.content), callId: message.toolCallId ?? message.source?.callId ?? '' }
         : { role: message.role, text: flatten(message.content) }
-    return [{ text, hash: semanticHash(projection) }]
+    if (Array.isArray(message.content) && message.content.some(block => block.type === 'image')) projection = { ...projection, content: message.content.flatMap<Record<string, unknown>>(block => block.type === 'image'
+      ? [{ type: 'image', attachment: block.attachment ?? null, ...(block.offloaded === true ? { offloaded: true } : {}) }]
+      : block.type === 'text' ? [{ type: 'text', text: block.text ?? '' }] : []) }
+    return [{ text, hash: semanticHash(projection), images }]
   })
 }
 
@@ -147,7 +173,7 @@ function modelInfo(provider: string, model: ModelConfig): Record<string, unknown
     { id: '3', name: '低', level: 3 }, { id: '4', name: '中', level: 4 }, { id: '5', name: '高', level: 5 },
   ]
   return {
-    provider, id: model.id, name: model.name, inputModalities: ['text'],
+    provider, id: model.id, name: model.name, inputModalities: model.images ? ['text', 'image'] : ['text'],
     context: { contextWindow: model.contextWindow }, defaultMaxTokens: model.maxTokens,
     ...(model.badge ? { description: model.badge } : {}),
     ...(model.reasoning ? { reasoning: { efforts: levels.map(level => ({ id: level.id, name: level.name })), defaultEffort: levels.find(level => level.id === model.defaultReasoningEffort)?.id ?? levels.at(-1)?.id } } : {}),
@@ -166,7 +192,7 @@ export class DoubaoAdapter extends LlmAdapterBase {
   }
   imageRequestPricing(): undefined { return undefined }
   imageRequestTarget(_provider: string, _model: string, image: { width: number; height: number; bytes: number }): object {
-    return { width: image.width, height: image.height, maxBytes: image.bytes }
+    return { width: image.width, height: image.height, maxBytes: Math.min(image.bytes, MAX_INPUT_IMAGE_BYTES) }
   }
   async listModels(provider: string): Promise<Record<string, unknown>[]> {
     return provider === PROVIDER_ID ? this.deps.getModels().filter(model => model.enabled && model.mode === 'work').map(model => ({
@@ -200,6 +226,35 @@ export class DoubaoAdapter extends LlmAdapterBase {
     this.clients.set(signature, client)
     return client
   }
+  private async readInputImage(image: ProjectedImage, model: ModelConfig, signal?: AbortSignal): Promise<WorkInputImage> {
+    signal?.throwIfAborted()
+    const ref = image.block.attachment
+    if (!ref || typeof ref !== 'object' || Array.isArray(ref)) throw new DoubaoError('图片附件引用无效，请重新上传图片。', 'INVALID_IMAGE', 422, undefined, true)
+    const attachment = ref as Record<string, unknown>
+    let data: Uint8Array, mediaType: unknown
+    try {
+      const service = this.deps.attachments?.() as ImageAttachmentService | undefined
+      if (typeof service?.readImageRequest === 'function') {
+        const target = this.imageRequestTarget(PROVIDER_ID, model.id, { width: attachment.width as number, height: attachment.height as number, bytes: attachment.bytes as number })
+        const image = await service.readImageRequest(attachment, target, signal)
+        data = image.data; mediaType = image.mediaType
+      } else if (typeof service?.readImage === 'function') {
+        data = (await service.readImage(attachment, signal)).data; mediaType = attachment.mediaType
+      } else throw new Error('Image attachment service unavailable')
+    } catch (error) {
+      signal?.throwIfAborted()
+      if (error instanceof Error && error.name === 'AbortError') throw error
+      throw new DoubaoError('图片附件无法读取，请重新上传图片后重试。', 'IMAGE_READ_FAILED', 422, undefined, true)
+    }
+    signal?.throwIfAborted()
+    if (!(data instanceof Uint8Array) || !data.byteLength || typeof mediaType !== 'string' || !/^image\/[a-z0-9.+-]+$/i.test(mediaType)) {
+      throw new DoubaoError('图片附件内容或格式无效，请重新上传图片。', 'INVALID_IMAGE', 422, undefined, true)
+    }
+    return { data, mediaType, name: image.name,
+      ...(typeof attachment.width === 'number' ? { width: attachment.width } : {}),
+      ...(typeof attachment.height === 'number' ? { height: attachment.height } : {}),
+    }
+  }
   private reportFailure(error: unknown, signal?: AbortSignal, account?: Account): void {
     if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) return
     try { void Promise.resolve(this.deps.onError?.(error, account ? structuredClone(account) : undefined)).catch(() => {}) } catch { /* Diagnostics are best effort. */ }
@@ -210,6 +265,7 @@ export class DoubaoAdapter extends LlmAdapterBase {
       message: aborted ? '请求已取消。' : error instanceof Error ? error.message : '豆包工作请求失败。',
       code: aborted ? 'ABORTED' : error instanceof DoubaoError ? error.code : 'UNKNOWN',
       ...(!aborted && error instanceof DoubaoError && error.status ? { status: error.status } : {}),
+      ...(!aborted && error instanceof ImageOffloadRequiredError ? { offloadImages: error.offloadImages } : {}),
     } } }
   }
   private async *run(options: GenerateOptions, model?: ModelConfig): AsyncGenerator<HostChunk> {
@@ -294,6 +350,9 @@ export class DoubaoAdapter extends LlmAdapterBase {
       options.signal?.throwIfAborted()
       if (!current) throw new DoubaoError('请先在豆包驿站登录豆包账号。', 'MISSING_CREDENTIAL', 401)
       if (!model || model.mode !== 'work') throw new DoubaoError('请选择已配置的豆包工作模型。', 'UNKNOWN_MODEL', 422)
+      const messages = projectMessages(options.messages ?? [], options.signal)
+      const hasInputImages = messages.some(message => message.images.length)
+      if (!model.images && hasInputImages) throw new DoubaoError('当前模型未开启图片输入，请切换到支持图片的模型并开启图片输入后重试。', 'UNSUPPORTED_IMAGE_INPUT', 422, undefined, true)
       const compaction = options.purpose === 'compaction'
       const imageTurn = !compaction && model.id === 'image-gen'
       const tools: InboundTool[] = model.tools && !compaction && !imageTurn ? (options.tools ?? []).map(tool => ({ type: 'function', function: {
@@ -323,7 +382,6 @@ export class DoubaoAdapter extends LlmAdapterBase {
       // history. An old cursor or suffix is not valid in the other protocol.
       if (conversation && (conversation.requestMode ?? 'task') !== requestMode) conversation = undefined
       const startedWithContinuation = conversation !== undefined
-      const messages = projectMessages(options.messages ?? [], options.signal)
       const context = {
         systemHash: semanticHash({ system: options.system ?? '', model: { id: model.id, modelItemKey: model.modelItemKey, mode: model.mode } }),
         toolsHash: semanticHash(tools),
@@ -336,13 +394,20 @@ export class DoubaoAdapter extends LlmAdapterBase {
         && previous.messageHashes.every((hash, index) => context.messageHashes[index] === hash)
       const fullPrompt = (): string => `${imageTurn ? '生成图片：' : ''}${buildWorkPrompt(options, tools)}`
       let prompt = incremental && previous ? messages.slice(previous.messageHashes.length).map(message => message.text).join('\n\n') : fullPrompt()
-      if (sessionId) {
-        // A failed or cancelled attempt may have changed the cloud thread even without a new ACK.
-        if (conversation) {
-          const { context: _oldContext, ...cursor } = conversation
-          conversation = { ...cursor, requestMode }
-          this.conversations.set(sessionId, current, conversation)
+      const imageReads = new Map<Block, Promise<WorkInputImage>>()
+      const inputImages = async (): Promise<WorkInputImage[]> => {
+        const selected = incremental && previous ? messages.slice(previous.messageHashes.length) : messages
+        const attachments = selected.flatMap(message => message.images)
+        // Harness offloads from the whole history, including any proven prefix.
+        // An offload changes that prefix and the retry must fit a full replay.
+        if (attachments.length > MAX_INPUT_IMAGES) throw new ImageOffloadRequiredError(messages.reduce((count, message) => count + message.images.length, 0) - MAX_INPUT_IMAGES)
+        const result: WorkInputImage[] = []
+        for (const image of attachments) {
+          let read = imageReads.get(image.block)
+          if (!read) { read = this.readInputImage(image, model, options.signal); imageReads.set(image.block, read) }
+          result.push({ ...await read, name: image.name })
         }
+        return result
       }
       let pendingText = ''
       let fenceSeen = false
@@ -357,7 +422,16 @@ export class DoubaoAdapter extends LlmAdapterBase {
         let reasoningStopped = false
         let receivedOutput = false
         try {
-          for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort, requestMode, requestKind: compaction ? 'compaction' : 'harness', declaredTools: tools, ...(imageTurn ? { skill: 'imageGen' as const } : {}), ...(project ? { project } : {}), signal: options.signal, onProgress: progress, ...(conversation ? { conversation, clearContext: !incremental } : {}) })) {
+          const uploadedImages = hasInputImages ? await inputImages() : []
+          options.signal?.throwIfAborted()
+          if (sessionId && conversation) {
+            // Local image admission leaves the cloud untouched. Invalidate the
+            // prefix only once a request can change the cloud thread, even without an ACK.
+            const { context: _oldContext, ...cursor } = conversation
+            conversation = { ...cursor, requestMode }
+            this.conversations.set(sessionId, current, conversation)
+          }
+          for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort, requestMode, requestKind: compaction ? 'compaction' : 'harness', declaredTools: tools, ...(uploadedImages.length ? { images: uploadedImages } : {}), ...(imageTurn ? { skill: 'imageGen' as const } : {}), ...(project ? { project } : {}), signal: options.signal, onProgress: progress, ...(conversation ? { conversation, clearContext: !incremental } : {}) })) {
             if (sessionId && event.conversation) {
               const { context: _upstreamContext, ...cursor } = event.conversation
               conversation = { ...(conversation?.conversationId === cursor.conversationId ? conversation : {}), ...cursor, requestMode }
