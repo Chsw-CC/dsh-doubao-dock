@@ -18,6 +18,8 @@ import { blockState, buildWorkBody, collectImages, collectText, DAILY_CHECKIN_GR
 import { taskWorkspaceOperationsToDshCalls, type EmulatedToolCall, type InboundTool } from './tools.js'
 import { findDesktopIdentity, type DesktopIdentity } from './desktop-identity.js'
 import { BridgeStartupError, DEFAULT_BRIDGE_PORT, liveBridge, type BridgeTransport } from './bridge.js'
+import { ImageInputError, uploadWorkImages, validateWorkImages, type WorkInputImage } from './image-input.js'
+export type { WorkInputImage } from './image-input.js'
 
 export class DoubaoError extends Error {
   retryAfterMs?: number
@@ -117,6 +119,7 @@ export class CheckinRequestError extends DoubaoError {
 }
 export interface WorkChatOptions {
   model: ModelConfig
+  images?: readonly WorkInputImage[]
   /** Ordinary chat has no local runtime; task requests retain native tool handshakes. */
   requestMode?: WorkRequestMode
   reasoningEffort?: string
@@ -399,13 +402,15 @@ export class DoubaoClient {
     } finally { clearTimeout(timer) }
   }
 
-  private async request(path: string, body: unknown, signal: AbortSignal, onDispatch?: () => void): Promise<Response> {
+  private admitRequest(signal: AbortSignal): Promise<void> | undefined {
     this.assertCurrent()
     signal.throwIfAborted()
     if (this.blockedUntil !== undefined && Date.now() >= this.blockedUntil) { this.blocked = undefined; this.blockedUntil = undefined }
     if (this.blocked) throw this.blocked
-    if (this.requestScheduler) {
-      try { await this.requestScheduler.acquire(signal); this.assertCurrent(); this.requestScheduler.assertAvailable() }
+    const scheduler = this.requestScheduler
+    if (!scheduler) return
+    return (async () => {
+      try { await scheduler.acquire(signal); this.assertCurrent(); scheduler.assertAvailable() }
       catch (error) {
         if (error instanceof RequestSessionChangedError) throw new DoubaoError(error.message, 'ACCOUNT_CHANGED', 409, undefined, true)
         if (error instanceof RequestCooldownError) throw new WorkCooldownError(error.retryAfterMs)
@@ -413,10 +418,37 @@ export class DoubaoClient {
         if (signal.aborted) signal.throwIfAborted()
         throw new DoubaoError('该账号请求队列暂不可用，请稍后再试。', 'REQUEST_QUEUE_UNAVAILABLE', 503, undefined, true)
       }
+      signal.throwIfAborted()
+      this.assertCurrent()
+      if (this.blocked) throw this.blocked
+    })()
+  }
+
+  /** Signed storage requests share admission and cooldowns without borrowing session headers. */
+  private async imageUploadRequest(input: Parameters<typeof globalThis.fetch>[0], init: RequestInit | undefined, signal: AbortSignal): Promise<Response> {
+    const admission = this.admitRequest(signal)
+    if (admission) await admission
+    let response: Response
+    try { response = await this.fetcher(input, { ...init, redirect: 'error', signal }) }
+    catch {
+      this.assertCurrent(); signal.throwIfAborted()
+      throw new DoubaoError('豆包图片上传连接失败，请稍后重试。', 'IMAGE_UPLOAD_FAILED', 502)
     }
-    signal.throwIfAborted()
-    this.assertCurrent()
-    if (this.blocked) throw this.blocked
+    try { this.assertCurrent() }
+    catch (error) { void response.body?.cancel().catch(() => {}); throw error }
+    if (response.status === 429) {
+      // Cool queued HTTP calls and generations as soon as headers arrive; never
+      // wait for an upload error body or turn it into a replayable transport error.
+      const error = this.cooldown(new DoubaoError('豆包图片上传失败（HTTP 429）。', 'IMAGE_UPLOAD_FAILED', 429))
+      void response.body?.cancel().catch(() => {})
+      throw error
+    }
+    return response
+  }
+
+  private async request(path: string, body: unknown, signal: AbortSignal, onDispatch?: () => void): Promise<Response> {
+    const admission = this.admitRequest(signal)
+    if (admission) await admission
     // A risk refusal arms the signed bridge for the rest of this process; skip the
     // doomed unsigned request instead of repeating it on every turn.
     if (this.bridgeEnabled && this.bridgeUntil > Date.now()) {
@@ -842,6 +874,8 @@ export class DoubaoClient {
     const requestMode = options.requestMode ?? 'task'
     if (requestMode !== 'chat' && requestMode !== 'task') throw new DoubaoError('工作请求协议无效。', 'INVALID_CONFIG', 422)
     if (requestMode === 'chat' && options.declaredTools?.length) throw new DoubaoError('普通对话不能声明本地任务工具，请使用任务协议。', 'INVALID_CONFIG', 422)
+    if (options.images?.length && !options.model.images) throw new DoubaoError('当前模型不支持图片输入，请选择支持图片的模型。', 'UNSUPPORTED_IMAGE', 400)
+    try { validateWorkImages(options.images ?? []) } catch (error) { if (error instanceof ImageInputError) throw new DoubaoError(error.message, error.code, error.status); throw error }
     const life = this.lifecycle(options.signal)
     const idleStop = new AbortController()
     let drainTimer: ReturnType<typeof setTimeout> | undefined
@@ -897,10 +931,17 @@ export class DoubaoClient {
     life.signal.addEventListener('abort', stopUpstreamTurn, { once: true })
     try {
       await this.prepareBridge(life.signal)
+      let inputImages
+      try {
+        inputImages = await uploadWorkImages(options.images ?? [], {
+          prepare: () => this.json('/alice/resource/prepare_upload', { tenant_id: '5', scene_id: '5', resource_type: 2 }, life.signal),
+          fetch: (input, init) => this.imageUploadRequest(input, init, life.signal), signal: life.signal, assertCurrent: () => this.assertCurrent(),
+        })
+      } catch (error) { if (error instanceof ImageInputError) throw new DoubaoError(error.message, error.code, error.status); throw error }
       if (requestMode === 'task') runtimeRoot = await mkdtemp(join(tmpdir(), 'dsh-doubao-task-'))
       const body = buildWorkBody(prompt, {
         model: options.model, reasoningEffort: options.reasoningEffort, runtimeRoot: runtimeRoot ?? '', requestMode,
-        conversation: options.conversation, clearContext: options.clearContext, project: options.project, skill: options.skill,
+        conversation: options.conversation, clearContext: options.clearContext, project: options.project, skill: options.skill, images: inputImages,
         deviceId: this.deviceId(), aid: this.session.query.aid, clientEnvId: this.clientEnvId,
       })
       let response: Response

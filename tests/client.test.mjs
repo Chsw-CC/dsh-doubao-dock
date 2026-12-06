@@ -144,7 +144,8 @@ test('model validation catches duplicate IDs and invalid token budgets before sa
   assert.match(validate([{ ...model, maxTokens: 1.5 }]), /最大输出/)
   assert.match(validate([{ ...model, thinking: 'unsupported' }]), /思考模式/)
   assert.match(validate([{ ...model, modelItemKey: '' }]), /工作模型 Key/)
-  assert.match(validate([{ ...model, images: true }]), /图片输入/)
+  assert.equal(validate([{ ...model, images: true }]), null)
+  assert.match(validate([{ ...model, id: 'image-gen', images: true }]), /图片输入/)
   assert.match(validate([{ ...model, mode: 'chat' }]), /来源/)
   assert.equal(validate([{ ...model, contextWindow: 128001 }]), null)
   assert.equal(validate([{ ...model, contextWindow: 512000 }]), null)
@@ -1723,7 +1724,7 @@ test('compact model cards preserve hidden work metadata and drafts across tab ch
   const row = (className) => card().props.children.find((node) => node?.props?.className === className)
   const heading = row('dbd-model-heading')
   const controls = heading.props.children.find((node) => node?.props?.className === 'dbd-model-controls')
-  assert.equal(app.textOf(controls), '图片开启思考')
+  assert.equal(app.textOf(controls), '图片输入开启思考')
   assert.match(app.textOf(heading), /Example新上线 0\.80x小额免费/)
   assert.match(app.textOf(row('dbd-model-meta')), /上下文预算 128K默认输出 8\.2K默认推理强度/)
   assert.equal(row('dbd-model-tools').props.children.some((node) => node?.props?.['aria-label'] === '测试模型 — Example'), true)
@@ -1738,7 +1739,9 @@ test('compact model cards preserve hidden work metadata and drafts across tab ch
   const thinking = () => app.find((node) => node.props?.['aria-label'] === '开启思考 — Example')
   const images = app.find((node) => node.props?.['aria-label'] === '图片输入 — Example')
   const plainThinking = app.find((node) => node.props?.['aria-label'] === '开启思考 — 普通模型')
-  assert.equal(images.props.checked, false); assert.equal(images.props.disabled, true)
+  assert.equal(images.props.checked, false); assert.equal(images.props.disabled, false)
+  images.props.onChange({ target: { checked: true } }); await app.flush()
+  assert.equal(app.find((node) => node.props?.['aria-label'] === '图片输入 — Example').props.checked, true)
   assert.equal(plainThinking.props.checked, false); assert.equal(plainThinking.props.disabled, true)
   assert.equal(thinking().props.checked, true, 'legacy auto thinking remains selected for a reasoning model')
   effort().props.onChange({ target: { value: '8' } })
@@ -1762,12 +1765,32 @@ test('compact model cards preserve hidden work metadata and drafts across tab ch
   assert.equal(saved.models[0].modelItemKey, 'example')
   assert.equal(saved.models[0].mode, 'work')
   assert.equal(saved.models[0].enabled, false)
-  assert.equal(saved.models[0].images, false)
+  assert.equal(saved.models[0].images, true)
   assert.equal(saved.models[0].defaultReasoningEffort, '8')
   assert.equal(saved.models[0].contextWindow, 512000)
   assert.equal(saved.models[0].thinking, 'enabled')
   for (const key of ['id', 'name', 'modelItemKey', 'mode', 'source', 'badge', 'maxTokens', 'reasoning', 'tools', 'reasoningLevels']) assert.deepEqual(saved.models[0][key], original[0][key], `hidden ${key} must survive a card edit`)
   assert.deepEqual(saved.models[1], original[1], 'a nonreasoning model retains its original capability and thinking metadata')
+  app.unmount()
+})
+
+test('image input controls reflect each model configuration and Seedream exposes only image output', async () => {
+  const state = { ...workState(), models: [
+    { ...model, images: true },
+    { ...model, id: 'text-only', name: '文字模型', images: false, enabled: false },
+    { ...model, id: 'image-gen', name: 'Seedream', images: false },
+  ] }
+  const app = pageHarness(async (path) => {
+    if (path === '/state') return structuredClone(state)
+    throw new Error(path)
+  })
+  await app.flush(); await app.clickTab('模型')
+  const images = app.find((node) => node.props?.['aria-label'] === '图片输入 — Example')
+  assert.equal(images.props.checked, true); assert.equal(images.props.disabled, false)
+  const textOnly = app.find((node) => node.props?.['aria-label'] === '图片输入 — 文字模型')
+  assert.equal(textOnly.props.checked, false); assert.equal(textOnly.props.disabled, true)
+  assert.ok(app.find((node) => node.props?.['aria-label'] === '生图输出 — Seedream'))
+  assert.equal(app.find((node) => node.props?.['aria-label'] === '图片输入 — Seedream'), undefined)
   app.unmount()
 })
 

@@ -8,6 +8,7 @@ import { hostname } from 'node:os'
 import type { ModelConfig, QuotaSummary } from '../types.js'
 import type { WorkConversation } from '../conversations.js'
 import { DEFAULT_CONTEXT_WINDOW } from '../model-context.js'
+import type { UploadedWorkImage } from './image-input.js'
 
 export const DOUBAO_ORIGIN = 'https://www.doubao.com'
 export const DEFAULT_BOT_ID = '7338286299411103781'
@@ -168,6 +169,7 @@ export function parseQuota(payload: unknown): QuotaSummary {
 export type WorkRequestMode = 'chat' | 'task'
 export interface WorkBodyOptions {
   model: ModelConfig
+  images?: readonly UploadedWorkImage[]
   requestMode?: WorkRequestMode
   reasoningEffort?: string
   conversation?: WorkConversation
@@ -217,7 +219,14 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
   }
   const modelItemKey = model.modelItemKey
   return {
-    messages: [{ local_message_id: localMessageId, message_status: 0, content_block: [{
+    messages: [{ local_message_id: localMessageId, message_status: 0, content_block: [...(options.images?.length ? [{
+      block_type: 10052, block_id: randomUUID(), parent_id: '', meta_info: [], append_fields: [],
+      content: { pc_event_block: '', attachment_block: { attachments: options.images.map(image => ({
+        type: 1, identifier: randomUUID(), image: { name: image.name, uri: image.key,
+          image_ori: { url: '', width: image.width ?? 0, height: image.height ?? 0, format: image.name.split('.').at(-1) ?? '', url_formats: {} } },
+        parse_state: 0, review_state: 1, upload_status: 1, progress: 100, src: '',
+      })) } },
+    }] : []), {
       block_type: 10000, block_id: randomUUID(), parent_id: '', meta_info: [], append_fields: [],
       content: { text_block: { text: prompt, icon_url: '', icon_url_dark: '', summary: '' }, pc_event_block: '' },
     }] }],

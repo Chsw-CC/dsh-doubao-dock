@@ -216,7 +216,7 @@ export class DockService {
     const account=this.requireAccount(),rows=await this.client(account).listModels()
     const current=this.getAccount();if(this.disposed||current?.id!==account.id||!this.sameSession(account))throw new HttpError(409,'账号已切换或会话已更新，请重新刷新当前账号的模型。','ACCOUNT_CHANGED')
     const previous=this.getModels(),hadModels=previous.length>0
-    const models=rows.map(row=>{const old=previous.find(m=>m.id!=='image-gen'&&m.modelItemKey===row.modelItemKey);return{...row,enabled:old?.enabled??(!hadModels&&row.mode==='work'),contextWindow:old?.contextWindow??row.contextWindow,maxTokens:old?.maxTokens??row.maxTokens,images:false,tools:old?.tools??row.tools,thinking:old?.thinking??row.thinking,...(old?.defaultReasoningEffort&&row.reasoningLevels?.some(level=>level.id===old.defaultReasoningEffort)?{defaultReasoningEffort:old.defaultReasoningEffort}:{})}})
+    const models=rows.map(row=>{const old=previous.find(m=>m.id!=='image-gen'&&m.modelItemKey===row.modelItemKey);return{...row,enabled:old?.enabled??(!hadModels&&row.mode==='work'),contextWindow:old?.contextWindow??row.contextWindow,maxTokens:old?.maxTokens??row.maxTokens,images:old?.images??row.images,tools:old?.tools??row.tools,thinking:old?.thinking??row.thinking,...(old?.defaultReasoningEffort&&row.reasoningLevels?.some(level=>level.id===old.defaultReasoningEffort)?{defaultReasoningEffort:old.defaultReasoningEffort}:{})}})
     const validated=validateModels(models)
     if(!validated.length)throw new HttpError(502,'豆包未返回可用的工作模型目录，请稍后刷新，或在豆包官方页面确认账号是否可使用工作模式。','EMPTY_CATALOG')
     const oldImage=previous.find(m=>m.id==='image-gen')

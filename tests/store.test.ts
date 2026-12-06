@@ -50,7 +50,14 @@ test('session validation rejects header injection and foreign referers',()=>{
 test('work models retain string keys and enforce conservative byte-budget metadata',()=>{
  assert.equal(validateModels([model])[0].modelItemKey,'5')
  assert.equal(validateModels([{...model,modelItemKey:'seed-lite-7b'}])[0].modelItemKey,'seed-lite-7b')
- for(const models of [[model,model],[{...model,maxTokens:65536}],[{...model,contextWindow:32768}],[{...model,images:true}],[{...model,mode:'ark'}]])assert.throws(()=>validateModels(models))
+ for(const models of [[model,model],[{...model,maxTokens:65536}],[{...model,contextWindow:32768}],[{...model,id:'image-gen',images:true}],[{...model,mode:'ark'}]])assert.throws(()=>validateModels(models))
+})
+
+test('per-model image input configuration survives validation and a store reload',t=>{
+ const dir=scratch(t),store=new DockStore(dir)
+ store.mutate(d=>{d.models=validateModels([{...model,images:true},{...model,id:'text-only',modelItemKey:'text-only',images:false}])})
+ assert.deepEqual(new DockStore(dir).snapshot().models.map(row=>row.images),[true,false])
+ assert.throws(()=>validateModels([{...model,images:'true'}]),/布尔值/)
 })
 
 test('large context budgets validate and persist across store reloads',t=>{
