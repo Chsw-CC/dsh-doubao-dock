@@ -73,7 +73,7 @@ export class BridgeStartupError extends Error {
   }
 }
 
-const RESTART_MESSAGE = '检测到豆包已在运行但未开启调试端口，需重启后才能附加。是否现在重启？'
+const RESTART_MESSAGE = '检测到豆包已在运行但未开启调试端口。当前签名桥模式需要通过该端口连接豆包，由官方客户端为请求签名。调试端口需要在豆包启动时开启，因此需要退出并重新启动豆包。是否现在重启？'
 const MANUAL_MESSAGE = '请保存未完成的内容并手动退出豆包，再重新发起会话；插件会带调试端口启动豆包。'
 const RESTART_CHOICE = '退出并重启（带调试端口）'
 const MANUAL_CHOICE = '我自己手动退出'
@@ -163,7 +163,7 @@ async function confirmRestart(platform: NodeJS.Platform, signal?: AbortSignal): 
     }
     if (platform === 'win32') {
       // All strings are constants; the process path and user input never enter code.
-      const script = `Add-Type -AssemblyName System.Windows.Forms; $form = New-Object System.Windows.Forms.Form; $form.Text = '豆包驿站'; $form.Width = 570; $form.Height = 210; $form.StartPosition = 'CenterScreen'; $label = New-Object System.Windows.Forms.Label; $label.Text = '${message}'; $label.SetBounds(20,20,520,80); $form.Controls.Add($label); $manual = New-Object System.Windows.Forms.Button; $manual.Text = '${MANUAL_CHOICE}'; $manual.SetBounds(20,110,180,35); $manual.DialogResult = 'Cancel'; $form.Controls.Add($manual); $restart = New-Object System.Windows.Forms.Button; $restart.Text = '${RESTART_CHOICE}'; $restart.SetBounds(220,110,290,35); $restart.DialogResult = 'OK'; $form.Controls.Add($restart); $form.AcceptButton = $manual; $form.CancelButton = $manual; if ($form.ShowDialog() -eq 'OK') { Write-Output 'restart' }`
+      const script = `Add-Type -AssemblyName System.Windows.Forms; $form = New-Object System.Windows.Forms.Form; $form.Text = '豆包驿站'; $form.Width = 570; $form.Height = 250; $form.StartPosition = 'CenterScreen'; $label = New-Object System.Windows.Forms.Label; $label.Text = '${message}'; $label.SetBounds(20,20,520,120); $form.Controls.Add($label); $manual = New-Object System.Windows.Forms.Button; $manual.Text = '${MANUAL_CHOICE}'; $manual.SetBounds(20,150,180,35); $manual.DialogResult = 'Cancel'; $form.Controls.Add($manual); $restart = New-Object System.Windows.Forms.Button; $restart.Text = '${RESTART_CHOICE}'; $restart.SetBounds(220,150,290,35); $restart.DialogResult = 'OK'; $form.Controls.Add($restart); $form.AcceptButton = $manual; $form.CancelButton = $manual; if ($form.ShowDialog() -eq 'OK') { Write-Output 'restart' }`
       const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 300_000, signal)
       return stdout.trim() === 'restart'
     }

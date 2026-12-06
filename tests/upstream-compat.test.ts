@@ -76,11 +76,21 @@ test.each([
   assert.equal(ownSession.query.fp, saved, 'request repair must not mutate the saved session or persist credentials')
 })
 
-test('ordinary mode cannot silently discard declared local tools', async () => {
-  let requests = 0
-  const client = new DoubaoClient({ session, fetch: async () => { requests++; throw Error('must not submit') } })
-  await assert.rejects(collect(client.streamWorkChat('write', { model, requestMode: 'chat', declaredTools: [{ type: 'function', function: { name: 'write_file' } }] })), { code: 'INVALID_CONFIG' })
-  assert.equal(requests, 0)
+test('ordinary mode carries adapter text tools without starting a native task runtime', async () => {
+  const paths: string[] = []
+  const toolReply = '```doubao-tool\n{"name":"read_file","arguments":{"path":"/Users/example/project/file.ts"}}\n```'
+  const client = new DoubaoClient({ session, fetch: async (url, init) => {
+    paths.push(new URL(String(url)).pathname)
+    assert.equal(paths.at(-1), PATHS.chat)
+    const body = JSON.parse(String(init?.body))
+    assert.equal(body.option.general_task_param, undefined)
+    assert.equal(body.ext.general_task_param, undefined)
+    return new Response(text(toolReply, 'tool-reply') + end)
+  } })
+  const events = await collect(client.streamWorkChat('use the declared text tool', { model, requestMode: 'chat', declaredTools: [{ type: 'function', function: { name: 'read_file' } }] }))
+  assert.equal(events.map(event => event.text ?? '').join(''), toolReply)
+  assert.deepEqual(events.at(-1), { done: true })
+  assert.deepEqual(paths, [PATHS.chat])
 })
 
 test('the billed model probe sends exactly one ordinary chat request', async () => {

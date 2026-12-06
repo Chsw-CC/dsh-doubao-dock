@@ -129,6 +129,7 @@ export interface WorkChatOptions {
   /** Applied only when creating a work conversation. */
   project?: { projectId: string; projectName?: string }
   skill?: 'imageGen'
+  /** Task command mapping; in chat mode these describe the adapter's text tools for diagnostics only. */
   declaredTools?: readonly InboundTool[]
   signal?: AbortSignal
   /** Internal replay barrier: upstream accepted the task or began a local command. */
@@ -873,7 +874,6 @@ export class DoubaoClient {
     if (options.model.mode !== 'work' || !options.model.modelItemKey) throw new DoubaoError('请选择豆包工作模式模型。', 'INVALID_CONFIG', 422)
     const requestMode = options.requestMode ?? 'task'
     if (requestMode !== 'chat' && requestMode !== 'task') throw new DoubaoError('工作请求协议无效。', 'INVALID_CONFIG', 422)
-    if (requestMode === 'chat' && options.declaredTools?.length) throw new DoubaoError('普通对话不能声明本地任务工具，请使用任务协议。', 'INVALID_CONFIG', 422)
     if (options.images?.length && !options.model.images) throw new DoubaoError('当前模型不支持图片输入，请选择支持图片的模型。', 'UNSUPPORTED_IMAGE', 400)
     try { validateWorkImages(options.images ?? []) } catch (error) { if (error instanceof ImageInputError) throw new DoubaoError(error.message, error.code, error.status); throw error }
     const life = this.lifecycle(options.signal)

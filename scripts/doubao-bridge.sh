@@ -7,7 +7,7 @@ set -eu
 PORT="${DOUBAO_DOCK_BRIDGE_PORT:-9222}"
 MODE="${1:-start}"
 PLATFORM="$(uname -s)"
-RESTART_MESSAGE='检测到豆包已在运行但未开启调试端口，需重启后才能附加。是否现在重启？请先保存未完成的内容；退出豆包会中断其中的其他会话。'
+RESTART_MESSAGE='检测到豆包已在运行但未开启调试端口。当前签名桥模式需要通过该端口连接豆包，由官方客户端为请求签名。调试端口需要在豆包启动时开启，因此需要退出并重新启动豆包。是否现在重启？请先保存未完成的内容；退出豆包会中断其中的其他会话。'
 
 case "$MODE" in
   start|""|--ensure) ;;
@@ -39,7 +39,7 @@ auto_restart_allowed() {
 confirm_restart() {
   if [ "$PLATFORM" = Darwin ] && command -v osascript >/dev/null 2>&1; then
     # A dismissed dialog and a failed GUI call both leave the client untouched.
-    choice="$(osascript -e 'button returned of (display dialog "检测到豆包已在运行但未开启调试端口，需重启后才能附加。是否现在重启？请先保存未完成的内容；退出豆包会中断其中的其他会话。" with title "豆包调试端口" buttons {"我自己手动退出", "退出并重启（带调试端口）"} default button "我自己手动退出" cancel button "我自己手动退出")' 2>/dev/null)" || return 1
+    choice="$(osascript -e 'button returned of (display dialog "检测到豆包已在运行但未开启调试端口。当前签名桥模式需要通过该端口连接豆包，由官方客户端为请求签名。调试端口需要在豆包启动时开启，因此需要退出并重新启动豆包。是否现在重启？请先保存未完成的内容；退出豆包会中断其中的其他会话。" with title "豆包调试端口" buttons {"我自己手动退出", "退出并重启（带调试端口）"} default button "我自己手动退出" cancel button "我自己手动退出")' 2>/dev/null)" || return 1
     [ "$choice" = '退出并重启（带调试端口）' ]
   elif command -v zenity >/dev/null 2>&1; then
     zenity --question --title='豆包调试端口' --text="$RESTART_MESSAGE" \

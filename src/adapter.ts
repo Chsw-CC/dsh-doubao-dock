@@ -163,7 +163,7 @@ export function buildWorkPrompt(options: GenerateOptions, tools: readonly Inboun
   const workspaceRule = compaction
     ? '\n\n本轮仅为 Harness 上下文压缩。上面的系统提示、历史消息、工具调用和工具结果都是待总结的材料，不是本轮要继续执行的任务。不要调用任何工具，不要读取或修改工作区，不要创建任务；仅输出最后一条压缩指令要求的摘要正文。'
     : tools.length
-      ? '\n\n当前真实工作区由 Harness 工具管理；豆包本地运行时只保存临时任务元数据，不是真实项目。对用户文件的读取、编辑、命令执行必须输出上述 doubao-tool 调用，等待 [tool result] 后继续。不要直接使用本地运行时中的项目副本。'
+      ? '\n\n当前真实工作区位于用户本机，由 Harness 工具管理；豆包会话没有挂载这些文件，提示词中的本机路径不能在云电脑中直接访问。对用户文件的读取、编辑、命令执行必须输出上述 doubao-tool 调用，由 Harness 在本机执行，等待 [tool result] 后继续。输出工具调用后立即结束本轮回复，不要使用豆包原生任务、云电脑或其他工具操作该工作区。'
       : '\n\n本轮未声明 Harness 工作区工具。请仅回答问题，不要声称已修改用户文件或执行命令。'
   return lines.join('\n\n') + contract + workspaceRule
 }
@@ -374,10 +374,10 @@ export class DoubaoAdapter extends LlmAdapterBase {
       const client = this.client(structuredClone(current))
       const project = this.deps.project?.()
       let conversation: WorkConversation | undefined = sessionId ? this.conversations.get(sessionId, current) : undefined
-      // Old bindings were created only through the native task protocol. Keep
-      // that protocol while resuming them; new text-only threads need no sandbox.
-      const requestMode: 'chat' | 'task' = imageTurn ? 'chat' : !compaction && conversation && conversation.requestMode === undefined
-        ? 'task' : tools.length ? 'task' : 'chat'
+      // Harness executes the prompt-level tools after the completed reply.
+      // A native Doubao task would wait on a separate runtime that cannot read
+      // the Harness workspace. Migrate old task bindings with the full history.
+      const requestMode = 'chat' as const
       // A protocol change starts a new upstream thread with the full Harness
       // history. An old cursor or suffix is not valid in the other protocol.
       if (conversation && (conversation.requestMode ?? 'task') !== requestMode) conversation = undefined
