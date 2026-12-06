@@ -8,6 +8,7 @@ export { ACCOUNT_GENERATION_QUEUE_LIMIT } from './doubao/generation-queue.js'
 import { buildToolContract, parseToolCalls, type InboundTool, type EmulatedToolCall } from './doubao/tools.js'
 import { LlmAdapterBase } from './protocol/host.js'
 import { MemoryConversationStore, type ConversationStore, type WorkConversation } from './conversations.js'
+import { createThinkingLoopGuard, thinkingGuardEnabled } from './doubao/thinking-guard.js'
 
 export const PROVIDER_ID = 'doubao'
 export const PROVIDER_NAME = '豆包工作 · Doubao Work'
@@ -340,6 +341,8 @@ export class DoubaoAdapter extends LlmAdapterBase {
       let fenceSeen = false
       let ended = false
       let localCalls: EmulatedToolCall[] = []
+      const thinkingGuard = thinkingGuardEnabled() ? createThinkingLoopGuard() : undefined
+      let reasoningStopped = false
       // Harness materializes the normal model default before invoking compaction.
       const reasoningEffort = compaction ? model.reasoningLevels?.[0]?.id ?? '3' : options.reasoningEffort ?? model.defaultReasoningEffort
       for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort, requestMode, requestKind: compaction ? 'compaction' : 'harness', declaredTools: tools, signal: options.signal, onProgress: progress, ...(conversation ? { conversation, clearContext: !incremental } : {}) })) {
@@ -352,9 +355,16 @@ export class DoubaoAdapter extends LlmAdapterBase {
         options.signal?.throwIfAborted()
         if (event.text || event.reasoning || event.conversationId || event.toolCalls?.length || event.handoff || event.done) progress()
         if (event.reasoning) {
-          if (!reasoningBlock) { reasoningBlock = { index: nextIndex++, text: '' }; yield { type: 'block-start', index: reasoningBlock.index, blockType: 'reasoning' } }
-          reasoningBlock.text += event.reasoning
-          yield { type: 'reasoning-delta', index: reasoningBlock.index, text: event.reasoning }
+          if (thinkingGuard && !reasoningStopped && thinkingGuard.observe(event.reasoning)) {
+            // Keep the upstream turn alive: Doubao may still produce the answer
+            // after the reasoning loop. Only the unusable stream is suppressed.
+            reasoningStopped = true
+          }
+          if (!reasoningStopped) {
+            if (!reasoningBlock) { reasoningBlock = { index: nextIndex++, text: '' }; yield { type: 'block-start', index: reasoningBlock.index, blockType: 'reasoning' } }
+            reasoningBlock.text += event.reasoning
+            yield { type: 'reasoning-delta', index: reasoningBlock.index, text: event.reasoning }
+          }
         }
         if (event.text) {
           if (!tools.length) yield* emitText(event.text)
