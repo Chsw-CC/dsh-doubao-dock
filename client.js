@@ -169,6 +169,7 @@ window.__ModuleLoader__.load({
 .dbd-model-flag[data-checked=true]{color:var(--dbd-ink);background:var(--dbd-panel)}
 .dbd .dbd-model-flag input{width:13px;height:13px;min-height:13px;margin:0;padding:0;flex:none;accent-color:var(--dbd-ink)}
 .dbd-model-flag:has(input:disabled){cursor:default;opacity:.65}
+.dbd-model-flag-readonly{cursor:default;opacity:.75}
 .dbd-model-meta{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;margin:10px 0 0 28px;color:var(--dbd-muted);font-size:12px;font-variant-numeric:tabular-nums}
 .dbd-model-option{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;color:var(--dbd-muted);font-size:12px}
 .dbd select.dbd-model-select{width:auto;max-width:200px;min-height:26px;padding:1px 8px;border-color:transparent;border-radius:12px;background:var(--dbd-panel);font-size:12px;cursor:pointer}
@@ -1264,7 +1265,9 @@ window.__ModuleLoader__.load({
                   h('label', { className: 'dbd-model-title', htmlFor: `dbd-model-check-${model.id}` }, h('strong', null, model.name)),
                   modelBadges(model).map((tag) => h('span', { className: 'dbd-badge dbd-model-badge', 'data-promo': tag.promo, key: tag.text }, tag.text))),
                 h('div', { className: 'dbd-model-controls' },
-                  h('label', { className: 'dbd-model-flag', title: '当前版本暂不支持图片输入' }, h('input', { type: 'checkbox', checked: false, disabled: true, 'aria-label': `图片输入 — ${model.name}` }), '图片'),
+                  model.id === 'image-gen'
+                    ? h('span', { className: 'dbd-model-flag dbd-model-flag-readonly', 'data-checked': true, title: '该模型通过 Seedream 输出图片，不接收图片输入', 'aria-label': `生图输出 — ${model.name}` }, '生图输出')
+                    : h('span', { className: 'dbd-model-flag dbd-model-flag-readonly', title: '豆包工作接口当前只发送文本；接入图片上传协议后才会开放', 'aria-label': `图片输入未接入 — ${model.name}` }, '图片输入未接入'),
                   h('label', { className: 'dbd-model-flag', 'data-checked': model.reasoning && model.thinking !== 'disabled', title: model.reasoning ? '勾选请求开启思考，取消请求关闭思考；实际效果由模型决定' : '当前目录未标记该模型支持思考' }, h('input', { type: 'checkbox', checked: model.reasoning && model.thinking !== 'disabled', disabled: !!busy || !model.enabled || !model.reasoning, 'aria-label': `开启思考 — ${model.name}`, onChange: (e) => editModel(model.id, 'thinking', e.target.checked ? 'enabled' : 'disabled') }), '开启思考'))),
               h('div', { className: 'dbd-model-meta' },
                 h('span', null, `上下文预算 ${formatModelTokens(model.contextWindow)}`),
