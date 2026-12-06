@@ -46,7 +46,7 @@ https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/main/market-index.j
 
 ## 给维护者
 
-`dsh-doubao-dock@0.5.0` 于 2026-12-06 准备发布，整合普通模型图片输入、图片卸载恢复与上传请求频控，以及项目绑定、生图、流式恢复和凭据密封存储等更新。本地 `pnpm check` 已通过，包含 1,061 项离线测试；真实图片识别验证仅覆盖豆包 Pro 的合成 PNG 普通对话与带工具任务协议，范围见[上游支持记录](docs/UPSTREAM-SUPPORT.zh.md)。分支 CI、正式发布工作流、npm、GitHub Release 与插件索引更新仍须分别确认；在 npm registry 可读取 0.5.0 前，索引继续指向已发布版本。本段不表示发布已经完成。
+`dsh-doubao-dock@0.5.0` 已于 2026-12-06 发布到 npm 与 GitHub Releases，整合普通模型图片输入、图片卸载恢复与上传请求频控，以及项目绑定、生图、流式恢复和凭据密封存储等更新。本地 `pnpm check` 已通过，包含 1,061 项离线测试；分支 CI 与正式发布工作流的 Node.js 22/24、Chrome 界面及 Harness 插件安装检查均已通过。GitHub Release 提供安装包与 `SHA256SUMS`，npm `latest` 和插件索引均指向 0.5.0，索引使用 registry 的真实发布时间。真实图片识别验证仅覆盖豆包 Pro 的合成 PNG 普通对话与带工具任务协议，范围见[上游支持记录](docs/UPSTREAM-SUPPORT.zh.md)。
 
 `dsh-doubao-dock@0.4.3` 已于 2026-12-05 发布到 npm 与 GitHub Releases，将自动签到开始时间调整为每天北京时间 09:00，并在领取前复查时间及跨日状态；手动签到不受影响。发布工作流已通过，GitHub Release 提供安装包与 `SHA256SUMS`，插件索引按 npm 的真实发布时间同步指向 0.4.3。
 
