@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { test, vi } from 'vitest'
+
+// These tests spawn actual shells alongside the rest of the suite. Allow process
+// startup time under load, including the two launch modes checked in one test.
+vi.setConfig({ testTimeout: 40_000 })
+
+const script = resolve('scripts/doubao-bridge.sh')
+
+/** Every process/UI command is a fixture; these tests never touch the real client. */
+function launchFixture(options: { running?: boolean; portOpen?: boolean; choice?: string; autoRestart?: string; refuseQuit?: boolean; missingClient?: boolean; platform?: string; dialogMissing?: boolean; mode?: string; port?: string } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'doubao-launcher-'))
+  const bin = join(root, 'bin')
+  mkdirSync(bin)
+  const stub = (name: string, body: string) => writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o700 })
+  stub('uname', 'echo "${FIXTURE_PLATFORM:-Darwin}"')
+  stub('curl', 'printf "curl %s\\n" "$*" >> "$FIXTURE_ROOT/calls"\n[ -f "$FIXTURE_ROOT/port-open" ]')
+  stub('pgrep', '[ -f "$FIXTURE_ROOT/running" ]')
+  // Let the asynchronous nohup fixture run before the next readiness probe.
+  stub('sleep', '/bin/sleep 0.01')
+  stub('pkill', 'printf "pkill %s\\n" "$*" >> "$FIXTURE_ROOT/calls"\n[ "${FIXTURE_REFUSE_QUIT:-0}" = 1 ] || /bin/rm -f "$FIXTURE_ROOT/running"')
+  if (!options.dialogMissing) stub('osascript', [
+    'case "$*" in',
+    '*\'display dialog\'*) printf \'prompt %s\\n\' "$*" >> "$FIXTURE_ROOT/calls"; printf \'%s\\n\' "${FIXTURE_CHOICE:-我自己手动退出}" ;;',
+    '*) echo quit >> "$FIXTURE_ROOT/calls"; [ "${FIXTURE_REFUSE_QUIT:-0}" = 1 ] || /bin/rm -f "$FIXTURE_ROOT/running" ;;',
+    'esac',
+  ].join('\n'))
+  stub('Doubao', 'printf "launch %s\\n" "$*" >> "$FIXTURE_ROOT/calls"\n: > "$FIXTURE_ROOT/port-open"')
+  stub('nohup', 'printf "nohup %s\\n" "$*" >> "$FIXTURE_ROOT/calls"\nexec "$@" 2>> "$FIXTURE_ROOT/calls"')
+  if (options.running) writeFileSync(join(root, 'running'), '')
+  if (options.portOpen) writeFileSync(join(root, 'port-open'), '')
+  writeFileSync(join(root, 'calls'), '')
+  try {
+    const result = spawnSync('/bin/sh', [script, options.mode ?? '--ensure'], {
+      encoding: 'utf8', timeout: 30_000,
+      env: {
+        PATH: bin, FIXTURE_ROOT: root,
+        FIXTURE_PLATFORM: options.platform ?? 'Darwin',
+        FIXTURE_CHOICE: options.choice ?? '我自己手动退出',
+        FIXTURE_REFUSE_QUIT: options.refuseQuit ? '1' : '0',
+        DOUBAO_DOCK_CLIENT_PATH: options.missingClient ? join(root, 'missing-client') : join(bin, 'Doubao'),
+        DOUBAO_DOCK_BRIDGE_RESTART: options.autoRestart ?? '',
+        DOUBAO_DOCK_BRIDGE_PORT: options.port ?? '9333',
+      },
+    })
+    assert.ifError(result.error)
+    return { ...result, calls: readFileSync(join(root, 'calls'), 'utf8') }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+}
+
+test('an open debugging endpoint is reused before discovering or touching the client', () => {
+  for (const mode of ['start', '--ensure']) {
+    const result = launchFixture({ running: true, portOpen: true, missingClient: true, mode })
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(result.stdout, /reusing/)
+    assert.match(result.calls, /curl -fsS --max-time 1 http:\/\/127\.0\.0\.1:9333\/json\/version/)
+    assert.doesNotMatch(result.calls, /prompt|quit|pkill|launch/)
+  }
+})
+
+test('a stopped client starts with a loopback debugging port without showing a dialog', () => {
+  const result = launchFixture()
+  assert.equal(result.status, 0, result.stderr + result.calls)
+  assert.match(result.calls, /launch --remote-debugging-address=127\.0\.0\.1 --remote-debugging-port=9333/)
+  assert.doesNotMatch(result.calls, /--remote-allow-origins/)
+  assert.doesNotMatch(result.calls, /prompt|quit|pkill/)
+})
+
+test('both launch modes ask before restarting and the manual choice leaves the running client alone', () => {
+  for (const mode of ['start', '--ensure']) {
+    const result = launchFixture({ running: true, mode })
+    assert.equal(result.status, 1)
+    assert.match(result.calls, /检测到豆包已在运行但未开启调试端口/)
+    assert.match(result.calls, /退出并重启（带调试端口）/)
+    assert.match(result.calls, /我自己手动退出/)
+    assert.doesNotMatch(result.calls, /\nquit|pkill|launch/)
+    assert.match(result.stderr, /手动退出豆包后重新运行/)
+  }
+})
+
+test('explicit restart confirmation requests a normal quit before launching again', () => {
+  const result = launchFixture({ running: true, choice: '退出并重启（带调试端口）' })
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(result.calls.indexOf('prompt') < result.calls.indexOf('\nquit'))
+  assert.ok(result.calls.indexOf('\nquit') < result.calls.indexOf('\nlaunch'))
+  assert.doesNotMatch(result.calls, /pkill/)
+})
+
+test('only the explicit restart setting skips confirmation', () => {
+  const automatic = launchFixture({ running: true, autoRestart: 'true' })
+  assert.equal(automatic.status, 0, automatic.stderr)
+  assert.match(automatic.calls, /\nquit/)
+  assert.match(automatic.calls, /\nlaunch/)
+  assert.doesNotMatch(automatic.calls, /prompt/)
+  const disabled = launchFixture({ running: true, autoRestart: '0' })
+  assert.equal(disabled.status, 1)
+  assert.match(disabled.calls, /prompt/)
+  assert.doesNotMatch(disabled.calls, /\nquit|pkill|launch/)
+})
+
+test('a client that refuses to quit is never forcibly killed or relaunched', () => {
+  const result = launchFixture({ running: true, autoRestart: '1', refuseQuit: true })
+  assert.equal(result.status, 1)
+  assert.match(result.calls, /\nquit/)
+  assert.doesNotMatch(result.calls, /pkill|launch/)
+  assert.match(result.stderr, /豆包尚未退出，已停止重启/)
+})
+
+test('a noninteractive environment without a dialog prints the manual recovery message and sends no signals', () => {
+  const result = launchFixture({ running: true, dialogMissing: true, platform: 'Linux' })
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /检测到豆包已在运行但未开启调试端口/)
+  assert.match(result.stderr, /无法显示确认窗口/)
+  assert.doesNotMatch(result.calls, /quit|pkill|launch/)
+})
+
+test('invalid ports fail without probing, prompting or launching', () => {
+  for (const port of ['0', '65536', '9/command']) {
+    const result = launchFixture({ port })
+    assert.equal(result.status, 2)
+    assert.equal(result.calls, '')
+  }
+})

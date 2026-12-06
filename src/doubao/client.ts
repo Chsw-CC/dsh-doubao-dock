@@ -14,8 +14,10 @@ import { conversationMetadata } from './conversation-meta.js'
 import { classifyDoubaoRisk } from './risk.js'
 import { getAccountScheduler, RequestCooldownError, RequestSessionChangedError, type RequestSchedulerControl } from './request-scheduler.js'
 import type { DoubaoSessionSecret, ModelConfig, QuotaSummary, SessionIdentity } from '../types.js'
-import { blockState, buildWorkBody, collectText, DAILY_CHECKIN_GROUP, DEFAULT_BOT_ID, DOUBAO_ORIGIN, DoubaoFrameParser, FrameSizeError, number, parseCheckinResult, parseDailyCheckin, parseModels, parseQuota, PATHS, record, string, type CheckinResult, type DailyCheckinTask, type DoubaoFrame, type WorkRequestMode } from './protocol.js'
+import { blockState, buildWorkBody, collectImages, collectText, DAILY_CHECKIN_GROUP, DEFAULT_BOT_ID, DOUBAO_ORIGIN, DoubaoFrameParser, FrameSizeError, number, parseCheckinResult, parseDailyCheckin, parseModels, parseQuota, PATHS, record, string, type CheckinResult, type DailyCheckinTask, type DoubaoFrame, type DoubaoImage, type WorkRequestMode } from './protocol.js'
 import { taskWorkspaceOperationsToDshCalls, type EmulatedToolCall, type InboundTool } from './tools.js'
+import { findDesktopIdentity, type DesktopIdentity } from './desktop-identity.js'
+import { BridgeStartupError, DEFAULT_BRIDGE_PORT, liveBridge, type BridgeTransport } from './bridge.js'
 
 export class DoubaoError extends Error {
   retryAfterMs?: number
@@ -121,6 +123,9 @@ export interface WorkChatOptions {
   requestKind?: WorkRequestKind
   conversation?: WorkConversation
   clearContext?: boolean
+  /** Applied only when creating a work conversation. */
+  project?: { projectId: string; projectName?: string }
+  skill?: 'imageGen'
   declaredTools?: readonly InboundTool[]
   signal?: AbortSignal
   /** Internal replay barrier: upstream accepted the task or began a local command. */
@@ -132,15 +137,37 @@ export interface WorkStreamEvent {
   conversationId?: string
   conversation?: WorkConversation
   toolCalls?: EmulatedToolCall[]
+  /** Current image results, including upgraded URLs for previously seen tasks. */
+  images?: DoubaoImage[]
   /** The remote command was acknowledged as handed off, not reported executed. */
   handoff?: boolean
   done?: boolean
 }
-interface ClientOptions { session: DoubaoSessionSecret; accountId?: string; fetch?: typeof globalThis.fetch; timeoutMs?: number; random?: () => number }
+export interface DoubaoClientOptions {
+  session: DoubaoSessionSecret
+  accountId?: string
+  /** Used only to confirm that the official client is signed in to the same account before borrowing its signer. */
+  identity?: SessionIdentity
+  fetch?: typeof globalThis.fetch
+  timeoutMs?: number
+  random?: () => number
+  /** Prefer the official client's long-lived device fingerprint for direct requests. */
+  desktopIdentity?: boolean
+  /** On a risk refusal, let the official client's page sign the request instead of pausing. */
+  bridge?: boolean
+  bridgePort?: number
+  /** Restart an already-running desktop client without asking only when explicitly enabled. */
+  autoRestartRunning?: boolean
+  bridgeTransport?: BridgeTransport
+  desktopIdentityReader?: () => DesktopIdentity | undefined
+}
+interface ClientOptions extends DoubaoClientOptions {}
 interface Lifecycle { signal: AbortSignal; timeout: () => boolean; stop: () => void }
 interface Handoff { calls: EmulatedToolCall[]; rejected?: string }
 const PUBLIC_QUERY = { aid: '497858', device_platform: 'web', web_platform: 'browser', samantha_web: '1' }
 const WORK_ACK_DRAIN_MS = 4500
+/** How long one risk refusal keeps routing turns through the signed client page. */
+const BRIDGE_TTL_MS = 30 * 60_000
 /** Empty control polls wait 1–3 seconds; no fixed-frequency retry loop. */
 export function workAckPollDelay(random: () => number = Math.random): number {
   const value = random()
@@ -166,6 +193,14 @@ export class DoubaoClient {
   private readonly requestEpoch?: number
   private readonly cookies: Map<string, string>
   private readonly clientEnvId = randomUUID()
+  private readonly desktop: DesktopIdentity | undefined
+  private readonly identity?: SessionIdentity
+  private readonly bridgeEnabled: boolean
+  private readonly bridgePort: number
+  private readonly autoRestartRunning?: boolean
+  private readonly bridgeTransport?: BridgeTransport
+  private readonly bridgeChatKeys = new WeakMap<Response, string>()
+  private bridgeUntil = 0
   private blocked?: DoubaoError
   private blockedUntil?: number
 
@@ -174,6 +209,12 @@ export class DoubaoClient {
     this.fetcher = options.fetch ?? globalThis.fetch
     this.timeoutMs = options.timeoutMs ?? 300_000
     this.random = options.random ?? Math.random
+    this.desktop = options.desktopIdentity ? (options.desktopIdentityReader ?? findDesktopIdentity)() : undefined
+    this.identity = options.identity
+    this.bridgeEnabled = options.bridge === true
+    this.bridgePort = options.bridgePort ?? DEFAULT_BRIDGE_PORT
+    this.autoRestartRunning = options.autoRestartRunning
+    this.bridgeTransport = this.bridgeEnabled ? options.bridgeTransport ?? liveBridge : undefined
     if (!this.session.cookie?.trim() || !this.session.userAgent?.trim()) throw new DoubaoError('缺少豆包登录会话，请先完成浏览器登录。', 'MISSING_CREDENTIAL', 401)
     if (/[\r\n]/.test(this.session.cookie + this.session.userAgent + (this.session.secChUa ?? '') + (this.session.referer ?? ''))) throw new DoubaoError('会话请求头格式无效。', 'INVALID_CONFIG', 400)
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new DoubaoError('超时时间无效。', 'INVALID_CONFIG', 400)
@@ -248,7 +289,12 @@ export class DoubaoClient {
     const error = new DoubaoError(risk.message, risk.code, risk.status, risk.upstreamCode)
     error.retryAfterMs = cooldown?.retryAfterMs
     this.cooldown(error)
-    if (risk.code === 'RISK_CHALLENGE') this.requestScheduler?.pause(this.blocked)
+    if (risk.code === 'RISK_CHALLENGE') {
+      // A later turn may still pass through the signed client page; arm it instead
+      // of spending the same refusal on every following request.
+      if (this.bridgeEnabled) this.bridgeUntil = Date.now() + BRIDGE_TTL_MS
+      this.requestScheduler?.pause(this.blocked)
+    }
     return error
   }
 
@@ -264,17 +310,27 @@ export class DoubaoClient {
     return new DoubaoError(`豆包拒绝了本轮请求（${code}）。请核对模型及请求参数；若持续失败，请反馈诊断。`, 'UPSTREAM_ERROR', 502, code)
   }
 
-  private query(path: string): string {
+  private query(path: string, identity: 'session' | 'desktop' = this.desktop ? 'desktop' : 'session'): string {
     const url = new URL(path, DOUBAO_ORIGIN)
     const query = this.session.query ?? PUBLIC_QUERY
     for (const [key, value] of Object.entries(query)) {
       if (typeof value === 'string' && key.length <= 100 && value.length <= 4096) url.searchParams.set(key, value)
     }
     url.searchParams.set('web_tab_id', this.clientEnvId)
-    // Recover only the same login's saved verification fingerprint. Never invent
-    // a device fingerprint or replace a value observed on an official request.
-    const fingerprint = this.cookies.get('s_v_web_id')
-    if (!url.searchParams.has('fp') && fingerprint && /^verify_[A-Za-z0-9_-]{1,200}$/.test(fingerprint)) url.searchParams.set('fp', fingerprint)
+    const desktop = identity === 'desktop' ? this.desktop : undefined
+    if (desktop) {
+      // The desktop client sends `verify_` + device id as fp and its own web id;
+      // these four fields are the identity pair the risk engine recognises.
+      url.searchParams.set('device_id', desktop.deviceId)
+      url.searchParams.set('fp', desktop.fp)
+      url.searchParams.set('web_id', desktop.webId)
+      url.searchParams.set('tea_uuid', desktop.deviceId)
+    } else {
+      // Recover only the same login's saved verification fingerprint. Never invent
+      // a device fingerprint or replace a value observed on an official request.
+      const fingerprint = this.cookies.get('s_v_web_id')
+      if (!url.searchParams.has('fp') && fingerprint && /^verify_[A-Za-z0-9_-]{1,200}$/.test(fingerprint)) url.searchParams.set('fp', fingerprint)
+    }
     const msToken = this.cookies.get('msToken')
     if (msToken) url.searchParams.set('msToken', msToken)
     return url.toString()
@@ -302,6 +358,47 @@ export class DoubaoClient {
     finally { clearTimeout(timer) }
   }
 
+  private requestHeaders(body: unknown): Record<string, string> {
+    return {
+      'user-agent': this.session.userAgent,
+      referer: this.session.referer ?? `${DOUBAO_ORIGIN}/chat/`,
+      cookie: [...this.cookies].map(([name, value]) => `${name}=${value}`).join('; '),
+      accept: body === undefined ? 'application/json' : '*/*', 'accept-language': 'zh-CN,zh;q=0.9',
+      'agw-js-conv': 'str', 'x-flow-trace': `${randomUUID().replaceAll('-', '')}-${randomUUID().replaceAll('-', '')}-01`,
+      ...(this.session.secChUa ? { 'sec-ch-ua': this.session.secChUa } : {}),
+      ...(body === undefined ? {} : { 'content-type': 'application/json', origin: DOUBAO_ORIGIN }),
+    }
+  }
+
+  /** Stop the ACKed question independently of a cancelled or failed request. */
+  private async stopGeneration(conversationId: string, questionId: string): Promise<void> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 3000)
+    timer.unref?.()
+    const body = {
+      cmd: 2240,
+      uplink_body: { break_stream_msg_uplink_body: {
+        reply_msg_id: questionId, message_id: '', conversation_id: conversationId,
+        conversation_type: 3, break_reason: 7,
+      } },
+      sequence_id: randomUUID(), channel: 2, version: '1',
+    }
+    try {
+      // A signed-page generation must keep using that transport for cancellation.
+      // Stop bypasses the normal request queue and any refusal on the failed turn.
+      let response: Response | undefined
+      if (this.bridgeEnabled && this.bridgeUntil > Date.now() && await this.bridgeIdentityMatches(controller.signal)) {
+        try { response = await this.requestViaBridge(PATHS.breakStream, body, controller.signal) }
+        catch { controller.signal.throwIfAborted() }
+      }
+      response ??= await this.fetcher(this.query(PATHS.breakStream), {
+        method: 'POST', headers: this.requestHeaders(body), redirect: 'error',
+        signal: controller.signal, body: JSON.stringify(body),
+      })
+      await response.body?.cancel().catch(() => {})
+    } finally { clearTimeout(timer) }
+  }
+
   private async request(path: string, body: unknown, signal: AbortSignal, onDispatch?: () => void): Promise<Response> {
     this.assertCurrent()
     signal.throwIfAborted()
@@ -320,17 +417,15 @@ export class DoubaoClient {
     signal.throwIfAborted()
     this.assertCurrent()
     if (this.blocked) throw this.blocked
-    const headers: Record<string, string> = {
-      'user-agent': this.session.userAgent,
-      referer: this.session.referer ?? `${DOUBAO_ORIGIN}/chat/`,
-      cookie: [...this.cookies].map(([name, value]) => `${name}=${value}`).join('; '),
-      accept: body === undefined ? 'application/json' : '*/*', 'accept-language': 'zh-CN,zh;q=0.9',
-      'agw-js-conv': 'str', 'x-flow-trace': `${randomUUID().replaceAll('-', '')}-${randomUUID().replaceAll('-', '')}-01`,
-      ...(this.session.secChUa ? { 'sec-ch-ua': this.session.secChUa } : {}),
-      ...(body === undefined ? {} : { 'content-type': 'application/json', origin: DOUBAO_ORIGIN }),
+    // A risk refusal arms the signed bridge for the rest of this process; skip the
+    // doomed unsigned request instead of repeating it on every turn.
+    if (this.bridgeEnabled && this.bridgeUntil > Date.now()) {
+      const bridged = await this.tryBridge(path, body, signal, onDispatch, path === PATHS.chat)
+      if (bridged) return bridged
     }
+    const headers = this.requestHeaders(body)
     onDispatch?.()
-    const response = await this.fetcher(this.query(path), {
+    let response = await this.fetcher(this.query(path), {
       method: body === undefined ? 'GET' : 'POST', headers, redirect: 'error', signal,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
@@ -343,8 +438,14 @@ export class DoubaoClient {
       try {
         const envelope = response.status === 403 || response.status === 429 ? await this.errorEnvelope(response) : undefined
         const upstreamCode = number(envelope?.code ?? envelope?.error_code)
-        const risk = this.risk(envelope, upstreamCode, cooldown)
-        if (risk) throw risk
+        const risk = classifyDoubaoRisk(envelope, upstreamCode)
+        // Only the official client's page can satisfy an active signature check;
+        // try it before turning the refusal into a pause.
+        if (risk?.code === 'RISK_CHALLENGE' && this.bridgeEnabled) {
+          const bridged = await this.tryBridge(path, path === PATHS.chat ? this.freshChatBody(body) : body, signal, onDispatch)
+          if (bridged) return bridged
+        }
+        if (risk) throw this.risk(envelope, upstreamCode, cooldown)
         if (response.status === 429) {
           const message = string(envelope?.msg ?? envelope?.message ?? envelope?.error_msg)
           // Only a known business response or explicit account-level wording can
@@ -365,7 +466,171 @@ export class DoubaoClient {
         throw error
       }
     }
+    // The chat endpoint can also answer HTTP 200 with SSE whose first frame is a
+    // risk refusal. Peek that frame before the caller commits to the stream.
+    if (path === PATHS.chat && /text\/event-stream/i.test(response.headers.get('content-type') ?? '')) {
+      const peeked = await this.peekFirstFrame(response, signal)
+      response = peeked.response
+      if (firstFrameRisk(peeked.text)?.code === 'RISK_CHALLENGE' && this.bridgeEnabled) {
+        const bridged = await this.tryBridge(path, this.freshChatBody(body), signal, onDispatch)
+        if (bridged) { void response.body?.cancel().catch(() => {}); return bridged }
+      }
+    }
+    // A work-mode request can answer HTTP 200 with a JSON risk envelope instead of SSE.
+    if (path === PATHS.chat && /application\/(?:[a-z0-9.+-]*\+)?json(?:;|$)/i.test(response.headers.get('content-type') ?? '')) {
+      const text = await readBoundedResponse(response, 65_536, signal)
+      let envelope: Record<string, unknown> | undefined
+      try { envelope = record(JSON.parse(text)) } catch { /* The caller reports the invalid envelope. */ }
+      const upstreamCode = number(envelope?.code ?? envelope?.error_code)
+      if (classifyDoubaoRisk(envelope, upstreamCode)?.code === 'RISK_CHALLENGE' && this.bridgeEnabled) {
+        const bridged = await this.tryBridge(path, this.freshChatBody(body), signal, onDispatch)
+        if (bridged) return bridged
+      }
+      return new Response(text, { status: response.status, headers: { 'content-type': response.headers.get('content-type') ?? 'application/json' } })
+    }
     return response
+  }
+
+  private deviceId(): string { return this.desktop?.deviceId ?? this.session.query?.device_id ?? '' }
+
+  /** Prepare the optional signer before a generation can send its first request. */
+  private async prepareBridge(signal: AbortSignal): Promise<void> {
+    if (!this.bridgeTransport) return
+    signal.throwIfAborted()
+    this.assertCurrent()
+    try {
+      await this.bridgeTransport.ensure(this.bridgePort, { autoRestartRunning: this.autoRestartRunning, interactive: true, signal })
+    } catch (error) {
+      signal.throwIfAborted()
+      if (error instanceof BridgeStartupError) throw new DoubaoError(error.message, error.code, 409, undefined, true)
+      // An absent or unreachable client keeps direct requests available.
+    }
+    signal.throwIfAborted()
+    this.assertCurrent()
+  }
+
+  /** Borrow the official client's signer; identity must match before any request is sent. */
+  private async tryBridge(path: string, body: unknown, signal: AbortSignal, onDispatch?: () => void, failAfterDispatch = false): Promise<Response | undefined> {
+    if (!this.bridgeEnabled || !this.bridgeTransport) return undefined
+    this.assertCurrent()
+    signal.throwIfAborted()
+    // Background identity/quota requests may attach, but must not open a restart dialog.
+    const ready = await this.bridgeTransport.available(this.bridgePort).catch(() => false)
+    if (!ready) return undefined
+    const matched = await this.bridgeIdentityMatches(signal)
+    if (!matched) return undefined
+    this.assertCurrent()
+    signal.throwIfAborted()
+    onDispatch?.()
+    try {
+      const response = await this.requestViaBridge(path, body, signal)
+      this.bridgeUntil = Date.now() + BRIDGE_TTL_MS
+      return response
+    } catch (error) {
+      if (signal.aborted) throw error
+      this.bridgeUntil = 0
+      // The page may have accepted a generation before its connection failed.
+      // A preferred bridge request must never be replayed through another path.
+      if (failAfterDispatch) throw new DoubaoError('豆包签名桥连接中断，请检查客户端后重新发起请求。', 'TRANSPORT', 502)
+      return undefined
+    }
+  }
+
+  private async requestViaBridge(path: string, body: unknown, signal: AbortSignal): Promise<Response> {
+    const transport = this.bridgeTransport!
+    // The client page's own hook mints a_bogus and msToken for this exact body;
+    // a stale token captured from a direct attempt would collide with it.
+    const url = new URL(this.query(path, this.desktop ? 'desktop' : 'session'))
+    for (const key of ['msToken', 'a_bogus', 'X-Bogus']) url.searchParams.delete(key)
+    if (body === undefined) {
+      const result = await transport.json(url.toString(), undefined, this.bridgePort, signal)
+      return new Response(result.text, { status: result.status, headers: { 'content-type': 'application/json' } })
+    }
+    if (path === PATHS.chat) {
+      const chunks = transport.stream(url.toString(), JSON.stringify(body), this.bridgePort, signal)
+      const iterator = chunks[Symbol.asyncIterator]()
+      const encoder = new TextEncoder()
+      // Pull the first chunk inside the guarded call so a bridge that dies before
+      // any byte arrives still falls back to the original risk refusal.
+      const first = await iterator.next()
+      if (first.done) throw new Error('client bridge returned an empty stream')
+      let pending: Uint8Array | undefined = encoder.encode(first.value)
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (pending) { controller.enqueue(pending); pending = undefined; return }
+          const next = await iterator.next()
+          if (next.done) { controller.close(); return }
+          controller.enqueue(encoder.encode(next.value))
+        },
+        async cancel(reason) { await iterator.return?.(reason) },
+      })
+      const response = new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      const uniqueKey = string(record(record(body)?.option)?.unique_key)
+      if (uniqueKey) this.bridgeChatKeys.set(response, uniqueKey)
+      return response
+    }
+    const result = await transport.json(url.toString(), JSON.stringify(body), this.bridgePort, signal)
+    return new Response(result.text, { status: result.status, headers: { 'content-type': 'application/json' } })
+  }
+
+  /** A direct attempt may have consumed the idempotency key before its risk frame. */
+  private freshChatBody(body: unknown): unknown {
+    const root = record(body)
+    const option = record(root?.option)
+    if (!root || !option) return body
+    const messages = Array.isArray(root.messages) ? root.messages.map(item => {
+      const message = record(item)
+      if (!message) return item
+      const blocks = Array.isArray(message.content_block) ? message.content_block.map(block => {
+        const value = record(block)
+        return value ? { ...value, block_id: randomUUID() } : block
+      }) : message.content_block
+      return { ...message, local_message_id: randomUUID(), content_block: blocks }
+    }) : root.messages
+    return { ...root, messages, option: { ...option, unique_key: randomUUID() } }
+  }
+
+  private async peekFirstFrame(response: Response, signal: AbortSignal): Promise<{ text: string; response: Response }> {
+    if (!response.body) return { text: '', response }
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    const chunks: Uint8Array[] = []
+    let text = ''
+    while (Buffer.byteLength(text) < 65_536 && !/\r?\n\r?\n/.test(text)) {
+      signal.throwIfAborted()
+      const next = await reader.read()
+      if (next.done) break
+      chunks.push(next.value)
+      text += decoder.decode(next.value, { stream: true })
+    }
+    const tail = decoder.decode()
+    if (tail) text += tail
+    let index = 0
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (index < chunks.length) { controller.enqueue(chunks[index++]); return }
+        const next = await reader.read()
+        if (next.done) { controller.close(); return }
+        controller.enqueue(next.value)
+      },
+      async cancel(reason) { await reader.cancel(reason) },
+    })
+    return { text, response: new Response(stream, { status: response.status, headers: { 'content-type': response.headers.get('content-type') ?? 'text/event-stream' } }) }
+  }
+
+  private async bridgeIdentityMatches(signal: AbortSignal): Promise<boolean> {
+    if (!this.bridgeTransport) return false
+    try {
+      const url = new URL(PATHS.identity, DOUBAO_ORIGIN)
+      url.searchParams.set('aid', this.session.query?.aid ?? PUBLIC_QUERY.aid)
+      url.searchParams.set('device_platform', 'web')
+      const result = await this.bridgeTransport.json(url.toString(), undefined, this.bridgePort, signal)
+      const payload = record(JSON.parse(result.text))
+      const data = record(payload?.data)
+      const actual = parseUserId(data?.user_id_str ?? data?.user_id ?? data?.uid)
+      const expected = this.identity?.userId
+      return Boolean(result.status === 200 && expected && actual && expected === actual && typeof data?.name === 'string' && data.name.trim() && (data.error_code === undefined || Number(data.error_code) === 0))
+    } catch { signal.throwIfAborted(); return false }
   }
 
   private async json(path: string, body: unknown, signal: AbortSignal, pending = false, checkinPhase?: CheckinPhase, onDispatch?: () => void): Promise<Record<string, unknown>> {
@@ -501,7 +766,7 @@ export class DoubaoClient {
   }
 
   private async localResponder(uniqueKey: string, runtimeRoot: string, done: () => boolean, signal: AbortSignal, idleStop: AbortSignal, tools: readonly InboundTool[], handoff: Handoff, onHandoff: () => void, onCommand: (active: boolean) => void, onAckQueue: (queued: boolean) => void, diagnostics: WorkStreamDiagnostics, onProgress?: () => void): Promise<void> {
-    const deviceId = this.session.query?.device_id ?? ''
+    const deviceId = this.deviceId()
     const aid = this.session.query?.aid ?? ''
     const idleSignal = AbortSignal.any([signal, idleStop])
     const drained = (error: unknown): boolean => idleStop.aborted && !signal.aborted && error instanceof Error && error.name === 'AbortError'
@@ -617,12 +882,26 @@ export class DoubaoClient {
     const interruptRead = (): void => { wake({ kind: 'responder-error', error: life.signal.reason ?? new DOMException('请求已取消。', 'AbortError') }) }
     life.signal.addEventListener('abort', interruptRead, { once: true })
     if (life.signal.aborted) interruptRead()
+    let conversation = options.conversation
+    let questionId: string | undefined
+    let stopRequested = false
+    const stopUpstreamTurn = (): void => {
+      // Local EOF is not a server completion. Only a final frame or a settled
+      // tool handoff proves that an accepted generation no longer needs stopping.
+      if (stopRequested || ended || handoff.calls.length || !questionId || !conversation?.conversationId) return
+      stopRequested = true
+      void this.stopGeneration(conversation.conversationId, questionId).catch(() => {
+        // Preserve the original result even when the server refuses a late stop.
+      })
+    }
+    life.signal.addEventListener('abort', stopUpstreamTurn, { once: true })
     try {
+      await this.prepareBridge(life.signal)
       if (requestMode === 'task') runtimeRoot = await mkdtemp(join(tmpdir(), 'dsh-doubao-task-'))
       const body = buildWorkBody(prompt, {
         model: options.model, reasoningEffort: options.reasoningEffort, runtimeRoot: runtimeRoot ?? '', requestMode,
-        conversation: options.conversation, clearContext: options.clearContext,
-        deviceId: this.session.query.device_id, aid: this.session.query.aid, clientEnvId: this.clientEnvId,
+        conversation: options.conversation, clearContext: options.clearContext, project: options.project, skill: options.skill,
+        deviceId: this.deviceId(), aid: this.session.query.aid, clientEnvId: this.clientEnvId,
       })
       let response: Response
       try {
@@ -642,16 +921,22 @@ export class DoubaoClient {
       if (!response.body) throw new DoubaoError('豆包未返回响应流。', 'EMPTY_RESPONSE', 502)
       phase = 'first-response'
       reader = response.body.getReader()
-      const uniqueKey = String(record(body.option)?.unique_key)
+      const uniqueKey = this.bridgeChatKeys.get(response) ?? String(record(body.option)?.unique_key)
       if (runtimeRoot) responder = this.localResponder(uniqueKey, runtimeRoot, () => streamDone, life.signal, idleStop.signal, options.declaredTools ?? [], handoff, () => wake({ kind: 'handoff' }), setCommandActive, setAckQueued, diagnostics, options.onProgress)
         .catch(error => { if (!life.signal.aborted) options.onProgress?.(); responderError = error; wake({ kind: 'responder-error', error }) })
       const decoder = new TextDecoder()
       const state = blockState()
       const parser = new DoubaoFrameParser(8_388_608)
       let visible = false
-      let notifyText = ''
-      let chunkText = ''
-      let conversation = options.conversation
+      const images: DoubaoImage[] = []
+      let imageFingerprint = '[]'
+      const imageUpdates = (node: unknown): DoubaoImage[] | undefined => {
+        collectImages(node, images)
+        const fingerprint = JSON.stringify(images)
+        if (fingerprint === imageFingerprint) return undefined
+        imageFingerprint = fingerprint
+        return images.map(image => ({ ...image }))
+      }
       let pendingConversation: WorkConversation | undefined
       const handle = (frame: DoubaoFrame): WorkStreamEvent | undefined => {
         this.assertCurrent()
@@ -660,6 +945,10 @@ export class DoubaoClient {
         let payload: unknown = {}
         if (frame.data) { try { payload = JSON.parse(frame.data) } catch { throw new DoubaoError('豆包流式帧格式无效。', 'INVALID_RESPONSE', 502) } }
         const value = record(payload)
+        if (frame.event === 'SSE_ACK') {
+          const query = Array.isArray(value?.query_list) ? record(value.query_list[0]) : undefined
+          questionId = string(query?.question_id) ?? questionId
+        }
         if (['SSE_ACK', 'FULL_MSG_NOTIFY', 'STREAM_MSG_NOTIFY'].includes(frame.event ?? '')) {
           const updated = conversationMetadata(conversation, value)
           if (updated && JSON.stringify(updated) !== JSON.stringify(conversation)) {
@@ -682,26 +971,30 @@ export class DoubaoClient {
           scheduleIdleDrain()
           return undefined
         }
+        if (frame.event === 'FULL_MSG_NOTIFY') {
+          const updatedImages = imageUpdates(payload)
+          if (updatedImages?.length) { phase = 'response'; visible = true; return { images: updatedImages } }
+          return undefined
+        }
         if (frame.event === 'STREAM_MSG_NOTIFY') {
           options.onProgress?.()
           const content = record(value?.content)
           const ext = record(content?.ext ?? record(value?.message)?.ext ?? value?.ext)
           if (string(ext?.expose_reason)?.includes('agent_err_real_answer')) throw new DoubaoError('豆包工作运行时未能完成本轮任务。', 'TASK_RUNTIME_UNAVAILABLE', 502)
           const collected = collectText(content?.content_block, state)
-          if (collected.text || collected.reasoning) phase = 'response'
-          notifyText += collected.text
-          visible ||= Boolean(collected.text)
-          return collected.text || collected.reasoning ? collected : undefined
+          const updatedImages = imageUpdates(content?.content_block)
+          if (collected.text || collected.reasoning || updatedImages) phase = 'response'
+          visible ||= Boolean(collected.text) || Boolean(updatedImages?.length)
+          return collected.text || collected.reasoning || updatedImages ? { ...collected, ...(updatedImages ? { images: updatedImages } : {}) } : undefined
         }
         if (frame.event === 'STREAM_CHUNK' || frame.event === 'CHUNK_DELTA') {
           options.onProgress?.()
           const collected = collectText(payload, state)
-          if (collected.text || collected.reasoning) phase = 'response'
-          chunkText += collected.text
-          // Some servers replay the notify prefix cumulatively; suppress that prefix once.
-          if (notifyText && chunkText === collected.text && collected.text.startsWith(notifyText)) collected.text = collected.text.slice(notifyText.length)
-          visible ||= Boolean(collected.text)
-          return collected.text || collected.reasoning ? collected : undefined
+          const updatedImages = imageUpdates(payload)
+          if (collected.text || collected.reasoning || updatedImages) phase = 'response'
+          // No verified snapshot discriminator: preserve deltas even when prefixes match.
+          visible ||= Boolean(collected.text) || Boolean(updatedImages?.length)
+          return collected.text || collected.reasoning || updatedImages ? { ...collected, ...(updatedImages ? { images: updatedImages } : {}) } : undefined
         }
         return undefined
       }
@@ -781,6 +1074,10 @@ export class DoubaoClient {
       throw failure
     }
     finally {
+      // This also runs when the consumer returns early without aborting its signal.
+      // Pending handoff recovery above settles before cancellation is considered.
+      stopUpstreamTurn()
+      life.signal.removeEventListener('abort', stopUpstreamTurn)
       streamDone = true
       if (drainTimer) clearTimeout(drainTimer)
       life.signal.removeEventListener('abort', interruptRead)
@@ -792,4 +1089,16 @@ export class DoubaoClient {
       if (runtimeRoot) await rm(runtimeRoot, { recursive: true, force: true }).catch(() => {})
     }
   }
+}
+
+function firstFrameRisk(text: string): ReturnType<typeof classifyDoubaoRisk> {
+  // A transport chunk can include an accepted ACK or output before an error.
+  // Only a rejection in the first event is safe to retry before parsing.
+  const first = text.split(/\r?\n\r?\n/, 1)[0] ?? ''
+  const match = first.match(/(?:^|\r?\n)event:[ \t]*STREAM_ERROR[^\n]*\r?\ndata:[ \t]*(\{[^\r\n]*\})/)
+  if (!match) return undefined
+  try {
+    const payload = record(JSON.parse(match[1]))
+    return classifyDoubaoRisk(payload, number(payload?.error_code ?? payload?.code))
+  } catch { return undefined }
 }

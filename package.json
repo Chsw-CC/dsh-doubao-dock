@@ -41,7 +41,10 @@
     "screenshots.json",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
-    "SECURITY.md"
+    "SECURITY.md",
+    "scripts/doubao-bridge.sh",
+    "scripts/install-bridge-agent.sh",
+    "scripts/uninstall-bridge-agent.sh"
   ],
   "engines": {
     "node": "^22.19.0 || >=24.9.0"
@@ -73,7 +76,10 @@
     "prepack": "npm run build && npm run check:release && npm run check:package",
     "test:ui": "node scripts/smoke-ui.mjs",
     "screenshots:market": "node scripts/capture-market.mjs",
-    "bench": "node --import tsx scripts/bench-stream.ts && node --import tsx scripts/bench-conversations.ts && node --import tsx scripts/bench-store.ts && node scripts/bench-client.mjs"
+    "bench": "node --import tsx scripts/bench-stream.ts && node --import tsx scripts/bench-conversations.ts && node --import tsx scripts/bench-store.ts && node scripts/bench-client.mjs",
+    "bridge:start": "sh scripts/doubao-bridge.sh",
+    "bridge:install": "sh scripts/install-bridge-agent.sh",
+    "bridge:uninstall": "sh scripts/uninstall-bridge-agent.sh"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "3.19.0"

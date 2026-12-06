@@ -239,3 +239,45 @@ test.each(['memory', 'file'] as const)('%s capacity accounting matches exact UTF
   assert.deepEqual(store.get('会话-0', unicodeAccount), large)
   if (kind === 'file') assert.equal(readFileSync(join(directory, 'conversation-bindings.json'), 'utf8'), serialize())
 })
+
+
+test.each(['memory', 'file'] as const)('%s forget removes only the requested session and account binding', kind => {
+  const store = kind === 'file' ? new FileConversationStore(scratch()) : new MemoryConversationStore()
+  const otherAccount = { ...account, id: 'other-account' }
+  store.set('session-one', account, value)
+  store.set('session-two', account, { conversationId: 'other-session' })
+  store.set('session-one', otherAccount, { conversationId: 'other-account' })
+  store.forget('session-one', account)
+  assert.equal(store.get('session-one', account), undefined)
+  assert.equal(store.get('session-two', account)?.conversationId, 'other-session')
+  assert.equal(store.get('session-one', otherAccount)?.conversationId, 'other-account')
+  if (store instanceof FileConversationStore) {
+    const restored = new FileConversationStore(store.directory)
+    assert.equal(restored.get('session-one', account), undefined)
+    assert.equal(restored.get('session-two', account)?.conversationId, 'other-session')
+    const inode = statSync(store.file).ino
+    store.forget('session-one', account)
+    assert.equal(statSync(store.file).ino, inode, 'forget of a missing binding must not rewrite the file')
+  }
+  store.set('session-one', account, value)
+  assert.deepEqual(store.get('session-one', account), value)
+})
+
+test('a failed atomic forget retains the in-memory binding and capacity accounting', t => {
+  const directory = scratch(t), store = new FileConversationStore(directory)
+  store.set('session-one', account, value)
+  const serialized = readFileSync(store.file, 'utf8')
+  rmSync(store.file)
+  mkdirSync(store.file)
+  assert.throws(() => { store.forget('session-one', account) })
+  assert.deepEqual(store.get('session-one', account), value)
+  assert.deepEqual(readdirSync(directory), ['conversation-bindings.json'])
+  rmSync(store.file, { recursive: true })
+  writeFileSync(store.file, serialized)
+  store.set('session-two', account, { conversationId: 'new-thread' })
+  assert.deepEqual(new FileConversationStore(directory).get('session-one', account), value)
+  store.forget('session-one', account)
+  const restored = new FileConversationStore(directory)
+  assert.equal(restored.get('session-one', account), undefined)
+  assert.equal(restored.get('session-two', account)?.conversationId, 'new-thread')
+})

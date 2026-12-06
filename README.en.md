@@ -149,6 +149,16 @@ Changes remain drafts until you choose **保存模型配置 (Save model settings
 
 After saving, use **测试模型 (Test model)** to check one model, or **测试启用模型 (Test enabled models)** to test enabled models in sequence and view each result and duration. Both test actions start immediately without a confirmation dialog. **Model tests send real requests and may consume Work allowance.** Account checks and credit refreshes use read-only endpoints without sending model conversations.
 
+### Projects, image generation, and stream recovery (unreleased)
+
+These source changes are unreleased; the version number remains `0.4.3`:
+
+- **Projects:** Optional Harness plugin settings `projectId` (1–32 digits) and `projectName` (optional display name) bind newly created Doubao cloud conversations to a project. Leave `projectId` empty to disable this. Continuations do not move existing conversations.
+- **Seedream images:** After syncing the catalog, select **豆包 生图（Seedream）**, alias `image-gen`, to receive Markdown images. Availability and allowance depend on the upstream account. Harness context compaction remains a text request and does not generate images.
+- **Stopping accepted turns:** After an upstream ACK, cancellation, timeout, premature EOF, or the caller closing the stream early triggers a best-effort server stop. It has an independent three-second deadline and cannot replace the original result. Completed turns and successfully handed-off tools are not stopped.
+- **Rejected continuations:** An existing continuation rejected with `710020202` can be retried once in a fresh conversation using the full history, only before any text, reasoning, image, or tool event arrives. The reconstructed prompt must also fit the byte bound. Failed retries and requests that have produced output are not replayed again.
+- **Repetitive reasoning:** A sustained-repetition guard stops forwarding reasoning while allowing upstream generation, text, and tool handoff to continue. Set `DOUBAO_DOCK_THINKING_GUARD=0` to disable it. Prefix-based cumulative-snapshot inference is not included; ordinary deltas are preserved.
+
 ### Credits in a conversation
 
 The entry to the right of the message input shows the current account's credits only when a model provided by Doubao Dock is selected. It stays hidden for other providers or when the model selection is unknown. Open it to view balances across accounts, refresh all accounts, switch manually, or open settings. Promotional credits explicitly reported as expiring within the next **seven days** are shown separately. Unavailable balances appear as `—`.
@@ -179,11 +189,11 @@ Records preserve account-name snapshots after an account is renamed or removed. 
 
 ## Supported scope and notes
 
-- **Supported:** Text workflows, streaming replies, visible reasoning, and Harness tool handoff. Harness handles tool execution and approval; the plugin passes requests and results for tools declared in the current turn.
-- **Unavailable:** Image input, image generation, Doubao client CUA, and cloud computers.
+- **Supported:** Text workflows, streaming replies, visible reasoning, and Harness tool handoff. Unreleased source also supports Seedream image generation. Harness handles tool execution and approval; the plugin passes requests and results for tools declared in the current turn.
+- **Unavailable:** Image input, Doubao client CUA, and cloud computers.
 - **Account pool:** Automatic switching requires opting in. It tries another selected account only for explicit account allowance or rate-limit errors before any upstream progress is observed.
 - **Check-in:** Manual claims and opt-in automatic check-in cover all saved accounts. Automatic check-in requires the host to be running. Check the official page before retrying an unconfirmed result or responding to a verification requirement.
-- **Locally stored login credentials:** Login-session files and account backups are unencrypted; conversation requests are sent to Doubao and create cloud conversations. See [Security](SECURITY.md) for permissions and data handling boundaries.
+- **Locally stored login credentials:** Unreleased source seals saved sessions; exported account backups remain plaintext, and old state or recovery backups may also contain plaintext credentials. Conversation requests are sent to Doubao and create cloud conversations. See [Security](SECURITY.md) for permissions and data handling boundaries.
 
 The Doubao Work protocol is not a stable public API. Upstream changes may affect sign-in or model calls. A listed model does not guarantee account access, and balances and multipliers are not a live bill. Use accounts you own or are authorized to access.
 
@@ -226,7 +236,7 @@ Model generations for one account, including model tests in Settings, run serial
 <details>
 <summary>Why does switching an existing conversation to Doubao return 710020202 / common invalid param?</summary>
 
-If a new conversation works, run the Harness `/compact` command in the existing conversation, or start a new one and retry. Initial requests and context resets combine the system prompt, message history, and tool descriptions into one Work message. Ordinary conversations reuse their cloud thread and send only new content when the confirmed history prefix matches. Model context budgets and billion-context settings do not raise Doubao's message size limit.
+Unreleased source retries an existing continuation rejected with `710020202` once in a fresh cloud conversation, only before any text, reasoning, image, or tool event and when the full prompt fits the byte bound. Otherwise, run the Harness `/compact` command or start a new conversation before retrying. Initial requests and context resets combine the system prompt, message history, and tool descriptions into one Work message. Ordinary conversations reuse their cloud thread and send only new content when the confirmed history prefix matches. Model context budgets and billion-context settings do not raise Doubao's message size limit.
 
 After an upstream rejection, the current source uses the error and the complete prompt's UTF-8 byte count to distinguish oversized requests from other invalid parameters. The error shows the byte count, tool count, and recovery advice. Code `710020202` can also indicate other parameter problems, so the code alone does not establish context overflow. See the [implementation notes (Chinese)](docs/IMPLEMENTATION.md#旧会话请求拒绝诊断2026-12-03).
 
@@ -242,7 +252,11 @@ Run the Harness `/compact` command or start a new conversation before switching.
 <details>
 <summary>Where is local data stored? How do I migrate accounts?</summary>
 
-The default location is `~/.config/dsh-doubao-dock/state.json`. If `APPDATA` or `XDG_CONFIG_HOME` is set, the corresponding configuration directory is used; `DOUBAO_DOCK_HOME` can specify a separate directory. The neighboring `conversation-bindings.json` stores account ownership, cloud cursors, and context hashes for continuation, without cookies or message bodies. Use account export and import to migrate accounts; account backups exclude conversation bindings. Backups contain unencrypted login credentials, the destination machine still needs access to Doubao, and expired sessions require signing in again.
+The default location is `~/.config/dsh-doubao-dock/state.json`. If `APPDATA` or `XDG_CONFIG_HOME` is set, the corresponding configuration directory is used; `DOUBAO_DOCK_HOME` can specify a separate directory. The neighboring `conversation-bindings.json` stores account ownership, cloud cursors, and context hashes for continuation, without cookies or message bodies.
+
+Unreleased source migrates old plaintext sessions to Windows current-user DPAPI or, on macOS / Linux, AES-256-GCM with a same-directory `credentials.key`. The latter is not an OS keychain and is not bound to a machine or system user: anyone with the full config directory, including the key, can decrypt its sessions. If a key is missing or sealed credentials cannot be read, the original state is backed up to owner-only `state.credential-recovery-*.json` files before replacement, and the plugin can still start for sign-in again. A failed backup preserves the original file. Recovery backups may contain old plaintext credentials and must remain private.
+
+Use account export and import to migrate accounts; account backups exclude conversation bindings. Exports still contain unencrypted login credentials, the destination machine still needs access to Doubao, and expired sessions require signing in again.
 
 </details>
 

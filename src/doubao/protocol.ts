@@ -17,7 +17,7 @@ export const PATHS = {
   quota: '/alice/commerce/sale/subscription/quota/summary/',
   campaign: '/alice/ug/campaign/v3/detail/', checkin: '/alice/ug/campaign/landing/checkin',
   ack: '/alice/office/tool_local/msg/ack', upload: '/alice/office/tool_local/upload_command_result',
-  complete: '/alice/office/tool_local/msg/complete',
+  complete: '/alice/office/tool_local/msg/complete', breakStream: '/im/message/break_stream_msg',
 } as const
 // The PC campaign's task is discovered before any claim; this is not proof of eligibility.
 export const DAILY_CHECKIN_GROUP = 'pc_incentive_task_mvp_v3'
@@ -176,6 +176,9 @@ export interface WorkBodyOptions {
   deviceId: string
   aid: string
   clientEnvId: string
+  /** Bind only a newly created conversation; never move an existing thread. */
+  project?: { projectId: string; projectName?: string }
+  skill?: 'imageGen'
 }
 
 /** Mirror the actual work-mode request shape, with this plugin's own private runtime. */
@@ -190,6 +193,7 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
     ?? levels.at(-1)
   const effort = selected?.level ?? 5
   const localMessageId = randomUUID()
+  const project = !conversation && options.project && /^\d{1,32}$/.test(options.project.projectId) ? options.project : undefined
   const taskParam = options.requestMode === 'chat' ? undefined : {
     thread_local_message_id: [localMessageId],
     client_option: {
@@ -203,7 +207,13 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
     runtime_type: 2, need_modify_conversation: false,
     agent_task_param: { runtime_type: 2, device_name: hostname(), workspace: options.runtimeRoot, local_device_id: options.deviceId, local_app_id: options.aid, sandbox_auth_type: 2 },
     agent_task_param_change: { runtime_changed: false, device_changed: false, sandbox_auth_type_changed: false },
-    task_input_json: JSON.stringify({ text: prompt, files: [], skills: [] }),
+    task_input_json: JSON.stringify({
+      text: prompt, files: [], skills: [],
+      ...(project ? { agents_md: { files: [], state: 2 }, project_context: {
+        project_id: project.projectId, project_name: project.projectName ?? '', projectUserRole: 'owner', folders: [],
+      } } : {}),
+    }),
+    ...(project ? { project_id: project.projectId, project_version: '0' } : {}),
   }
   const modelItemKey = model.modelItemKey
   return {
@@ -219,7 +229,7 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
       select_text_action: '', is_select_text: false, resend_for_regen: false, scene_type: 0,
       unique_key: randomUUID(), start_seq: 0, need_create_conversation: !conversation,
       ...(!conversation ? {
-        conversation_init_option: { need_ack_conversation: true }, conversation_mode: 2,
+        conversation_init_option: { need_ack_conversation: true, ...(project ? { project_id: project.projectId } : {}) }, conversation_mode: 2,
         conversation_init_ext: { model_item_key: modelItemKey, reasoning_effort: String(effort), mode_id: '3' },
       } : {}),
       regen_query_id: [], edit_query_id: [], regen_instruction: '', no_replace_for_regen: false,
@@ -248,7 +258,8 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
     ext: {
       agent_mode: '1', use_deep_think: String(model.reasoning && model.thinking !== 'disabled' ? 10001 : 0), sub_conv_firstmet_type: '1',
       ...(taskParam ? { general_task_param: JSON.stringify(taskParam) } : {}), collection_id: '', is_finish: '1',
-      ...(!conversation ? { conversation_init_option: JSON.stringify({ need_ack_conversation: true }) } : {}),
+      ...(!conversation ? { conversation_init_option: JSON.stringify({ need_ack_conversation: true, ...(project ? { project_id: project.projectId } : {}) }) } : {}),
+      ...(options.skill === 'imageGen' ? { input_skill: JSON.stringify({ skill_id: '3', skill_type: 3, variables: {} }) } : {}),
       commerce_credit_config_enable: '0',
     },
   }
@@ -325,13 +336,79 @@ export function parseFrames(buffer: string): { frames: DoubaoFrame[]; rest: stri
   return { frames: parser.push(buffer), rest: parser.rest }
 }
 
-export interface BlockState { thinkingIds: Set<string>; active?: 'text' | 'reasoning'; titles: Set<string>; summaries: Map<string, string> }
-export function blockState(): BlockState { return { thinkingIds: new Set(), titles: new Set(), summaries: new Map() } }
+const IMAGE_VARIANTS = ['image_ori_raw', 'image_ori', 'image_preview', 'image_thumb'] as const
+export interface DoubaoImage {
+  url: string
+  key?: string
+  taskId?: string
+  width?: number
+  height?: number
+  /** Retained so later frames can upgrade a preview without downgrading an original. */
+  variant?: typeof IMAGE_VARIANTS[number]
+}
+
+function creationImage(value: unknown): DoubaoImage | undefined {
+  const creation = record(value), image = record(creation?.image)
+  if (!image) return undefined
+  for (const variant of IMAGE_VARIANTS) {
+    const candidate = record(image[variant]), url = string(candidate?.url)?.trim()
+    if (!url) continue
+    const taskId = typeof creation?.id === 'string' || typeof creation?.id === 'number' ? String(creation.id) : undefined
+    return { url, variant,
+      ...(taskId ? { taskId } : {}), ...(string(image.key) ? { key: string(image.key) } : {}),
+      ...(typeof candidate?.width === 'number' ? { width: candidate.width } : {}),
+      ...(typeof candidate?.height === 'number' ? { height: candidate.height } : {}),
+    }
+  }
+  return undefined
+}
+
+/** Merge by every stable alias, including identities learned in later frames. */
+export function mergeImage(out: DoubaoImage[], image: DoubaoImage): void {
+  const index = out.findIndex(previous => (image.taskId !== undefined && previous.taskId === image.taskId)
+    || (image.key !== undefined && previous.key === image.key) || previous.url === image.url)
+  if (index < 0) { out.push(image); return }
+  const previous = out[index]
+  const rank = (value: DoubaoImage): number => value.variant === undefined ? IMAGE_VARIANTS.length : IMAGE_VARIANTS.indexOf(value.variant)
+  if (rank(image) <= rank(previous)) out[index] = { ...previous, ...image }
+  else out[index] = { ...image, ...previous, taskId: previous.taskId ?? image.taskId, key: previous.key ?? image.key }
+}
+
+/** Track creation results across streaming frames, preferring usable original images. */
+export function collectImages(node: unknown, out: DoubaoImage[] = [], depth = 0): DoubaoImage[] {
+  if (depth > 40 || node === null || typeof node !== 'object') return out
+  if (Array.isArray(node)) { for (const value of node) collectImages(value, out, depth + 1); return out }
+  const item = record(node)!
+  if (item.block_type === 2074) {
+    const creations = record(record(item.content)?.creation_block)?.creations
+    if (Array.isArray(creations)) for (const raw of creations) {
+      const image = creationImage(raw)
+      if (!image) continue
+      mergeImage(out, image)
+    }
+  }
+  for (const child of Object.values(item)) if (child !== null && typeof child === 'object') collectImages(child, out, depth + 1)
+  return out
+}
+
+export interface BlockState { thinkingIds: Set<string>; active?: 'text' | 'reasoning'; titles: Set<string>; textByBlock: Map<string, string> }
+export function blockState(): BlockState { return { thinkingIds: new Set(), titles: new Set(), textByBlock: new Map() } }
+export type TextPayloadKind = 'delta' | 'snapshot'
+function blockText(value: string, state: BlockState, kind: TextPayloadKind, id: string | undefined, channel: 'text' | 'reasoning', field: 'text' | 'summary'): string {
+  if (!id) return value
+  const key = JSON.stringify([id, channel, field])
+  const prior = state.textByBlock.get(key) ?? ''
+  state.textByBlock.set(key, kind === 'delta' ? prior + value : value)
+  // Only an explicitly identified cumulative snapshot may suppress prior output.
+  // Revisions cannot retract streamed text; emit them whole and reset the baseline.
+  return kind === 'snapshot' && value.startsWith(prior) ? value.slice(prior.length) : value
+}
 const PLACEHOLDER = /^(?:正在思考(?:中)?|思考中|已(?:完成)?(?:深度)?思考(?:\s*[（(].*[)）])?|深度思考(?:中)?|思考完成|正在(?:生成图片|生图)|已完成(?:图片生成|生图)|thinking|thought)(?:[.。…]+)?$/i
-/** Harvest only text-block / chunk-delta shapes, never arbitrary tool commands or user prompts. */
-export function collectText(node: unknown, state: BlockState, depth = 0): { text: string; reasoning: string } {
+/** Harvest text blocks / deltas. Snapshot semantics require independent caller evidence,
+ * including that each identified block covers its earlier deltas; never infer from text. */
+export function collectText(node: unknown, state: BlockState, kind: TextPayloadKind = 'delta', depth = 0): { text: string; reasoning: string } {
   if (depth > 40) return { text: '', reasoning: '' }
-  if (Array.isArray(node)) return node.map(value => collectText(value, state, depth + 1)).reduce((out, value) => ({ text: out.text + value.text, reasoning: out.reasoning + value.reasoning }), { text: '', reasoning: '' })
+  if (Array.isArray(node)) return node.map(value => collectText(value, state, kind, depth + 1)).reduce((out, value) => ({ text: out.text + value.text, reasoning: out.reasoning + value.reasoning }), { text: '', reasoning: '' })
   const item = record(node)
   if (!item) return { text: '', reasoning: '' }
   let text = ''
@@ -345,17 +422,20 @@ export function collectText(node: unknown, state: BlockState, depth = 0): { text
     const content = record(item.content)
     const textBlock = record(content?.text_block)
     const thinkingBlock = record(content?.thinking_block)
-    const value = string(textBlock?.text)
-    const summary = string(textBlock?.summary)
-    if (value) { if (thinking) reasoning += value; else text += value }
+    const value = typeof textBlock?.text === 'string' ? textBlock.text : undefined
+    const summary = typeof textBlock?.summary === 'string' ? textBlock.summary : undefined
+    // Explicit empty snapshot fields reset their own baselines, including a
+    // text/summary pair where only the other field would normally be displayed.
+    if (kind === 'snapshot' && value === '') blockText('', state, kind, id, thinking ? 'reasoning' : 'text', 'text')
+    if (kind === 'snapshot' && thinking && summary === '') blockText('', state, kind, id, 'reasoning', 'summary')
+    if (value) {
+      const output = blockText(value, state, kind, id, thinking ? 'reasoning' : 'text', 'text')
+      if (thinking) reasoning += output; else text += output
+    }
     else if (thinking && summary && !PLACEHOLDER.test(summary.trim())) {
-      const key = id ?? parent ?? '__summary__'
-      const prior = state.summaries.get(key) ?? ''
-      if (summary !== prior) {
-        state.summaries.set(key, summary)
-        reasoning += prior && summary.startsWith(prior) ? summary.slice(prior.length) : state.titles.has(summary) ? '' : summary
-        state.titles.add(summary)
-      }
+      reasoning += blockText(summary, state, kind, id, 'reasoning', 'summary')
+      // Preserve title presentation deduplication without suppressing summary deltas.
+      state.titles.add(summary)
     }
     if (thinking && thinkingBlock && thinkingBlock.empty_disable_click !== true) {
       const title = [thinkingBlock.finish_title, thinkingBlock.unfold_streaming_title, thinkingBlock.streaming_title]
@@ -368,15 +448,16 @@ export function collectText(node: unknown, state: BlockState, depth = 0): { text
     for (const [key, child] of Object.entries(item)) {
       if (key === 'content') {
         for (const [contentKey, contentChild] of Object.entries(content ?? {})) if (contentKey !== 'text_block' && contentKey !== 'thinking_block') {
-          const part = collectText(contentChild, state, depth + 1); text += part.text; reasoning += part.reasoning
+          const part = collectText(contentChild, state, kind, depth + 1); text += part.text; reasoning += part.reasoning
         }
-      } else if (typeof child === 'object' && child !== null) { const part = collectText(child, state, depth + 1); text += part.text; reasoning += part.reasoning }
+      } else if (typeof child === 'object' && child !== null) { const part = collectText(child, state, kind, depth + 1); text += part.text; reasoning += part.reasoning }
     }
   } else if (typeof item.text === 'string' && !('content_block' in item) && !('message' in item) && (typeof item.id === 'string' || depth === 0)) {
     const thinking = typeof item.id === 'string' ? state.thinkingIds.has(item.id) : state.active === 'reasoning'
-    if (thinking) reasoning = item.text; else text = item.text
+    const output = blockText(item.text, state, kind, string(item.id), thinking ? 'reasoning' : 'text', 'text')
+    if (thinking) reasoning = output; else text = output
   } else {
-    for (const child of Object.values(item)) if (typeof child === 'object' && child !== null) { const part = collectText(child, state, depth + 1); text += part.text; reasoning += part.reasoning }
+    for (const child of Object.values(item)) if (typeof child === 'object' && child !== null) { const part = collectText(child, state, kind, depth + 1); text += part.text; reasoning += part.reasoning }
   }
   return { text, reasoning }
 }

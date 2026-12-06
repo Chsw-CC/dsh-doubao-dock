@@ -31,7 +31,7 @@ async function until(predicate: () => boolean | Promise<boolean>): Promise<void>
 async function fixture(t: TestContext, launch: () => Promise<LoginBrowser>, nickname = '扫码测试账号') {
   const directory = mkdtempSync(join(tmpdir(), 'doubao-qr-flow-'))
   const store = new DockStore(directory)
-  const service = new DockService({ store,
+  const service = new DockService({ store, checkinStatusBrowser: async () => ({ status: 'pending' }),
     createLogin: options => new BrowserLoginManager({ ...options, pollIntervalMs: 10, launch,
       fetch: async (_url, init) => {
         assert.ok(new Headers(init?.headers).get('cookie')?.startsWith('sessionid=qr-private-'))
@@ -72,7 +72,8 @@ test('QR login HTTP flow waits for identity, saves once, publishes models and re
   assert.equal(f.store.snapshot().accounts.length, 0); assert.equal(launches, 1)
   ready = true
   await until(async () => (await f.request('/login/status')).data.login?.state === 'success')
-  await until(() => closed === 1 && f.service.getModels().length === 1)
+  await until(() => closed === 1 && f.service.getModels().length === 2)
+  assert.ok(f.service.getModels().some(row => row.id === 'image-gen'))
   const first = f.store.account(); assert.ok(first)
   assert.equal(first.label, '扫码账号'); assert.equal(first.source, 'browser')
   assert.equal(f.store.snapshot().accounts.length, 1)

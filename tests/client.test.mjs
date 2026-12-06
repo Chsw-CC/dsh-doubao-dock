@@ -283,6 +283,20 @@ function pageHarness(reply, initial, renderEntry, options = {}) {
   }
 }
 const workState = () => ({ ok: true, version: '0.1.0', provider: 'doubao', accounts: [], activeAccountId: null, models: [], activities: [], autoSwitch: false, accountPoolIds: [], checkinEnabled: false, autoCheckin: false, checkinTimezone: 'Asia/Shanghai', configDir: '/example', login: { state: 'idle' } })
+
+test.each([false, true])('unavailable credentials leave login usable and explain recovery backup state: %s', async pendingBackup => {
+  const state = { ...workState(), credentialRecovery: { accountCount: 2, accounts: [{ id: 'a', label: 'Unavailable' }], backupFiles: [], pendingBackup } }
+  const app = pageHarness(async path => { assert.equal(path, '/state'); return state })
+  try {
+    await app.flush()
+    const notice = app.find(node => node.props?.className === 'dbd-notice dbd-notice-warning')
+    assert.ok(notice)
+    assert.match(app.textOf(notice), /2 个账号需要重新登录/)
+    assert.match(app.textOf(notice), pendingBackup ? /原配置仍保留.*写入权限/ : /原配置已隔离备份/)
+    assert.ok(app.button('添加账号'))
+    assert.equal(app.button('添加账号').props.disabled, false)
+  } finally { app.unmount() }
+})
 function checkinButton(app) { return app.button('一键签到') || app.button('逐个签到中…') }
 function quotaText(app, accountId) {
   const account = app.find((node) => node.props?.className === 'dbd-account' && (accountId ? node.props['data-account-id'] === accountId : node.props['data-active'] === true))

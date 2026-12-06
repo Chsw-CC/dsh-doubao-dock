@@ -1,0 +1,199 @@
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { BridgeStartupError, ensureBridge, forgetBridgeAttempts, launchClient } from '../src/doubao/bridge.js'
+
+const native = vi.hoisted(() => ({ execFile: vi.fn(), spawn: vi.fn(), existsSync: vi.fn(), delay: vi.fn() }))
+vi.mock('node:child_process', () => ({ execFile: native.execFile, spawn: native.spawn }))
+vi.mock('node:fs', () => ({ existsSync: native.existsSync }))
+vi.mock('node:timers/promises', () => ({ setTimeout: native.delay }))
+const env = { DOUBAO_DOCK_CLIENT_PATH: '/fixture/Doubao' }
+const restart = '退出并重启（带调试端口）'
+const manual = '我自己手动退出'
+let running: boolean, portOpen: boolean, quits: number, promptResult: string, quitWorks: boolean
+let onPrompt: (() => void) | undefined
+let targetWaits: number
+let fetcher: ReturnType<typeof vi.fn>
+beforeEach(() => {
+  vi.resetAllMocks()
+  forgetBridgeAttempts()
+  running = false; portOpen = false; quits = 0; promptResult = manual; quitWorks = true; targetWaits = 0; onPrompt = undefined
+  native.existsSync.mockReturnValue(true)
+  native.delay.mockImplementation(async (_ms, _value, options) => { options?.signal?.throwIfAborted() })
+  native.spawn.mockImplementation(() => { portOpen = true; return Object.assign(new EventEmitter(), { unref: vi.fn() }) })
+  native.execFile.mockImplementation((file: string, args: string[], options: { signal?: AbortSignal }, callback: (error: Error | null, stdout?: string, stderr?: string) => void) => {
+    options.signal?.throwIfAborted()
+    if (file === 'pgrep') return callback(running ? null : Object.assign(new Error('no process'), { code: 1 }), '')
+    if (file === 'tasklist') return callback(null, running ? 'Doubao.exe 123' : '')
+    if (file === 'osascript' && args[1]?.includes('display dialog')) { onPrompt?.(); return callback(null, promptResult) }
+    if ((file === 'osascript' && args[1]?.includes('to quit')) || file === 'pkill' || (file === 'powershell.exe' && args.at(-1)?.includes('CloseMainWindow'))) { quits++; if (quitWorks) running = false; return callback(null, '') }
+    return callback(Object.assign(new Error('missing command'), { code: 'ENOENT' }), '')
+  })
+  fetcher = vi.fn(async (input: string) => {
+    if (input.endsWith('/json/version')) {
+      if (!portOpen) throw new Error('connection refused')
+      return Response.json({ Browser: 'Doubao' })
+    }
+    if (input.endsWith('/json/list')) return Response.json(targetWaits-- > 0 ? [] : [{ type: 'page', url: 'doubao://doubao-chat', webSocketDebuggerUrl: 'ws://127.0.0.1/chat' }])
+    throw new Error('unexpected URL')
+  })
+  vi.stubGlobal('fetch', fetcher)
+})
+afterEach(() => vi.unstubAllGlobals())
+
+function commands() { return native.execFile.mock.calls.map(([file, args]) => `${file} ${args.join(' ')}`) }
+
+test('an open debugging port is reused before executable discovery or process probes', async () => {
+  portOpen = true; targetWaits = 2
+  native.existsSync.mockReturnValue(false)
+  assert.equal(await launchClient(9444, 'darwin', env), true)
+  assert.equal(fetcher.mock.calls[0]?.[0], 'http://127.0.0.1:9444/json/version')
+  assert.equal(fetcher.mock.calls.filter(([url]) => url.endsWith('/json/list')).length, 3)
+  expect(native.existsSync).not.toHaveBeenCalled()
+  expect(native.execFile).not.toHaveBeenCalled()
+  expect(native.spawn).not.toHaveBeenCalled()
+})
+
+test('a stopped client launches on loopback with the configured debugging port', async () => {
+  assert.equal(await launchClient(9444, 'darwin', env), true)
+  expect(native.spawn).toHaveBeenCalledExactlyOnceWith(env.DOUBAO_DOCK_CLIENT_PATH, expect.arrayContaining(['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=9444']), expect.objectContaining({ shell: false, detached: true }))
+  assert.equal(native.spawn.mock.calls[0][1].some((arg: string) => arg.startsWith('--remote-allow-origins')), false)
+  assert.equal(quits, 0)
+  assert.equal(commands().some(command => command.includes('display dialog')), false)
+})
+
+test('a running client without debugging asks with two explicit choices and manual exit never quits', async () => {
+  running = true
+  await assert.rejects(launchClient(9444, 'darwin', env), error => error instanceof BridgeStartupError && error.code === 'BRIDGE_RESTART_REQUIRED' && error.message.includes('手动退出'))
+  const dialog = commands().find(command => command.includes('display dialog'))!
+  assert.ok(dialog.includes(restart)); assert.ok(dialog.includes(manual)); assert.ok(dialog.includes(`default button "${manual}"`))
+  assert.equal(quits, 0)
+  expect(native.spawn).not.toHaveBeenCalled()
+})
+
+test('a running client is still prompted when executable discovery would fail', async () => {
+  running = true
+  native.existsSync.mockReturnValue(false)
+  await assert.rejects(launchClient(9444, 'darwin', {}), { code: 'BRIDGE_RESTART_REQUIRED' })
+  assert.ok(commands().some(command => command.includes('display dialog')))
+  assert.equal(quits, 0)
+})
+
+test('explicit restart choice gracefully quits and verifies exit before launching', async () => {
+  running = true; promptResult = restart
+  assert.equal(await launchClient(9444, 'darwin', env), true)
+  assert.equal(quits, 1)
+  expect(native.spawn).toHaveBeenCalledTimes(1)
+  assert.ok(commands().some(command => command.includes('tell application "Doubao" to quit')))
+  assert.equal(commands().some(command => /SIGKILL|pkill -9|taskkill.*\/F/.test(command)), false)
+})
+
+test('failed graceful exit stops instead of forcing the client down or launching twice', async () => {
+  running = true; promptResult = restart; quitWorks = false
+  await assert.rejects(launchClient(9444, 'darwin', env), { code: 'BRIDGE_QUIT_FAILED' })
+  assert.equal(quits, 1)
+  expect(native.spawn).not.toHaveBeenCalled()
+  assert.equal(commands().some(command => /SIGKILL|pkill -9|taskkill.*\/F/.test(command)), false)
+})
+
+test('auto restart requires explicit opt-in; explicit false overrides the environment', async () => {
+  running = true
+  assert.equal(await launchClient(9444, 'darwin', env, { autoRestartRunning: true }), true)
+  assert.equal(commands().some(command => command.includes('display dialog')), false)
+  assert.equal(quits, 1)
+  running = true; portOpen = false; native.spawn.mockClear()
+  await assert.rejects(launchClient(9444, 'darwin', { ...env, DOUBAO_DOCK_BRIDGE_RESTART: '1' }, { autoRestartRunning: false }), { code: 'BRIDGE_RESTART_REQUIRED' })
+  assert.equal(quits, 1)
+  expect(native.spawn).not.toHaveBeenCalled()
+})
+
+test('background checks do not show a dialog or stop a running client', async () => {
+  running = true
+  assert.equal(await launchClient(9444, 'darwin', env, { interactive: false }), false)
+  assert.equal(commands().some(command => command.includes('display dialog')), false)
+  assert.equal(quits, 0)
+  expect(native.spawn).not.toHaveBeenCalled()
+})
+
+test('a port opened while the dialog is displayed is reused without a restart', async () => {
+  running = true; promptResult = restart; onPrompt = () => { portOpen = true }
+  assert.equal(await launchClient(9444, 'darwin', env), true)
+  assert.equal(quits, 0)
+  expect(native.spawn).not.toHaveBeenCalled()
+})
+
+test('cancellation during a dialog prevents subsequent process changes', async () => {
+  running = true; promptResult = restart
+  const controller = new AbortController()
+  onPrompt = () => controller.abort()
+  await assert.rejects(launchClient(9444, 'darwin', env, { signal: controller.signal }), { name: 'AbortError' })
+  assert.equal(quits, 0)
+  expect(native.spawn).not.toHaveBeenCalled()
+})
+
+test('missing dialog tools return an actionable prompt without any process changes', async () => {
+  running = true
+  await assert.rejects(launchClient(9444, 'linux', env), error => error instanceof BridgeStartupError && error.message.includes('需重启后才能附加'))
+  assert.ok(commands().some(command => command.startsWith('zenity ')))
+  assert.ok(commands().some(command => command.startsWith('kdialog ')))
+  assert.equal(quits, 0)
+  expect(native.spawn).not.toHaveBeenCalled()
+})
+
+test('Windows restart uses CloseMainWindow and does not force taskkill', async () => {
+  running = true
+  assert.equal(await launchClient(9444, 'win32', env, { autoRestartRunning: true }), true)
+  assert.equal(quits, 1)
+  assert.ok(commands().some(command => command.includes('CloseMainWindow')))
+  assert.equal(commands().some(command => command.includes('taskkill')), false)
+})
+
+test('Windows native dialog offers the same two choices and defaults to manual exit', async () => {
+  running = true
+  await assert.rejects(launchClient(9444, 'win32', env), { code: 'BRIDGE_RESTART_REQUIRED' })
+  const dialog = commands().find(command => command.includes('ShowDialog'))!
+  assert.ok(dialog.includes(restart)); assert.ok(dialog.includes(manual))
+  assert.ok(dialog.includes('$form.AcceptButton = $manual'))
+  assert.equal(quits, 0)
+  expect(native.spawn).not.toHaveBeenCalled()
+})
+
+test('failed process discovery does not assume the app is stopped or spawn another instance', async () => {
+  native.execFile.mockImplementation((_file, _args, _options, callback) => callback(Object.assign(new Error('access denied'), { code: 'EACCES' })))
+  await assert.rejects(launchClient(9444, 'darwin', env), error => error instanceof BridgeStartupError && error.message.includes('无法确认'))
+  assert.equal(quits, 0)
+  expect(native.spawn).not.toHaveBeenCalled()
+})
+
+
+test('a cached missing-client launch cannot hide a client opened before the next session', async () => {
+  native.existsSync.mockReturnValue(false)
+  assert.equal(await ensureBridge(9555), false)
+  running = true
+  await assert.rejects(ensureBridge(9555), { code: 'BRIDGE_RESTART_REQUIRED' })
+  assert.equal(quits, 0)
+  expect(native.spawn).not.toHaveBeenCalled()
+})
+
+test('concurrent sessions discovering a newly opened client still share one startup attempt', async () => {
+  assert.equal(await ensureBridge(9556, { launch: async () => false }), false)
+  running = true
+  const probes: Array<() => void> = []
+  const original = native.execFile.getMockImplementation()!
+  native.execFile.mockImplementation((file, args, options, callback) => {
+    if (file === 'pgrep' && probes.length < 2) probes.push(() => original(file, args, options, callback))
+    else original(file, args, options, callback)
+  })
+  let finish!: (ready: boolean) => void
+  const launch = vi.fn(() => new Promise<boolean>(resolve => { finish = resolve }))
+  const first = ensureBridge(9556, { launch }), second = ensureBridge(9556, { launch })
+  await vi.waitUntil(() => probes.length === 2)
+  for (const probe of probes) probe()
+  await vi.waitUntil(() => launch.mock.calls.length > 0)
+  try {
+    assert.equal(launch.mock.calls.length, 1)
+    finish(true)
+    assert.deepEqual(await Promise.all([first, second]), [true, true])
+    assert.equal(launch.mock.calls.length, 1)
+  } finally { finish?.(true) }
+})
