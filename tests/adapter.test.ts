@@ -162,6 +162,23 @@ test('oversized historical prompts report the Host overflow code with tool overh
   assert.match(last.reason.failure.message, /compact/)
 })
 
+test('a pathological reasoning loop stops relaying reasoning without cancelling the answer', async () => {
+  const line = '同一句话反复出现，没有任何新的信息。\n'
+  const fake = {
+    async *streamWorkChat(): AsyncGenerator<WorkStreamEvent> {
+      for (let index = 0; index < 300; index += 1) yield { reasoning: line }
+      yield { text: 'answer after the loop' }
+      yield { done: true }
+    },
+  }
+  const adapter = createDoubaoAdapter({ getAccount: () => account, getModels: () => [model], createClient: () => fake as unknown as DoubaoClient })
+  const rows = await collect(adapter.stream({ model: model.id, messages: [{ role: 'user', content: 'hello' }] }))
+  const reasoning = rows.filter(row => row.type === 'reasoning-delta').map(row => row.type === 'reasoning-delta' ? row.text : '').join('')
+  assert.ok(reasoning.length < line.length * 200, 'the repeated tail must not be relayed')
+  assert.ok(rows.some(row => row.type === 'text-delta' && row.text.includes('answer after the loop')))
+  assert.deepEqual(rows.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+})
+
 test('native work model metadata uses name and menu-specific effort order', async () => {
   const adapter = createDoubaoAdapter({ getAccount: () => account, getModels: () => [model], createClient: () => client('OK') })
   const info = await adapter.resolveModel('doubao', model.id)
