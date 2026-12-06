@@ -64,6 +64,8 @@ interface ImageUploadOptions {
   fetch: typeof globalThis.fetch
   signal: AbortSignal
   assertCurrent: () => void
+  /** Official-page uploader, tried only when the ImageX path is rejected. */
+  pageUpload?: () => Promise<UploadedWorkImage[]>
 }
 async function uploadJson(url: URL | string, init: RequestInit, options: ImageUploadOptions): Promise<Record<string, unknown>> {
   options.signal.throwIfAborted(); options.assertCurrent()
@@ -81,6 +83,22 @@ async function uploadJson(url: URL | string, init: RequestInit, options: ImageUp
 export async function uploadWorkImages(images: readonly WorkInputImage[], options: ImageUploadOptions): Promise<UploadedWorkImage[]> {
   validateWorkImages(images)
   if (!images.length) return []
+  try {
+    return await uploadWorkImagesViaImageX(images, options)
+  } catch (error) {
+    options.signal.throwIfAborted()
+    if (!options.pageUpload) throw error
+    try {
+      return await options.pageUpload()
+    } catch (pageError) {
+      options.signal.throwIfAborted()
+      const detail = pageError instanceof ImageInputError ? pageError.message : '官方页面未能完成图片上传。'
+      throw new ImageInputError(`${detail} 请确认本机已安装 Chrome/Edge/Chromium，并保持豆包登录后重试。`, 'IMAGE_UPLOAD_FAILED', 502)
+    }
+  }
+}
+
+async function uploadWorkImagesViaImageX(images: readonly WorkInputImage[], options: ImageUploadOptions): Promise<UploadedWorkImage[]> {
   const prepared = record(record(await options.prepare())?.data)
   const token = record(prepared?.upload_auth_token)
   const auth = { accessKey: string(token?.access_key), secretKey: string(token?.secret_key), sessionToken: string(token?.session_token), serviceId: string(prepared?.service_id) }

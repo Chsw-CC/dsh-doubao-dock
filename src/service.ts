@@ -194,7 +194,7 @@ export class DockService {
   }
   isAccountCurrent=(account:Account):boolean=>!this.disposed&&this.sameSession(account)
   bindAccountPool=(signal?:AbortSignal)=>this.accountPool.bind(signal)
-  private client(account:Account):DoubaoClient{return this.options.createClient?.(account)??new DoubaoClient({session:account.session,accountId:account.id,identity:account.identity,...this.options.clientOptions})}
+  private client(account:Account):DoubaoClient{return this.options.createClient?.(account)??new DoubaoClient({session:account.session,accountId:account.id,identity:account.identity,imageUploadDirectory:this.store.directory,...this.options.clientOptions})}
   private requireAccount():Account{const account=this.getAccount();if(!account)throw new HttpError(400,'请先登录豆包工作账号。','NO_ACCOUNT');return account}
   private record(action:string,status:'success'|'error',metadata:ActivityMetadata={}){if(this.disposed)return;try{this.store.activity(action,status,{outcome:status,...metadata})}catch{/* Never replace a completed operation with a logging failure. */}}
   private accountActivity(account:Pick<Account,'id'|'label'>|undefined):ActivityMetadata{return account?{accountId:account.id,accountLabel:account.label}:{}}

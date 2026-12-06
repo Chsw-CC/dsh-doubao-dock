@@ -6,6 +6,7 @@ import { acquireAccountGeneration } from '../src/doubao/generation-queue.js'
 import { getAccountScheduler, resetAccountScheduler, resumeAccountScheduler } from '../src/doubao/request-scheduler.js'
 import { ImageInputError, imageCrc32, MAX_INPUT_IMAGE_BYTES, uploadWorkImages, validateWorkImages, type WorkInputImage } from '../src/doubao/image-input.js'
 import { buildWorkBody, PATHS } from '../src/doubao/protocol.js'
+import { pageUploadUri } from '../src/doubao/image-page-upload.js'
 import type { DoubaoSessionSecret, ModelConfig } from '../src/types.js'
 
 const session: DoubaoSessionSecret = { cookie: 'sessionid=image-private-session', userAgent: 'Image Test Browser', query: { aid: '123', device_id: '456' }, capturedAt: '2026-12-06' }
@@ -260,4 +261,26 @@ test.each(['cancel', 'timeout'] as const)('%s during image-upload admission prev
     await failed
     assert.deepEqual(starts, ['/alice/resource/prepare_upload'])
   } finally { resetAccountScheduler(accountId); vi.useRealTimers() }
+})
+
+
+test('ImageX rejection falls back to the official page uploader', async () => {
+  const calls: string[] = []
+  const result = await uploadWorkImages([image], {
+    prepare: async () => { calls.push('prepare'); return prepared },
+    fetch: async () => { calls.push('imagex'); throw new Error('ImageX rejected') },
+    signal: new AbortController().signal,
+    assertCurrent() {},
+    pageUpload: async () => { calls.push('page'); return [{ key: 'tos-cn-i-page/fallback.png', name: 'fallback.png', size: image.data.byteLength }] },
+  })
+  assert.deepEqual(calls, ['prepare', 'imagex', 'page'])
+  assert.equal(result[0].key, 'tos-cn-i-page/fallback.png')
+})
+
+test('page upload only accepts official object keys', () => {
+  assert.equal(pageUploadUri('https://www.doubao.com/upload/v1/tos-cn-i-x/a.png?x=1'), 'tos-cn-i-x/a.png')
+  assert.equal(pageUploadUri('https://www.doubao.com/upload/v1/tos-cn-i-x/a.png?token=secret'), 'tos-cn-i-x/a.png')
+  assert.equal(pageUploadUri('https://evil.example/upload/v1/tos-cn-i-x/a.png'), undefined)
+  assert.equal(pageUploadUri('https://www.doubao.com/upload/v1/../a.png'), undefined)
+  assert.equal(pageUploadUri('https://www.doubao.com/upload/v1/'), undefined)
 })

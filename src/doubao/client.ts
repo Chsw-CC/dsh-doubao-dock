@@ -20,6 +20,7 @@ import { findDesktopIdentity, type DesktopIdentity } from './desktop-identity.js
 import { BridgeStartupError, DEFAULT_BRIDGE_PORT, liveBridge, type BridgeTransport } from './bridge.js'
 import { ImageInputError, uploadWorkImages, validateWorkImages, type WorkInputImage } from './image-input.js'
 import { parseCreatedProject, parseProjectPage, type DoubaoProjectSummary } from './project.js'
+import { uploadWorkImagesViaPage } from './image-page-upload.js'
 export type { WorkInputImage } from './image-input.js'
 
 export class DoubaoError extends Error {
@@ -165,6 +166,8 @@ export interface DoubaoClientOptions {
   autoRestartRunning?: boolean
   bridgeTransport?: BridgeTransport
   desktopIdentityReader?: () => DesktopIdentity | undefined
+  /** Directory used for the disposable official-page image uploader. */
+  imageUploadDirectory?: string
 }
 interface ClientOptions extends DoubaoClientOptions {}
 interface Lifecycle { signal: AbortSignal; timeout: () => boolean; stop: () => void }
@@ -204,6 +207,7 @@ export class DoubaoClient {
   private readonly bridgePort: number
   private readonly autoRestartRunning?: boolean
   private readonly bridgeTransport?: BridgeTransport
+  private readonly imageUploadDirectory?: string
   private readonly bridgeChatKeys = new WeakMap<Response, string>()
   private bridgeUntil = 0
   private blocked?: DoubaoError
@@ -220,6 +224,7 @@ export class DoubaoClient {
     this.bridgePort = options.bridgePort ?? DEFAULT_BRIDGE_PORT
     this.autoRestartRunning = options.autoRestartRunning
     this.bridgeTransport = this.bridgeEnabled ? options.bridgeTransport ?? liveBridge : undefined
+    this.imageUploadDirectory = options.imageUploadDirectory
     if (!this.session.cookie?.trim() || !this.session.userAgent?.trim()) throw new DoubaoError('缺少豆包登录会话，请先完成浏览器登录。', 'MISSING_CREDENTIAL', 401)
     if (/[\r\n]/.test(this.session.cookie + this.session.userAgent + (this.session.secChUa ?? '') + (this.session.referer ?? ''))) throw new DoubaoError('会话请求头格式无效。', 'INVALID_CONFIG', 400)
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new DoubaoError('超时时间无效。', 'INVALID_CONFIG', 400)
@@ -1050,6 +1055,12 @@ export class DoubaoClient {
         inputImages = await uploadWorkImages(options.images ?? [], {
           prepare: () => this.json('/alice/resource/prepare_upload', { tenant_id: '5', scene_id: '5', resource_type: 2 }, life.signal),
           fetch: (input, init) => this.imageUploadRequest(input, init, life.signal), signal: life.signal, assertCurrent: () => this.assertCurrent(),
+          ...(this.imageUploadDirectory ? { pageUpload: () => {
+            this.assertCurrent()
+            return uploadWorkImagesViaPage(options.images ?? [], {
+              session: this.session, directory: this.imageUploadDirectory!, signal: life.signal,
+            })
+          } } : {}),
         })
       } catch (error) { if (error instanceof ImageInputError) throw new DoubaoError(error.message, error.code, error.status); throw error }
       if (requestMode === 'task') runtimeRoot = await mkdtemp(join(tmpdir(), 'dsh-doubao-task-'))
