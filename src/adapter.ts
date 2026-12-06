@@ -7,6 +7,7 @@ import { getAccountScheduler } from './doubao/request-scheduler.js'
 export { ACCOUNT_GENERATION_QUEUE_LIMIT } from './doubao/generation-queue.js'
 import { buildToolContract, parseToolCalls, type InboundTool, type EmulatedToolCall } from './doubao/tools.js'
 import { LlmAdapterBase } from './protocol/host.js'
+import { estimateTextTokens } from './doubao/tokens.js'
 import { MemoryConversationStore, type ConversationStore, type WorkConversation } from './conversations.js'
 
 export const PROVIDER_ID = 'doubao'
@@ -23,6 +24,7 @@ export type HostChunk =
   | { type: 'text-delta' | 'reasoning-delta'; index: number; text: string }
   | { type: 'tool-call-delta'; index: number; id: string; name?: string; argumentsDelta: string }
   | { type: 'block-end'; index: number; block: Block }
+  | { type: 'usage'; usage: { inputTokens: number; outputTokens: number; totalTokens?: number } }
   | { type: 'finish'; reason: { kind: string; failure?: { message: string; code: string; status?: number } } }
 export interface AccountPoolBinding {
   resolve: () => Account | undefined
@@ -43,6 +45,8 @@ export interface AdapterDeps {
   onError?: (error: unknown, account?: Account) => void
   createClient?: (account: Account) => DoubaoClient
   conversations?: ConversationStore
+  /** Project that owns newly created work conversations. */
+  project?: () => { projectId: string; projectName?: string } | undefined
 }
 
 function flatten(content: Block[] | string): string {
@@ -291,10 +295,11 @@ export class DoubaoAdapter extends LlmAdapterBase {
       if (!current) throw new DoubaoError('请先在豆包驿站登录豆包账号。', 'MISSING_CREDENTIAL', 401)
       if (!model || model.mode !== 'work') throw new DoubaoError('请选择已配置的豆包工作模型。', 'UNKNOWN_MODEL', 422)
       const compaction = options.purpose === 'compaction'
-      const tools: InboundTool[] = model.tools && !compaction ? (options.tools ?? []).map(tool => ({ type: 'function', function: {
+      const imageTurn = model.id === 'image-gen'
+      const tools: InboundTool[] = model.tools && !compaction && !imageTurn ? (options.tools ?? []).map(tool => ({ type: 'function', function: {
         name: tool.name, description: tool.description ?? '', parameters: typeof tool.parameters === 'object' && tool.parameters !== null ? tool.parameters as Record<string, unknown> : { type: 'object', properties: {} },
       } })) : []
-      const sessionId = compaction ? undefined : options.sessionId || undefined
+      const sessionId = compaction || imageTurn ? undefined : options.sessionId || undefined
       if (sessionId) {
         const key = JSON.stringify([sessionId, current.id, current.identity?.userId ?? null])
         if (this.activeConversations.has(key)) throw new DoubaoError('当前会话已有进行中的豆包请求，请等待该请求结束。', 'CONVERSATION_BUSY', 409)
@@ -308,10 +313,11 @@ export class DoubaoAdapter extends LlmAdapterBase {
       options.signal?.throwIfAborted()
       if (this.deps.isAccountCurrent && !this.deps.isAccountCurrent(current)) throw new DoubaoError('账号已移除或会话已更新，请重新发起请求。', 'ACCOUNT_CHANGED', 409, undefined, true)
       const client = this.client(structuredClone(current))
+      const project = this.deps.project?.()
       let conversation: WorkConversation | undefined = sessionId ? this.conversations.get(sessionId, current) : undefined
       // Old bindings were created only through the native task protocol. Keep
       // that protocol while resuming them; new text-only threads need no sandbox.
-      const requestMode: 'chat' | 'task' = !compaction && conversation && conversation.requestMode === undefined
+      const requestMode: 'chat' | 'task' = imageTurn ? 'chat' : !compaction && conversation && conversation.requestMode === undefined
         ? 'task' : tools.length ? 'task' : 'chat'
       // A protocol change starts a new upstream thread with the full Harness
       // history. An old cursor or suffix is not valid in the other protocol.
@@ -327,7 +333,8 @@ export class DoubaoAdapter extends LlmAdapterBase {
         && previous.systemHash === context.systemHash && previous.toolsHash === context.toolsHash
         && previous.messageHashes.length < context.messageHashes.length
         && previous.messageHashes.every((hash, index) => context.messageHashes[index] === hash)
-      const prompt = incremental ? messages.slice(previous.messageHashes.length).map(message => message.text).join('\n\n') : buildWorkPrompt(options, tools)
+      const basePrompt = incremental ? messages.slice(previous.messageHashes.length).map(message => message.text).join('\n\n') : buildWorkPrompt(options, tools)
+      const prompt = imageTurn ? `生成图片：${basePrompt}` : basePrompt
       if (sessionId) {
         // A failed or cancelled attempt may have changed the cloud thread even without a new ACK.
         if (conversation) {
@@ -342,7 +349,8 @@ export class DoubaoAdapter extends LlmAdapterBase {
       let localCalls: EmulatedToolCall[] = []
       // Harness materializes the normal model default before invoking compaction.
       const reasoningEffort = compaction ? model.reasoningLevels?.[0]?.id ?? '3' : options.reasoningEffort ?? model.defaultReasoningEffort
-      for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort, requestMode, requestKind: compaction ? 'compaction' : 'harness', declaredTools: tools, signal: options.signal, onProgress: progress, ...(conversation ? { conversation, clearContext: !incremental } : {}) })) {
+      const images: string[] = []
+      for await (const event of client.streamWorkChat(prompt, { model, reasoningEffort, requestMode, requestKind: compaction ? 'compaction' : 'harness', declaredTools: tools, skill: imageTurn ? 'imageGen' : undefined, signal: options.signal, onProgress: progress, ...(conversation ? { conversation, clearContext: !incremental } : {}), ...(project ? { project } : {}) })) {
         if (sessionId && event.conversation) {
           const { context: _upstreamContext, ...cursor } = event.conversation
           conversation = { ...(conversation?.conversationId === cursor.conversationId ? conversation : {}), ...cursor, requestMode }
@@ -367,11 +375,13 @@ export class DoubaoAdapter extends LlmAdapterBase {
             }
           }
         }
+        for (const image of event.images ?? []) if (!images.includes(image.url)) images.push(image.url)
         if (event.toolCalls) localCalls = event.toolCalls
         if (event.handoff && event.toolCalls?.length) ended = true
         if (event.done) ended = true
       }
       if (!ended) throw new DoubaoError('工作响应未完成，未执行模型提出的工具调用。', 'STREAM_CLOSED', 502)
+      if (imageTurn && images.length) yield* emitText(images.map(url => `![生成图片](${url})`).join('\n\n'))
       const parsed = tools.length ? parseToolCalls(pendingText, tools, () => `doubao-${randomUUID()}`) : { text: '', calls: [], rejectedCalls: false }
       yield* emitText(parsed.text)
       if (parsed.rejectedCalls && !parsed.calls.length && !localCalls.length) throw new DoubaoError('模型提出的工具未在本轮声明，或参数不符合声明，调用未执行。', 'INVALID_TOOL_CALL', 422)
@@ -395,6 +405,12 @@ export class DoubaoAdapter extends LlmAdapterBase {
           ...conversation,
           ...(!options.purpose && assistantHashes.length ? { context: { ...context, messageHashes: [...context.messageHashes, ...assistantHashes] } } : {}),
         })
+      }
+      if (!options.purpose) {
+        const answer = `${reasoningBlock?.text ?? ''}${textBlock?.text ?? ''}${calls.map(call => call.arguments).join('')}`
+        const inputTokens = estimateTextTokens(buildWorkPrompt(options, tools))
+        const outputTokens = estimateTextTokens(answer)
+        yield { type: 'usage', usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens } }
       }
       yield { type: 'finish', reason: { kind: calls.length ? 'tool-calls' : 'stop' } }
     } catch (error) {

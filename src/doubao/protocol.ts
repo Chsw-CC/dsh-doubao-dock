@@ -176,6 +176,10 @@ export interface WorkBodyOptions {
   deviceId: string
   aid: string
   clientEnvId: string
+  /** Only applied when this request creates a conversation. */
+  project?: { projectId: string; projectName?: string }
+  /** Doubao capability skill; imageGen routes the chat turn to Seedream. */
+  skill?: 'imageGen'
 }
 
 /** Mirror the actual work-mode request shape, with this plugin's own private runtime. */
@@ -190,6 +194,7 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
     ?? levels.at(-1)
   const effort = selected?.level ?? 5
   const localMessageId = randomUUID()
+  const project = conversation ? undefined : options.project
   const taskParam = options.requestMode === 'chat' ? undefined : {
     thread_local_message_id: [localMessageId],
     client_option: {
@@ -203,7 +208,17 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
     runtime_type: 2, need_modify_conversation: false,
     agent_task_param: { runtime_type: 2, device_name: hostname(), workspace: options.runtimeRoot, local_device_id: options.deviceId, local_app_id: options.aid, sandbox_auth_type: 2 },
     agent_task_param_change: { runtime_changed: false, device_changed: false, sandbox_auth_type_changed: false },
-    task_input_json: JSON.stringify({ text: prompt, files: [], skills: [] }),
+    task_input_json: JSON.stringify({
+      text: prompt, files: [], skills: [],
+      ...(project === undefined ? {} : {
+        agents_md: { files: [], state: 2 },
+        project_context: {
+          project_id: project.projectId, project_name: project.projectName ?? '',
+          projectUserRole: 'owner', folders: [],
+        },
+      }),
+    }),
+    ...(project === undefined ? {} : { project_id: project.projectId, project_version: '0' }),
   }
   const modelItemKey = model.modelItemKey
   return {
@@ -219,7 +234,7 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
       select_text_action: '', is_select_text: false, resend_for_regen: false, scene_type: 0,
       unique_key: randomUUID(), start_seq: 0, need_create_conversation: !conversation,
       ...(!conversation ? {
-        conversation_init_option: { need_ack_conversation: true }, conversation_mode: 2,
+        conversation_init_option: { need_ack_conversation: true, ...(project === undefined ? {} : { project_id: project.projectId }) }, conversation_mode: 2,
         conversation_init_ext: { model_item_key: modelItemKey, reasoning_effort: String(effort), mode_id: '3' },
       } : {}),
       regen_query_id: [], edit_query_id: [], regen_instruction: '', no_replace_for_regen: false,
@@ -248,7 +263,8 @@ export function buildWorkBody(prompt: string, options: WorkBodyOptions): Record<
     ext: {
       agent_mode: '1', use_deep_think: String(model.reasoning && model.thinking !== 'disabled' ? 10001 : 0), sub_conv_firstmet_type: '1',
       ...(taskParam ? { general_task_param: JSON.stringify(taskParam) } : {}), collection_id: '', is_finish: '1',
-      ...(!conversation ? { conversation_init_option: JSON.stringify({ need_ack_conversation: true }) } : {}),
+      ...(!conversation ? { conversation_init_option: JSON.stringify({ need_ack_conversation: true, ...(project === undefined ? {} : { project_id: project.projectId }) }) } : {}),
+      ...(options.skill === undefined ? {} : { input_skill: JSON.stringify({ skill_id: '3', skill_type: 3, variables: {} }) }),
       commerce_credit_config_enable: '0',
     },
   }
@@ -328,6 +344,61 @@ export function parseFrames(buffer: string): { frames: DoubaoFrame[]; rest: stri
 export interface BlockState { thinkingIds: Set<string>; active?: 'text' | 'reasoning'; titles: Set<string>; summaries: Map<string, string> }
 export function blockState(): BlockState { return { thinkingIds: new Set(), titles: new Set(), summaries: new Map() } }
 const PLACEHOLDER = /^(?:正在思考(?:中)?|思考中|已(?:完成)?(?:深度)?思考(?:\s*[（(].*[)）])?|深度思考(?:中)?|思考完成|正在(?:生成图片|生图)|已完成(?:图片生成|生图)|thinking|thought)(?:[.。…]+)?$/i
+/** A generated image carried by a creation block. */
+export interface DoubaoImage {
+  url: string
+  key?: string
+  taskId?: string
+  width?: number
+  height?: number
+}
+
+function toDoubaoImage(raw: unknown): DoubaoImage | undefined {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const creation = raw as Record<string, unknown>
+  const image = creation.image
+  if (image === null || typeof image !== 'object') return undefined
+  const pick = (key: string): { url?: unknown; width?: unknown; height?: unknown } | undefined => {
+    const value = (image as Record<string, unknown>)[key]
+    return value === null || typeof value !== 'object' ? undefined : value as { url?: unknown; width?: unknown; height?: unknown }
+  }
+  const best = pick('image_ori_raw') ?? pick('image_ori') ?? pick('image_preview') ?? pick('image_thumb')
+  const url = best?.url
+  if (typeof url !== 'string' || url === '') return undefined
+  const out: DoubaoImage = { url }
+  if (typeof creation.id === 'string' || typeof creation.id === 'number') out.taskId = String(creation.id)
+  const key = (image as Record<string, unknown>).key
+  if (typeof key === 'string') out.key = key
+  if (typeof best?.width === 'number') out.width = best.width
+  if (typeof best?.height === 'number') out.height = best.height
+  return out
+}
+
+/** Collect generated images from creation blocks, de-duplicated by task id then URL. */
+export function collectImages(node: unknown, out: DoubaoImage[] = []): DoubaoImage[] {
+  if (node === null || typeof node !== 'object') return out
+  if (Array.isArray(node)) {
+    for (const item of node) collectImages(item, out)
+    return out
+  }
+  const record = node as Record<string, unknown>
+  if (record.block_type === 2074) {
+    const block = record.content
+    const creations = block !== null && typeof block === 'object' ? (block as Record<string, unknown>).creation_block : undefined
+    const list = creations !== null && typeof creations === 'object' ? (creations as Record<string, unknown>).creations : undefined
+    if (Array.isArray(list)) {
+      for (const raw of list) {
+        const image = toDoubaoImage(raw)
+        if (image === undefined) continue
+        if (out.some(existing => (image.taskId !== undefined && existing.taskId === image.taskId) || existing.url === image.url)) continue
+        out.push(image)
+      }
+    }
+  }
+  for (const value of Object.values(record)) collectImages(value, out)
+  return out
+}
+
 /** Harvest only text-block / chunk-delta shapes, never arbitrary tool commands or user prompts. */
 export function collectText(node: unknown, state: BlockState, depth = 0): { text: string; reasoning: string } {
   if (depth > 40) return { text: '', reasoning: '' }

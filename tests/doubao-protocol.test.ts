@@ -30,6 +30,20 @@ test('check-in claims require checked_in and distinguish idempotence from a new 
   }
 })
 
+test('a configured project is attached only to a newly created conversation', () => {
+  const options = { model, runtimeRoot: '/private/task', deviceId: 'own-device', aid: 'own-app', clientEnvId: 'own-env', project: { projectId: '38437326922973186', projectName: 'dsh-connect-doubao-plus' } }
+  const created = buildWorkBody('hello', options)
+  const option = record(created.option)!, ext = record(created.ext)!
+  assert.equal(record(option.conversation_init_option)?.project_id, '38437326922973186')
+  assert.equal(record(JSON.parse(String(ext.conversation_init_option)))?.project_id, '38437326922973186')
+  const task = record(option.general_task_param)!
+  assert.equal(task.project_id, '38437326922973186')
+  assert.equal((record(JSON.parse(String(task.task_input_json)))?.project_context as Record<string, unknown> | undefined)?.project_id, '38437326922973186')
+  const continued = buildWorkBody('hello', { ...options, conversation: { conversationId: 'thread-1', requestMode: 'chat' } })
+  assert.equal(record(record(continued.option)?.conversation_init_option)?.project_id, undefined)
+  assert.equal(record(continued.ext)?.conversation_init_option, undefined)
+})
+
 test('captured work shape mirrors model/effort, keeps private workspace, and invents no location permissions', () => {
   const body = buildWorkBody('hello', { model, reasoningEffort: '8', runtimeRoot: '/private/task', deviceId: 'own-device', aid: 'own-app', clientEnvId: 'own-env' })
   const option = record(body.option)!

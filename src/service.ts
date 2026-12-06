@@ -7,6 +7,7 @@ import { checkinWithBrowser, getCheckinStatusWithBrowser } from './doubao/browse
 import { resumeAccountScheduler, retireAccountScheduler } from './doubao/request-scheduler.js'
 import { acquireAccountGeneration } from './doubao/generation-queue.js'
 import { ACCOUNT_BACKUP_FORMAT, ACCOUNT_IMPORT_MAX_BYTES, InputError, object, text, validateAccountBackup, validateModels } from './validation.js'
+import { DEFAULT_CONTEXT_WINDOW } from './model-context.js'
 import type { Account, AccountBackup, ActivityItem, ActivityMetadata, CheckinCheck, CheckinStatus, Health, ModelConfig, QuotaSummary, SessionIdentity, VerifiedAccountImport } from './types.js'
 export const VERSION='0.4.3'
 export const ROUTE_PREFIX='/plugins/dsh-doubao-dock'
@@ -67,6 +68,9 @@ export interface ServiceOptions {
   checkinStatusBrowser?:typeof getCheckinStatusWithBrowser
   /** @internal Use an injected client for offline check-in tests; never read from host config. */
   checkinForTests?:boolean
+  /** Optional Doubao project that owns newly created conversations. */
+  projectId?:string
+  projectName?:string
 }
 export class DockService {
   readonly store:DockStore
@@ -118,6 +122,13 @@ export class DockService {
   }
   getAccount=():Account|undefined=>this.store.account()
   getModels=():ModelConfig[]=>this.store.snapshot('models').models
+  /** Only numeric project ids are forwarded; an empty/invalid setting means no project. */
+  project=(): {projectId:string;projectName?:string}|undefined=>{
+    const projectId=this.options.projectId?.trim()
+    if(!projectId||!/^\d{1,32}$/.test(projectId))return undefined
+    const projectName=this.options.projectName?.trim()
+    return{projectId,...(projectName?{projectName:projectName.slice(0,200)}:{})}
+  }
   isAccountCurrent=(account:Account):boolean=>!this.disposed&&this.sameSession(account)
   bindAccountPool=(signal?:AbortSignal)=>this.accountPool.bind(signal)
   private client(account:Account):DoubaoClient{return this.options.createClient?.(account)??new DoubaoClient({session:account.session,accountId:account.id})}
@@ -153,7 +164,7 @@ export class DockService {
   private assertLoginIdle(){if(this.disposed)throw new HttpError(409,'插件已停用，请重新启用后登录。','DISPOSED');if(this.accountImportPending)throw new HttpError(409,'账号导入进行中，请稍后再试。','IMPORT_BUSY');if(['starting','waiting'].includes(this.login.status().state))throw new HttpError(409,'请先完成或取消当前登录。','LOGIN_BUSY')}
   private notify(){if(this.disposed)return;try{this.options.onModelsUpdated?.()}catch{/* The persisted catalog remains authoritative. */}}
   state(){const s=this.store.snapshot('activeAccountId','autoSwitch','accountPoolIds','models','activities','quota','autoCheckin');return{ok:true,version:VERSION,provider:'doubao',accounts:this.store.publicAccounts(),accountCheckingIds:[...this.accountCheckPending.keys()],activeAccountId:s.activeAccountId,autoSwitch:s.autoSwitch,accountPoolIds:s.accountPoolIds,lastAccountSwitch:this.accountPool.lastSwitch,models:s.models,activities:s.activities,quotas:s.quota,checkinEnabled:this.checkinEnabled,autoCheckin:s.autoCheckin,checkinTimezone:CHECKIN_TIMEZONE,configDir:this.store.directory,login:this.login.status(),...(this.options.preview?{preview:true}:{})}}
-  diagnostics(){const s=this.store.snapshot();return{ok:true,report:{plugin:'dsh-doubao-dock',version:VERSION,provider:'doubao',connection:'doubao-work-session',runtime:process.version,platform:process.platform,accountCount:s.accounts.length,autoSwitch:s.autoSwitch,accountPoolCount:s.accountPoolIds.length,credentialSource:this.getAccount()?'local-session':'none',modelCount:s.models.length,enabledModelCount:s.models.filter(m=>m.enabled).length,catalogSource:[...new Set(s.models.map(m=>m.source))],loginState:this.login.status().state,storage:'local-owner-only-file-not-encrypted',toolExecution:'harness-declared-tools-only',preview:Boolean(this.options.preview)}}}
+  diagnostics(){const s=this.store.snapshot();return{ok:true,report:{plugin:'dsh-doubao-dock',version:VERSION,provider:'doubao',connection:'doubao-work-session',runtime:process.version,platform:process.platform,accountCount:s.accounts.length,autoSwitch:s.autoSwitch,accountPoolCount:s.accountPoolIds.length,credentialSource:this.getAccount()?'local-session':'none',modelCount:s.models.length,enabledModelCount:s.models.filter(m=>m.enabled).length,catalogSource:[...new Set(s.models.map(m=>m.source))],loginState:this.login.status().state,storage:process.platform==='win32'?'local-owner-only-file-dpapi':'local-owner-only-file-aes-gcm',toolExecution:'harness-declared-tools-only',preview:Boolean(this.options.preview)}}}
   private exportAccounts(id:unknown):{ok:true;backup:AccountBackup}{
     if(this.disposed)throw new HttpError(409,'插件已停用。','DISPOSED')
     const snapshot=this.store.snapshot(),accountId=id===undefined?undefined:text(id,'账号 ID')
@@ -207,8 +218,14 @@ export class DockService {
     const models=rows.map(row=>{const old=previous.find(m=>m.modelItemKey===row.modelItemKey);return{...row,enabled:old?.enabled??(!hadModels&&row.mode==='work'),contextWindow:old?.contextWindow??row.contextWindow,maxTokens:old?.maxTokens??row.maxTokens,images:false,tools:old?.tools??row.tools,thinking:old?.thinking??row.thinking,...(old?.defaultReasoningEffort&&row.reasoningLevels?.some(level=>level.id===old.defaultReasoningEffort)?{defaultReasoningEffort:old.defaultReasoningEffort}:{})}})
     const validated=validateModels(models)
     if(!validated.length)throw new HttpError(502,'豆包未返回可用的工作模型目录，请稍后刷新，或在豆包官方页面确认账号是否可使用工作模式。','EMPTY_CATALOG')
-    this.store.mutate(d=>{d.models=validated});this.record('models.discover','success',{category:'model',source:'manual',...this.accountActivity(account),detail:'已同步 '+validated.length+' 个工作模型。'});this.notify()
-    return{ok:true,count:validated.length,added:validated.filter(m=>!previous.some(p=>p.id===m.id)).length}
+    // A DSH-side capability alias, not a Doubao model_item_key: selecting it
+    // runs a chat turn under input_skill=imageGen and returns Seedream images.
+    const carrier=validated.find(m=>m.enabled&&m.mode==='work'&&/^\d+$/.test(m.modelItemKey))?.modelItemKey??validated[0]?.modelItemKey??'9'
+    const oldImage=previous.find(m=>m.id==='image-gen')
+    const imageModel:ModelConfig={id:'image-gen',modelItemKey:carrier,name:'豆包 生图（Seedream）',badge:'生图',mode:'work',source:'fallback',enabled:oldImage?.enabled??true,contextWindow:oldImage?.contextWindow??DEFAULT_CONTEXT_WINDOW,maxTokens:oldImage?.maxTokens??8192,images:false,reasoning:false,tools:false,thinking:'disabled'}
+    const catalog=[...validated.filter(m=>m.id!=='image-gen'),imageModel]
+    this.store.mutate(d=>{d.models=catalog});this.record('models.discover','success',{category:'model',source:'manual',...this.accountActivity(account),detail:'已同步 '+catalog.length+' 个工作模型。'});this.notify()
+    return{ok:true,count:catalog.length,added:catalog.filter(m=>!previous.some(p=>p.id===m.id)).length}
   }
   private sameSession(account:Account):boolean{const current=this.store.account(account.id);return Boolean(current&&JSON.stringify(current.session)===JSON.stringify(account.session))}
   reportAccountError(account:Account,error:unknown):void{

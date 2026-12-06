@@ -4,6 +4,16 @@
 
 ## [未发布]
 
+### 新增
+
+- 新增可选的豆包项目归档：在插件配置中填写纯数字项目 ID 后，新建会话会在创建时绑定该项目，并在任务上下文中带上项目名；续聊沿用已有会话，不会重复绑定，也不会事后调用不被服务端接受的搬家接口。
+- 模型目录新增「豆包 生图（Seedream）」能力别名。它复用工作账号的聊天端点，通过 `input_skill=imageGen` 请求 Seedream，并把创建块中的图片按 Markdown 返回；不需要额外的 API Key 或代理。
+- 普通生成在结束前上报 DSH 原生 `usage` 块。豆包不返回逐请求 token 计数，因此按完整 Harness 提示和实际转发内容做确定性估算，用于宿主 token 计量、上下文压力和用量提示。
+
+### 安全
+
+- 保存的账号会话改为机器绑定密封存储：Windows 使用当前用户 DPAPI，macOS/Linux 使用 AES-256-GCM 与同目录 0600 密钥。`state.json` 只写入密封值；旧版明文状态在加载时自动迁移，复制到其他机器或用户后无法解密，会要求重新登录。账号导出仍按用户显式操作输出明文备份，备份文件请按凭据保管。
+
 ### 修复
 
 - macOS 上未安装 Chrome 或 Edge、只装了 Chromium 时，登录与无界面签到提示「未找到 Chrome 或 Edge」而无法继续。Chromium 与两者同为 Blink 内核、提供同等的 CDP 能力（`Storage.getCookies`、`Network.*`、`Target.*`、`Page.navigate`），因此加入 Chromium 候选路径；Chrome 与 Edge 仍优先于 Chromium，`DOUBAO_BROWSER_PATH` 覆盖顺序不变。缺失浏览器的提示与中英文安装说明同步提到 Chromium。

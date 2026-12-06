@@ -6,7 +6,11 @@ import { handleHttp, ROUTES } from './http.js'
 import { FileConversationStore } from './conversations.js'
 export const name='dsh-doubao-dock'
 export const inject=['llm']
-export const Config=z.object({enabled:z.boolean().default(true).description('启用豆包模型服务')})
+export const Config=z.object({
+  enabled:z.boolean().default(true).description('启用豆包模型服务'),
+  projectId:z.string().default('').description('新建豆包会话归入的项目 ID（纯数字；留空表示不归档）'),
+  projectName:z.string().default('').description('项目名称（仅用于请求上下文展示）'),
+})
 interface HostContext {
   fiber?: {entry?: {options?: {id?:string}}}
   llm: {
@@ -24,11 +28,11 @@ interface WebContext {
   connection:{requestRejection(req:IncomingMessage):401|403|undefined}
   webServer:{register(route:{kind:'exact';path:string;handler:(req:IncomingMessage,res:ServerResponse)=>void}):()=>void}
 }
-export function apply(ctx:HostContext,config:{enabled?:boolean}={}) {
+export function apply(ctx:HostContext,config:{enabled?:boolean;projectId?:string;projectName?:string}={}) {
   if(config.enabled===false)return
   const conversations=new FileConversationStore()
-  const service=new DockService({onModelsUpdated:()=>{ctx.emit('llm/models-updated','doubao')}})
-  const adapter=createDoubaoAdapter({getAccount:service.getAccount,getModels:service.getModels,isAccountCurrent:service.isAccountCurrent,bindAccountPool:service.bindAccountPool,conversations,attachments:()=>ctx.get('attachments') as ReturnType<NonNullable<AdapterDeps['attachments']>>,onError:(error,account)=>{try{if(account)service.reportAccountError(account,error)}catch{/* Status persistence must not replace the original error. */}try{service.recordRequestError(error,account)}catch{/* Never replace a generation error with a logging error. */}}})
+  const service=new DockService({onModelsUpdated:()=>{ctx.emit('llm/models-updated','doubao')},projectId:config.projectId,projectName:config.projectName})
+  const adapter=createDoubaoAdapter({getAccount:service.getAccount,getModels:service.getModels,isAccountCurrent:service.isAccountCurrent,bindAccountPool:service.bindAccountPool,project:service.project,conversations,attachments:()=>ctx.get('attachments') as ReturnType<NonNullable<AdapterDeps['attachments']>>,onError:(error,account)=>{try{if(account)service.reportAccountError(account,error)}catch{/* Status persistence must not replace the original error. */}try{service.recordRequestError(error,account)}catch{/* Never replace a generation error with a logging error. */}}})
   const settingsNs=ctx.fiber?.entry?.options?.id || name
   ctx.effect(()=>ctx.llm.registerAdapter(['doubao'],adapter),'doubao: native adapter')
   ctx.effect(()=>ctx.llm.registerConfigurableProviders([{provider:'doubao',displayName:'豆包工作 · Doubao Work',settingsNs,settingsPath:[],declared:false}]),'doubao: provider directory')

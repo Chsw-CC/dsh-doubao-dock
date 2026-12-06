@@ -14,7 +14,7 @@ import { conversationMetadata } from './conversation-meta.js'
 import { classifyDoubaoRisk } from './risk.js'
 import { getAccountScheduler, RequestCooldownError, RequestSessionChangedError, type RequestSchedulerControl } from './request-scheduler.js'
 import type { DoubaoSessionSecret, ModelConfig, QuotaSummary, SessionIdentity } from '../types.js'
-import { blockState, buildWorkBody, collectText, DAILY_CHECKIN_GROUP, DEFAULT_BOT_ID, DOUBAO_ORIGIN, DoubaoFrameParser, FrameSizeError, number, parseCheckinResult, parseDailyCheckin, parseModels, parseQuota, PATHS, record, string, type CheckinResult, type DailyCheckinTask, type DoubaoFrame, type WorkRequestMode } from './protocol.js'
+import { blockState, buildWorkBody, collectImages, collectText, DAILY_CHECKIN_GROUP, DEFAULT_BOT_ID, DOUBAO_ORIGIN, DoubaoFrameParser, FrameSizeError, number, parseCheckinResult, parseDailyCheckin, parseModels, parseQuota, PATHS, record, string, type CheckinResult, type DailyCheckinTask, type DoubaoFrame, type DoubaoImage, type WorkRequestMode } from './protocol.js'
 import { taskWorkspaceOperationsToDshCalls, type EmulatedToolCall, type InboundTool } from './tools.js'
 
 export class DoubaoError extends Error {
@@ -121,6 +121,9 @@ export interface WorkChatOptions {
   requestKind?: WorkRequestKind
   conversation?: WorkConversation
   clearContext?: boolean
+  /** Project binding for a newly created work conversation. */
+  project?: { projectId: string; projectName?: string }
+  skill?: 'imageGen'
   declaredTools?: readonly InboundTool[]
   signal?: AbortSignal
   /** Internal replay barrier: upstream accepted the task or began a local command. */
@@ -132,6 +135,8 @@ export interface WorkStreamEvent {
   conversationId?: string
   conversation?: WorkConversation
   toolCalls?: EmulatedToolCall[]
+  /** Images produced by a Seedream skill turn. */
+  images?: DoubaoImage[]
   /** The remote command was acknowledged as handed off, not reported executed. */
   handoff?: boolean
   done?: boolean
@@ -621,7 +626,7 @@ export class DoubaoClient {
       if (requestMode === 'task') runtimeRoot = await mkdtemp(join(tmpdir(), 'dsh-doubao-task-'))
       const body = buildWorkBody(prompt, {
         model: options.model, reasoningEffort: options.reasoningEffort, runtimeRoot: runtimeRoot ?? '', requestMode,
-        conversation: options.conversation, clearContext: options.clearContext,
+        conversation: options.conversation, clearContext: options.clearContext, project: options.project, skill: options.skill,
         deviceId: this.session.query.device_id, aid: this.session.query.aid, clientEnvId: this.clientEnvId,
       })
       let response: Response
@@ -649,6 +654,7 @@ export class DoubaoClient {
       const state = blockState()
       const parser = new DoubaoFrameParser(8_388_608)
       let visible = false
+      const images: DoubaoImage[] = []
       let notifyText = ''
       let chunkText = ''
       let conversation = options.conversation
@@ -688,20 +694,26 @@ export class DoubaoClient {
           const ext = record(content?.ext ?? record(value?.message)?.ext ?? value?.ext)
           if (string(ext?.expose_reason)?.includes('agent_err_real_answer')) throw new DoubaoError('豆包工作运行时未能完成本轮任务。', 'TASK_RUNTIME_UNAVAILABLE', 502)
           const collected = collectText(content?.content_block, state)
-          if (collected.text || collected.reasoning) phase = 'response'
+          const before = images.length
+          collectImages(content?.content_block, images)
+          const freshImages = images.length > before ? images.slice(before) : undefined
+          if (collected.text || collected.reasoning || freshImages) phase = 'response'
           notifyText += collected.text
-          visible ||= Boolean(collected.text)
-          return collected.text || collected.reasoning ? collected : undefined
+          visible ||= Boolean(collected.text) || Boolean(freshImages)
+          return collected.text || collected.reasoning || freshImages ? { ...collected, ...(freshImages ? { images: freshImages } : {}) } : undefined
         }
         if (frame.event === 'STREAM_CHUNK' || frame.event === 'CHUNK_DELTA') {
           options.onProgress?.()
           const collected = collectText(payload, state)
-          if (collected.text || collected.reasoning) phase = 'response'
+          const before = images.length
+          collectImages(payload, images)
+          const freshImages = images.length > before ? images.slice(before) : undefined
+          if (collected.text || collected.reasoning || freshImages) phase = 'response'
           chunkText += collected.text
           // Some servers replay the notify prefix cumulatively; suppress that prefix once.
           if (notifyText && chunkText === collected.text && collected.text.startsWith(notifyText)) collected.text = collected.text.slice(notifyText.length)
-          visible ||= Boolean(collected.text)
-          return collected.text || collected.reasoning ? collected : undefined
+          visible ||= Boolean(collected.text) || Boolean(freshImages)
+          return collected.text || collected.reasoning || freshImages ? { ...collected, ...(freshImages ? { images: freshImages } : {}) } : undefined
         }
         return undefined
       }
@@ -744,7 +756,7 @@ export class DoubaoClient {
       if (responderError) throw responderError
       if (handoff.calls.length) { yield { toolCalls: handoff.calls, handoff: true }; return }
       if (handoff.rejected && !handoff.calls.length) throw new DoubaoError(`豆包本地操作未执行：${handoff.rejected}`, 'LOCAL_EXECUTION_UNAVAILABLE', 422)
-      if (!visible && !handoff.calls.length) throw new DoubaoError('豆包没有返回正文或可执行的 Harness 工具调用。', 'EMPTY_RESPONSE', 502)
+      if (!visible && !handoff.calls.length && !images.length) throw new DoubaoError('豆包没有返回正文或可执行的 Harness 工具调用。', 'EMPTY_RESPONSE', 502)
       yield { done: true }
     } catch (error) {
       // Some task runtimes emit 710010702 between upload acceptance and complete.

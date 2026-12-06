@@ -1,14 +1,17 @@
 import { existsSync,mkdirSync,readFileSync,renameSync,writeFileSync,chmodSync,rmSync,statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { DockState, Account, PublicAccount, DoubaoSessionSecret, SessionIdentity, Health, QuotaSummary, CheckinStatus, CheckinCheck, VerifiedAccountImport, Activity, ActivityMetadata, ActivityItem } from './types.js'
 import { text,validateSession,validateModels,object,InputError } from './validation.js'
+import { sealSecret, unsealSecret } from './sealed-store.js'
 export function configDirectory(env:NodeJS.ProcessEnv=process.env):string{return env.DOUBAO_DOCK_HOME||join(env.APPDATA||env.XDG_CONFIG_HOME||join(homedir(),'.config'),'dsh-doubao-dock')}
 const ACTIVITY_LOG_MAX_BYTES=1024*1024
 function empty():DockState{return{version:2,accounts:[],activeAccountId:null,autoSwitch:false,accountPoolIds:[],models:[],activities:[],health:{},quota:{},autoCheckin:false,checkins:{},checkinChecks:{}}}
 export class DockStore {
   private data:DockState
+  private readonly sealedSessions=new Map<string,{hash:string;sealed:string}>()
+  private migrated=false
   readonly file:string
   constructor(readonly directory=configDirectory()){
     this.file=join(directory,'state.json');this.data=empty()
@@ -17,7 +20,7 @@ export class DockStore {
         if(statSync(this.file).size>4_000_000)throw Error()
         const raw=object(JSON.parse(readFileSync(this.file,'utf8')))
         if(raw.version!==2||!Array.isArray(raw.accounts)||raw.accounts.length>50)throw Error()
-        const accounts:Account[]=raw.accounts.map(row=>{const a=object(row);if(!['browser','manual','local'].includes(String(a.source)))throw Error();return{id:text(a.id,'账号ID'),label:text(a.label,'账号名称',80),session:validateSession(a.session),source:a.source as Account['source'],createdAt:text(a.createdAt,'创建时间'),identity:readIdentity(a.identity)}})
+        const accounts:Account[]=raw.accounts.map(row=>{const a=object(row);if(!['browser','manual','local'].includes(String(a.source)))throw Error();return{id:text(a.id,'账号ID'),label:text(a.label,'账号名称',80),session:this.readSession(a.session),source:a.source as Account['source'],createdAt:text(a.createdAt,'创建时间'),identity:readIdentity(a.identity)}})
         if(new Set(accounts.map(a=>a.id)).size!==accounts.length)throw Error()
         this.data={...empty(),accounts,models:validateModels(raw.models),activeAccountId:accounts.some(a=>a.id===raw.activeAccountId)?raw.activeAccountId as string:accounts[0]?.id??null}
         this.data.accountPoolIds=Array.isArray(raw.accountPoolIds)?[...new Set(raw.accountPoolIds.filter((id):id is string=>typeof id==='string'&&accounts.some(account=>account.id===id)))]:[]
@@ -30,6 +33,28 @@ export class DockStore {
         if(Array.isArray(raw.activities))this.data.activities=boundedActivities(raw.activities.slice(0,200).flatMap(row=>{const activity=readActivity(row);return activity?[activity]:[]}))
       }catch{throw new Error('豆包驿站配置无法读取。为保护原数据，已停止加载；请备份并检查 state.json 后重试。')}
     }
+    if(this.migrated){try{this.mutate(()=>undefined)}catch{/* Keep the readable in-memory copy; the next successful write seals it. */}}
+  }
+  /** Accept a plaintext pre-sealing session once and rewrite it sealed. */
+  private readSession(value:unknown):DoubaoSessionSecret{
+    const row=object(value)
+    if(typeof row.sealed==='string'){
+      const parsed=JSON.parse(unsealSecret(this.directory,row.sealed)) as unknown
+      return validateSession(parsed)
+    }
+    this.migrated=true
+    return validateSession(value)
+  }
+  private sealedSession(account:Account):string{
+    const plain=JSON.stringify(account.session),hash=createHash('sha1').update(plain).digest('base64url')
+    const cached=this.sealedSessions.get(account.id)
+    if(cached?.hash===hash)return cached.sealed
+    const sealed=sealSecret(this.directory,plain);this.sealedSessions.set(account.id,{hash,sealed});return sealed
+  }
+  private serialize(draft:DockState):string{
+    const persisted=structuredClone(draft)
+    for(const account of persisted.accounts)(account as unknown as {session:unknown}).session={sealed:this.sealedSession(account)}
+    return JSON.stringify(persisted,null,2)+'\n'
   }
   snapshot():DockState
   snapshot<K extends keyof DockState>(...keys:K[]):Pick<DockState,K>
@@ -38,7 +63,7 @@ export class DockStore {
   }
   mutate<T>(update:(draft:DockState)=>T):T{
     const draft=this.snapshot(),result=update(draft)
-    const serialized=JSON.stringify(draft,null,2)+'\n'
+    const serialized=this.serialize(draft)
     if(Buffer.byteLength(serialized,'utf8')>4_000_000)throw new InputError('本机账号配置超过 4 MB 上限，请减少账号或请求身份参数后重试')
     mkdirSync(this.directory,{recursive:true,mode:0o700});chmodSync(this.directory,0o700)
     const tmp=join(this.directory,`.state-${randomUUID()}.tmp`)
