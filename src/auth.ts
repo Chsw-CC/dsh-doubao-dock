@@ -269,22 +269,49 @@ function safeMessage(error: unknown): string { return error instanceof AuthError
 
 export function browserCandidates(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env, home = homedir()): string[] {
   const explicit = env.DOUBAO_BROWSER_PATH && (platform === 'win32' ? win32.isAbsolute(env.DOUBAO_BROWSER_PATH) : isAbsolute(env.DOUBAO_BROWSER_PATH)) ? [env.DOUBAO_BROWSER_PATH] : []
-  if (platform === 'darwin') return [
-    ...explicit,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-    join(home, 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
-    join(home, 'Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'),
-    // Chromium is the same engine and speaks the same CDP surface this plugin
-    // drives, so it is a valid fallback where Chrome and Edge are absent.
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-    join(home, 'Applications/Chromium.app/Contents/MacOS/Chromium'),
-  ]
+  if (platform === 'darwin') {
+    // Keep the existing Chrome, Edge and Chromium precedence before new fallbacks.
+    const fallbackBundles = [
+      ['Google Chrome Beta.app', 'Google Chrome Beta'],
+      ['Google Chrome Canary.app', 'Google Chrome Canary'],
+      ['Microsoft Edge Beta.app', 'Microsoft Edge Beta'],
+      ['Arc.app', 'Arc'],
+      ['Brave Browser.app', 'Brave Browser'],
+    ] as const
+    return [
+      ...explicit,
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      join(home, 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
+      join(home, 'Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'),
+      // Chromium is the same engine and speaks the same CDP surface this plugin
+      // drives, so it is a valid fallback where Chrome and Edge are absent.
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      join(home, 'Applications/Chromium.app/Contents/MacOS/Chromium'),
+      ...fallbackBundles.flatMap(([app, binary]) => [
+        `/Applications/${app}/Contents/MacOS/${binary}`,
+        join(home, 'Applications', app, 'Contents', 'MacOS', binary),
+      ]),
+    ]
+  }
   if (platform === 'win32') {
     const roots = [env.LOCALAPPDATA, env.ProgramFiles, env['ProgramFiles(x86)'], env.ProgramW6432, 'C:\\Program Files', 'C:\\Program Files (x86)'].filter((v): v is string => Boolean(v))
     return [...new Set([...explicit, ...roots.flatMap(root => [win32.join(root, 'Google/Chrome/Application/chrome.exe'), win32.join(root, 'Microsoft/Edge/Application/msedge.exe')])])]
   }
-  return [...explicit, '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/opt/google/chrome/chrome']
+  // Linux: distro packages, then Snap and Flatpak exports. A Flatpak install
+  // has no /usr/bin entry at all, so a bare system-path scan reported
+  // 「未找到 Chrome 或 Edge」 on a machine that plainly had one.
+  return [...new Set([...explicit,
+    '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium', '/usr/bin/chromium-browser', '/opt/google/chrome/chrome',
+    '/usr/bin/google-chrome-beta', '/usr/bin/google-chrome-unstable',
+    '/usr/bin/microsoft-edge', '/usr/bin/microsoft-edge-stable', '/usr/bin/microsoft-edge-beta', '/usr/bin/microsoft-edge-dev', '/usr/bin/msedge',
+    '/usr/bin/brave-browser', '/usr/bin/brave-browser-stable', '/usr/bin/opera', '/usr/bin/vivaldi',
+    '/var/lib/flatpak/app/com.google.Chrome/current/active/export/bin/com.google.Chrome',
+    '/var/lib/flatpak/app/com.microsoft.Edge/current/active/export/bin/com.microsoft.Edge',
+    '/var/lib/flatpak/app/org.chromium.Chromium/current/active/export/bin/org.chromium.Chromium',
+    '/snap/bin/chromium', '/snap/bin/google-chrome',
+  ])]
 }
 
 interface CdpFrame { id?: number; result?: Record<string, unknown>; error?: unknown; method?: string; sessionId?: string; params?: Record<string, unknown> }

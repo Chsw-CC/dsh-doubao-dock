@@ -8,6 +8,8 @@
 
 - macOS 上未安装 Chrome 或 Edge、只装了 Chromium 时，登录与无界面签到提示「未找到 Chrome 或 Edge」而无法继续。Chromium 与两者同为 Blink 内核、提供同等的 CDP 能力（`Storage.getCookies`、`Network.*`、`Target.*`、`Page.navigate`），因此加入 Chromium 候选路径；Chrome 与 Edge 仍优先于 Chromium，`DOUBAO_BROWSER_PATH` 覆盖顺序不变。缺失浏览器的提示与中英文安装说明同步提到 Chromium。
 
+- 扩展 Linux 与 macOS 的浏览器候选：Linux 增加 Chrome Beta/Unstable、Edge 各通道、Brave、Opera、Vivaldi、Snap 与 Flatpak 导出路径；macOS 增加 Chrome Beta/Canary、Edge Beta、Arc、Brave，并保留原有 Chrome、Edge、Chromium 及显式路径的优先级。保留 Linux 的 `/opt/google/chrome/chrome` 回退路径。
+
 ## [0.4.3] - 2026-12-05
 
 已于 2026-12-05 发布到 npm 与 GitHub Releases，插件索引同步指向 0.4.3。
