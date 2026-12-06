@@ -72,6 +72,7 @@ export interface ServiceOptions {
   /** @internal Use an injected client for offline check-in tests; never read from host config. */
   checkinForTests?:boolean
   projectId?:string
+  /** Used when projectId is empty: lookup by exact name, creating it on first use. */
   projectName?:string
 }
 export class DockService {
@@ -84,6 +85,8 @@ export class DockService {
     this.notify()
   }})
   private pendingLabel:string|undefined
+  private readonly projectCache=new Map<string,{name:string;projectId:string;at:number}>()
+  private projectPending:{accountId:string;name:string;promise:Promise<{projectId:string;projectName?:string}|undefined>}|undefined
   private sessionSource:Account['source']='browser'
   private accountImportPending=false
   private readonly accountCheckPending=new Map<string,{session:string;operation:Promise<Health>;controller:AbortController}>()
@@ -108,11 +111,13 @@ export class DockService {
       this.accountPool.clear()
       this.record('account.login','success',{category:'account',source:'manual',...this.accountActivity(account)});this.notify()
       if(account)this.checkAddedAccount(account)
+      void this.resolveProject().catch(()=>{})
       void this.refreshModels().catch(error=>{this.recordError('models.discover',error,{category:'model',source:'auto',...this.accountActivity(account)})})
       void this.runAutoCheckin().catch(error=>{this.recordError('checkin.auto',error,{category:'checkin',source:'auto'})})
     }}
     this.login=options.createLogin?.(authOptions)??new BrowserLoginManager(authOptions)
     this.startAutoCheckin()
+    if(this.getAccount())void this.resolveProject().catch(()=>{})
   }
   private startAutoCheckin():void{
     if(this.disposed||!this.store.snapshot('autoCheckin').autoCheckin)return
@@ -129,6 +134,24 @@ export class DockService {
     if(!projectId||!/^\d{1,32}$/.test(projectId))return undefined
     const projectName=this.options.projectName?.trim().slice(0,200)
     return{projectId,...(projectName?{projectName}:{})}
+  }
+  /** Resolve a name-only project before a new conversation is created. */
+  resolveProject=async(signal?:AbortSignal):Promise<{projectId:string;projectName?:string}|undefined>=>{
+    const fixed=this.project()
+    if(fixed)return fixed
+    const name=this.options.projectName?.trim().slice(0,200)
+    if(!name)return undefined
+    const account=this.getAccount()
+    if(!account)return undefined
+    const cached=this.projectCache.get(account.id)
+    if(cached&&cached.name===name&&Date.now()-cached.at<10*60_000)return{projectId:cached.projectId,projectName:name}
+    if(this.projectPending&&this.projectPending.accountId===account.id&&this.projectPending.name===name)return await this.projectPending.promise
+    const operation=this.client(account).resolveProjectByName(name,signal??new AbortController().signal)
+      .then(project=>{this.projectCache.set(account.id,{name,projectId:project.projectId,at:Date.now()});return{projectId:project.projectId,projectName:name}})
+      .catch(error=>{if(signal?.aborted)throw error;return undefined})
+      .finally(()=>{if(this.projectPending?.promise===operation)this.projectPending=undefined})
+    this.projectPending={accountId:account.id,name,promise:operation}
+    return await operation
   }
   isAccountCurrent=(account:Account):boolean=>!this.disposed&&this.sameSession(account)
   bindAccountPool=(signal?:AbortSignal)=>this.accountPool.bind(signal)

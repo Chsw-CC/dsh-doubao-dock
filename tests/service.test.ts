@@ -768,3 +768,24 @@ test.for(['remove','dispose']as const)('removing an account or disposing the ser
   await rejected
   assert.deepEqual(store.snapshot().checkins,{})
 })
+
+test('resolves a name-only project once and reuses the account-scoped cache', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'doubao-project-service-test-')); t.onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new DockStore(dir)
+  let calls = 0
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const service = new DockService({
+    store, projectName: 'Alpha',
+    createClient: () => ({ resolveProjectByName: async () => { calls++; await gate; return { projectId: 'p1', name: 'Alpha', conversationCount: 0 } } }) as unknown as DoubaoClient,
+  })
+  t.onTestFinished(() => service.dispose())
+  store.saveSession({ ...session, cookie: 'sessionid=project-cache-test' }, { userId: 'project-user' }, '主账号', 'manual')
+  const first = service.resolveProject()
+  const second = service.resolveProject()
+  release()
+  assert.deepEqual(await first, { projectId: 'p1', projectName: 'Alpha' })
+  assert.deepEqual(await second, { projectId: 'p1', projectName: 'Alpha' })
+  assert.deepEqual(await service.resolveProject(), { projectId: 'p1', projectName: 'Alpha' })
+  assert.equal(calls, 1)
+})
