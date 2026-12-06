@@ -46,7 +46,7 @@ https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/main/market-index.j
 
 ## 给维护者
 
-`dsh-doubao-dock@0.5.1` 准备发布，包含 Harness 本地工具交接、生图显示与原图下载，以及本轮审查确认的签名桥页面来源、未闭合工具围栏和跨帧图片去重修复。发布前插件索引继续指向已发布的 0.5.0；确认 npm 与 GitHub Release 均成功后再同步索引。
+`dsh-doubao-dock@0.5.1` 已于 2026-12-06 发布到 npm 与 GitHub Releases，包含 Harness 本地工具交接、生图显示与原图下载，以及本轮审查确认的签名桥页面来源、未闭合工具围栏和跨帧图片去重修复。本地 1,111 项测试、模拟界面及安装包检查通过；正式发布工作流的 Node.js 22/24、Chrome 界面和 Harness 插件安装检查全部通过。GitHub Release 提供安装包与 `SHA256SUMS`，npm `latest` 和插件索引均指向 0.5.1，索引采用 registry 的真实发布时间。本轮没有新增真实账号端到端验证。
 
 `dsh-doubao-dock@0.5.0` 已于 2026-12-06 发布到 npm 与 GitHub Releases，整合普通模型图片输入、图片卸载恢复与上传请求频控，以及项目绑定、生图、流式恢复和凭据密封存储等更新。本地 `pnpm check` 已通过，包含 1,061 项离线测试；分支 CI 与正式发布工作流的 Node.js 22/24、Chrome 界面及 Harness 插件安装检查均已通过。GitHub Release 提供安装包与 `SHA256SUMS`，npm `latest` 和插件索引均指向 0.5.0，索引使用 registry 的真实发布时间。真实图片识别验证仅覆盖豆包 Pro 的合成 PNG 普通对话与带工具任务协议，范围见[上游支持记录](docs/UPSTREAM-SUPPORT.zh.md)。
 
