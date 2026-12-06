@@ -19,6 +19,7 @@ import { ImageInputError, MAX_INPUT_IMAGE_BYTES, MAX_INPUT_IMAGES, validateWorkI
 const UPLOAD_PATH = '/upload/v1/'
 const DEFAULT_TIMEOUT_MS = 45_000
 const EXTENSIONS: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/bmp': 'bmp', 'image/avif': 'avif', 'image/heic': 'heic' }
+const extensionOf = (mediaType: string): string | undefined => EXTENSIONS[mediaType.toLowerCase()]
 
 export interface PageImageUploadOptions {
   session: DoubaoSessionSecret
@@ -44,9 +45,10 @@ export function pageUploadUri(value: string): string | undefined {
 }
 
 function filename(image: WorkInputImage, index: number): string {
-  const extension = EXTENSIONS[image.mediaType.toLowerCase()]
+  const extension = extensionOf(image.mediaType)
   if (!extension) throw new ImageInputError('图片格式无效。', 'INVALID_IMAGE', 400)
-  const base = (image.name?.split(/[\\/]/).at(-1) || `image-${index + 1}`).replace(/[\r\n\0]/g, '').slice(0, 180)
+  const base = (image.name?.split(/[\\/]/).at(-1) || `image-${index + 1}`)
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').replace(/[. ]+$/g, '').slice(0, 180) || `image-${index + 1}`
   return base.toLowerCase().endsWith(`.${extension}`) ? base : `${base}.${extension}`
 }
 
@@ -112,7 +114,9 @@ export async function uploadWorkImagesViaPage(images: readonly WorkInputImage[],
     const uploaded: UploadedWorkImage[] = []
     for (const [index, image] of images.entries()) {
       const name = filename(image, index)
-      const path = join(temp, `${randomUUID()}-${name}`)
+      // Keep the temporary path independent of the user-visible name: Windows
+      // rejects reserved characters that a server-side display name may contain.
+      const path = join(temp, `${randomUUID()}.${extensionOf(image.mediaType)}`)
       await writeFile(path, image.data, { mode: 0o600 })
       try {
         // The composer can move after the first thumbnail is attached.
@@ -157,7 +161,7 @@ async function dropOne(
     const params = frame.params ?? {}
     if (frame.method === 'Network.requestWillBeSent') {
       const request = params.request as { url?: unknown; method?: unknown } | undefined
-      if (typeof request?.url !== 'string' || request.method !== 'POST' || requestId) return
+      if (typeof request?.url !== 'string' || (request.method !== 'POST' && request.method !== 'PUT') || requestId) return
       const uri = pageUploadUri(request.url)
       if (!uri) return
       requestId = typeof params.requestId === 'string' ? params.requestId : undefined
