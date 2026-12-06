@@ -2,11 +2,13 @@
 
 记录用户可见的变化与发布流程调整。日期按北京时间记录；“准备发布”表示尚未确认 npm 与 GitHub Release 均完成，不能作为已发布证明。
 
-## [尚未发布]
+## [未发布]
 
 ### 修复
 
-- 补齐 Linux 与 macOS 的浏览器候选：Linux 增加 Chrome Beta/Unstable、Edge 各通道、Brave、Opera、Vivaldi、Snap 与 Flatpak 导出；macOS 增加 Chrome Beta/Canary、Edge Beta、Chromium、Arc、Brave。此前只装了其中之一（例如只用 Arc，或用 Flatpak 装的 Chrome）的机器会被误报「未找到 Chrome 或 Edge」，登录与签到都无法开始。
+- macOS 上未安装 Chrome 或 Edge、只装了 Chromium 时，登录与无界面签到提示「未找到 Chrome 或 Edge」而无法继续。Chromium 与两者同为 Blink 内核、提供同等的 CDP 能力（`Storage.getCookies`、`Network.*`、`Target.*`、`Page.navigate`），因此加入 Chromium 候选路径；Chrome 与 Edge 仍优先于 Chromium，`DOUBAO_BROWSER_PATH` 覆盖顺序不变。缺失浏览器的提示与中英文安装说明同步提到 Chromium。
+
+- 扩展 Linux 与 macOS 的浏览器候选：Linux 增加 Chrome Beta/Unstable、Edge 各通道、Brave、Opera、Vivaldi、Snap 与 Flatpak 导出路径；macOS 增加 Chrome Beta/Canary、Edge Beta、Arc、Brave，并保留原有 Chrome、Edge、Chromium 及显式路径的优先级。保留 Linux 的 `/opt/google/chrome/chrome` 回退路径。
 
 ## [0.4.3] - 2026-12-05
 
