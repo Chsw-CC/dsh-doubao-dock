@@ -2,6 +2,12 @@
 
 记录用户可见的变化与发布流程调整。日期按北京时间记录；“准备发布”表示尚未确认 npm 与 GitHub Release 均完成，不能作为已发布证明。
 
+## [尚未发布]
+
+### 修复
+
+- 补齐 Linux 与 macOS 的浏览器候选：Linux 增加 Chrome Beta/Unstable、Edge 各通道、Brave、Opera、Vivaldi、Snap 与 Flatpak 导出；macOS 增加 Chrome Beta/Canary、Edge Beta、Chromium、Arc、Brave。此前只装了其中之一（例如只用 Arc，或用 Flatpak 装的 Chrome）的机器会被误报「未找到 Chrome 或 Edge」，登录与签到都无法开始。
+
 ## [0.4.3] - 2026-12-05
 
 已于 2026-12-05 发布到 npm 与 GitHub Releases，插件索引同步指向 0.4.3。
