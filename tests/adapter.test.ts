@@ -162,6 +162,38 @@ test('oversized historical prompts report the Host overflow code with tool overh
   assert.match(last.reason.failure.message, /compact/)
 })
 
+test('the image alias sends a chat skill turn and renders Seedream images as Markdown', async () => {
+  let body: Record<string, unknown> | undefined
+  const imageModel: ModelConfig = { ...model, id: 'image-gen', name: '豆包 生图（Seedream）', tools: false, reasoning: false, thinking: 'disabled' }
+  const instance = new DoubaoClient({ session, fetch: async (url, init) => {
+    if (String(url).includes('/msg/ack')) return Response.json({ code: 0, data: { msgs: [{ body: { agent_finished: {} } }] } })
+    body = JSON.parse(String(init?.body)) as Record<string, unknown>
+    const creation = { block_type: 2074, block_id: 'image', content: { creation_block: { creations: [{ id: 'task-1', image: { image_ori: { url: 'https://img.example/generated.jpg', width: 1024, height: 1024 } } }] } } }
+    return new Response(frame('STREAM_CHUNK', creation) + frame('SSE_REPLY_END', { end_type: 3 }))
+  } })
+  const adapter = createDoubaoAdapter({ getAccount: () => account, getModels: () => [imageModel], createClient: () => instance })
+  const rows = await collect(adapter.stream({ model: imageModel.id, messages: [{ role: 'user', content: '画一只猫' }] }))
+  assert.equal(JSON.parse(String((body?.ext as Record<string, unknown>)?.input_skill)).skill_id, '3')
+  assert.equal((body?.option as Record<string, unknown>)?.conversation_mode, 2)
+  const text = rows.filter(row => row.type === 'text-delta').map(row => row.type === 'text-delta' ? row.text : '').join('')
+  assert.match(text, /!\[生成图片\]\(https:\/\/img\.example\/generated\.jpg\)/)
+  assert.deepEqual(rows.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+})
+
+test('normal generation reports estimated native usage before finish', async () => {
+  const adapter = createDoubaoAdapter({ getAccount: () => account, getModels: () => [model], createClient: () => client('OK') })
+  const rows = await collect(adapter.stream({ model: model.id, messages: [{ role: 'user', content: 'hello' }] }))
+  const usageIndex = rows.findIndex(row => row.type === 'usage')
+  assert.ok(usageIndex > 0)
+  const usage = rows[usageIndex]
+  assert.equal(usage.type, 'usage')
+  assert.ok(usage.type === 'usage' && usage.usage.inputTokens > 0)
+  assert.ok(usage.type === 'usage' && usage.usage.outputTokens > 0)
+  assert.equal(usage.type === 'usage' ? usage.usage.totalTokens : 0, usage.type === 'usage' ? usage.usage.inputTokens + usage.usage.outputTokens : 0)
+  assert.deepEqual(rows.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+  assert.equal(rows.at(-2)?.type, 'usage')
+})
+
 test('native work model metadata uses name and menu-specific effort order', async () => {
   const adapter = createDoubaoAdapter({ getAccount: () => account, getModels: () => [model], createClient: () => client('OK') })
   const info = await adapter.resolveModel('doubao', model.id)

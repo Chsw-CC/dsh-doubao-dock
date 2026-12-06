@@ -72,7 +72,8 @@ test('QR login HTTP flow waits for identity, saves once, publishes models and re
   assert.equal(f.store.snapshot().accounts.length, 0); assert.equal(launches, 1)
   ready = true
   await until(async () => (await f.request('/login/status')).data.login?.state === 'success')
-  await until(() => closed === 1 && f.service.getModels().length === 1)
+  await until(() => closed === 1 && f.service.getModels().length === 2)
+  assert.ok(f.service.getModels().some(model => model.id === 'image-gen'))
   const first = f.store.account(); assert.ok(first)
   assert.equal(first.label, '扫码账号'); assert.equal(first.source, 'browser')
   assert.equal(f.store.snapshot().accounts.length, 1)
