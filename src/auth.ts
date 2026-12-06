@@ -270,23 +270,29 @@ function safeMessage(error: unknown): string { return error instanceof AuthError
 export function browserCandidates(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env, home = homedir()): string[] {
   const explicit = env.DOUBAO_BROWSER_PATH && (platform === 'win32' ? win32.isAbsolute(env.DOUBAO_BROWSER_PATH) : isAbsolute(env.DOUBAO_BROWSER_PATH)) ? [env.DOUBAO_BROWSER_PATH] : []
   if (platform === 'darwin') {
-    // Chromium-family installs that speak the same CDP flow. Arc and Brave are
-    // Chromium-based; Chrome Beta/Canary and Edge Beta exist side by side with
-    // the stable build, and a machine may have ONLY one of them.
-    const bundles = [
-      ['Google Chrome.app', 'Google Chrome'],
+    // Keep the existing Chrome, Edge and Chromium precedence before new fallbacks.
+    const fallbackBundles = [
       ['Google Chrome Beta.app', 'Google Chrome Beta'],
       ['Google Chrome Canary.app', 'Google Chrome Canary'],
-      ['Microsoft Edge.app', 'Microsoft Edge'],
       ['Microsoft Edge Beta.app', 'Microsoft Edge Beta'],
-      ['Chromium.app', 'Chromium'],
       ['Arc.app', 'Arc'],
       ['Brave Browser.app', 'Brave Browser'],
     ] as const
-    return [...explicit, ...bundles.flatMap(([app, binary]) => [
-      `/Applications/${app}/Contents/MacOS/${binary}`,
-      join(home, 'Applications', app, 'Contents', 'MacOS', binary),
-    ])]
+    return [
+      ...explicit,
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      join(home, 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
+      join(home, 'Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'),
+      // Chromium is the same engine and speaks the same CDP surface this plugin
+      // drives, so it is a valid fallback where Chrome and Edge are absent.
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      join(home, 'Applications/Chromium.app/Contents/MacOS/Chromium'),
+      ...fallbackBundles.flatMap(([app, binary]) => [
+        `/Applications/${app}/Contents/MacOS/${binary}`,
+        join(home, 'Applications', app, 'Contents', 'MacOS', binary),
+      ]),
+    ]
   }
   if (platform === 'win32') {
     const roots = [env.LOCALAPPDATA, env.ProgramFiles, env['ProgramFiles(x86)'], env.ProgramW6432, 'C:\\Program Files', 'C:\\Program Files (x86)'].filter((v): v is string => Boolean(v))
@@ -296,8 +302,9 @@ export function browserCandidates(platform: NodeJS.Platform = process.platform, 
   // has no /usr/bin entry at all, so a bare system-path scan reported
   // 「未找到 Chrome 或 Edge」 on a machine that plainly had one.
   return [...new Set([...explicit,
-    '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/google-chrome-beta', '/usr/bin/google-chrome-unstable',
-    '/usr/bin/chromium', '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium', '/usr/bin/chromium-browser', '/opt/google/chrome/chrome',
+    '/usr/bin/google-chrome-beta', '/usr/bin/google-chrome-unstable',
     '/usr/bin/microsoft-edge', '/usr/bin/microsoft-edge-stable', '/usr/bin/microsoft-edge-beta', '/usr/bin/microsoft-edge-dev', '/usr/bin/msedge',
     '/usr/bin/brave-browser', '/usr/bin/brave-browser-stable', '/usr/bin/opera', '/usr/bin/vivaldi',
     '/var/lib/flatpak/app/com.google.Chrome/current/active/export/bin/com.google.Chrome',
@@ -362,7 +369,7 @@ export class CdpConnection {
 /** Native launcher is called only by an explicit login action, never at module load. */
 export async function launchLoginBrowser(options: { directory: string; signal: AbortSignal }): Promise<LoginBrowser> {
   const executable = browserCandidates().find(path => existsSync(path))
-  if (!executable) throw new AuthError('未找到 Chrome 或 Edge。请安装其中一个浏览器，或通过 DOUBAO_BROWSER_PATH 指定浏览器。', 'BROWSER_NOT_FOUND')
+  if (!executable) throw new AuthError('未找到 Chrome、Edge 或 Chromium。请安装其中一个浏览器，或通过 DOUBAO_BROWSER_PATH 指定浏览器。', 'BROWSER_NOT_FOUND')
   options.signal.throwIfAborted()
   mkdirSync(options.directory, { recursive: true, mode: 0o700 })
   const profile = mkdtempSync(join(options.directory, 'login-browser-'))
