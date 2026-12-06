@@ -10,6 +10,10 @@
 
 - 扩展 Linux 与 macOS 的浏览器候选：Linux 增加 Chrome Beta/Unstable、Edge 各通道、Brave、Opera、Vivaldi、Snap 与 Flatpak 导出路径；macOS 增加 Chrome Beta/Canary、Edge Beta、Arc、Brave，并保留原有 Chrome、Edge、Chromium 及显式路径的优先级。保留 Linux 的 `/opt/google/chrome/chrome` 回退路径。
 
+- **深度思考只发送快照的增量**：豆包的重思考块每帧重发整段推理，旧实现把它当增量逐帧追加，于是思考面板里整段内容重复叠加、跳着往前蹦。现在按 `block_id` 记住上一份快照，只发出增长部分；快照未变化时不再输出；真正的 token 增量流（`CHUNK_DELTA`）保持逐字透传。
+
+
+
 ## [0.4.3] - 2026-12-05
 
 已于 2026-12-05 发布到 npm 与 GitHub Releases，插件索引同步指向 0.4.3。
