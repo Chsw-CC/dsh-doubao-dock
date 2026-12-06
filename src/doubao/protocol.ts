@@ -325,8 +325,24 @@ export function parseFrames(buffer: string): { frames: DoubaoFrame[]; rest: stri
   return { frames: parser.push(buffer), rest: parser.rest }
 }
 
-export interface BlockState { thinkingIds: Set<string>; active?: 'text' | 'reasoning'; titles: Set<string>; summaries: Map<string, string> }
-export function blockState(): BlockState { return { thinkingIds: new Set(), titles: new Set(), summaries: new Map() } }
+export interface BlockState { thinkingIds: Set<string>; active?: 'text' | 'reasoning'; titles: Set<string>; summaries: Map<string, string>; texts: Map<string, string>; cumulative: Set<string> }
+export function blockState(): BlockState { return { thinkingIds: new Set(), titles: new Set(), summaries: new Map(), texts: new Map(), cumulative: new Set() } }
+/**
+ * Delta between two snapshots of the SAME block.
+ *
+ * Doubao re-sends the whole reasoning on every frame instead of one token, so
+ * appending each frame repeats the prefix; only the growth belongs on the wire.
+ * A rewrite shares a prefix rather than extending it, and the tail after that
+ * overlap is the part that was not streamed yet.
+ */
+function snapshotGrowth(previous: string, next: string): string {
+  if (previous === '') return next
+  if (next.startsWith(previous)) return next.slice(previous.length)
+  let index = 0
+  const limit = Math.min(previous.length, next.length)
+  while (index < limit && previous[index] === next[index]) index += 1
+  return next.slice(index)
+}
 const PLACEHOLDER = /^(?:正在思考(?:中)?|思考中|已(?:完成)?(?:深度)?思考(?:\s*[（(].*[)）])?|深度思考(?:中)?|思考完成|正在(?:生成图片|生图)|已完成(?:图片生成|生图)|thinking|thought)(?:[.。…]+)?$/i
 /** Harvest only text-block / chunk-delta shapes, never arbitrary tool commands or user prompts. */
 export function collectText(node: unknown, state: BlockState, depth = 0): { text: string; reasoning: string } {
@@ -347,7 +363,17 @@ export function collectText(node: unknown, state: BlockState, depth = 0): { text
     const thinkingBlock = record(content?.thinking_block)
     const value = string(textBlock?.text)
     const summary = string(textBlock?.summary)
-    if (value) { if (thinking) reasoning += value; else text += value }
+    if (value) {
+      if (thinking) {
+        const key = id ?? parent ?? '__reasoning__'
+        const previous = state.texts.get(key) ?? ''
+        state.texts.set(key, value)
+        // Only a strict extension proves this block is a snapshot stream; a
+        // token delta never reproduces the previous token as its prefix.
+        if (previous !== '' && value.length > previous.length && value.startsWith(previous)) state.cumulative.add(key)
+        reasoning += state.cumulative.has(key) ? snapshotGrowth(previous, value) : value
+      } else text += value
+    }
     else if (thinking && summary && !PLACEHOLDER.test(summary.trim())) {
       const key = id ?? parent ?? '__summary__'
       const prior = state.summaries.get(key) ?? ''

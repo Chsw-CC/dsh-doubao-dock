@@ -178,3 +178,16 @@ test('late thinking finish titles never hijack id-less answer deltas; cumulative
   assert.equal(summary('第一步；第二步'), '；第二步')
   assert.equal(summary('第一步；第二步'), '')
 })
+
+
+test('cumulative reasoning snapshots emit only their growth', () => {
+  const state = blockState()
+  const frame = (text: string) => collectText({ block_type: 10040, block_id: 'reasoning', is_finish: false, content: { thinking_block: { streaming_title: '' }, text_block: { text } } }, state).reasoning
+  assert.equal(frame('先看'), '先看')
+  assert.equal(frame('先看目录'), '目录')
+  assert.equal(frame('先看目录结构'), '结构')
+  // A replay of the same snapshot must not repeat anything.
+  assert.equal(frame('先看目录结构'), '')
+  // An unrelated answer block is still plain text.
+  assert.equal(collectText({ block_type: 10000, block_id: 'answer', content: { text_block: { text: '答案' } } }, state).text, '答案')
+})
