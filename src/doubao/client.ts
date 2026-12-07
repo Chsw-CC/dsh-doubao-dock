@@ -19,6 +19,7 @@ import { taskWorkspaceOperationsToDshCalls, type EmulatedToolCall, type InboundT
 import { findDesktopIdentity, type DesktopIdentity } from './desktop-identity.js'
 import { BridgeStartupError, DEFAULT_BRIDGE_PORT, liveBridge, type BridgeTransport } from './bridge.js'
 import { ImageInputError, uploadWorkImages, validateWorkImages, type WorkInputImage } from './image-input.js'
+import { parseCreatedProject, parseProjectPage, type DoubaoProjectSummary } from './project.js'
 export type { WorkInputImage } from './image-input.js'
 
 export class DoubaoError extends Error {
@@ -664,6 +665,119 @@ export class DoubaoClient {
       const expected = this.identity?.userId
       return Boolean(result.status === 200 && expected && actual && expected === actual && typeof data?.name === 'string' && data.name.trim() && (data.error_code === undefined || Number(data.error_code) === 0))
     } catch { signal.throwIfAborted(); return false }
+  }
+
+  /**
+   * POST one `/im/*` command. The encodings suffix is mandatory for these
+   * endpoints; the ordinary JSON content type is rejected as 712012002.
+   */
+  private async imCommand(path: string, cmd: number, uplinkKey: string, uplinkBody: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, unknown>> {
+    this.assertCurrent()
+    signal.throwIfAborted()
+    const body = {
+      cmd,
+      uplink_body: { [uplinkKey]: uplinkBody },
+      sequence_id: randomUUID(), channel: 2, version: '1',
+    }
+    const headers = { ...this.requestHeaders(body), 'content-type': 'application/json; encoding=utf-8' }
+    let response: Response
+    try {
+      response = await this.fetcher(this.query(path, 'session'), {
+        method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal,
+      })
+    } catch (error) {
+      signal.throwIfAborted()
+      throw new DoubaoError('无法连接豆包项目服务。', 'PROJECT_TRANSPORT', 502)
+    }
+    try {
+      signal.throwIfAborted()
+      this.assertCurrent()
+      this.absorb(response.headers)
+      if (!response.ok) throw new DoubaoError('豆包项目服务拒绝了请求。', 'PROJECT_REQUEST_FAILED', 502)
+      let payload: unknown
+      try { payload = JSON.parse(await readBoundedResponse(response, 1_048_576, signal)) }
+      catch (error) {
+        signal.throwIfAborted()
+        if (error instanceof DoubaoError) throw error
+        throw new DoubaoError('豆包项目服务返回了无效 JSON。', 'PROJECT_INVALID_RESPONSE', 502)
+      }
+      signal.throwIfAborted()
+      this.assertCurrent()
+      const value = record(payload)
+      const code = number(value?.status_code ?? value?.code)
+      if (!value || (code !== undefined && code !== 0)) throw new DoubaoError('豆包项目服务拒绝了请求。', 'PROJECT_REQUEST_FAILED', 502)
+      return value
+    } finally {
+      if (!response.bodyUsed) void response.body?.cancel().catch(() => {})
+    }
+  }
+
+  /** One deadline covers all project pages and any subsequent create request. */
+  private async projectOperation<T>(signal: AbortSignal, callback: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const life = this.lifecycle(signal, Math.min(this.timeoutMs, 8_000))
+    try {
+      life.signal.throwIfAborted()
+      const result = await callback(life.signal)
+      life.signal.throwIfAborted()
+      this.assertCurrent()
+      return result
+    } catch (error) {
+      signal.throwIfAborted()
+      if (life.timeout()) throw new DoubaoError('豆包项目服务响应超时。', 'PROJECT_TIMEOUT', 504)
+      throw this.failure(error, life)
+    } finally { life.stop() }
+  }
+
+  /** List the projects visible to this account, excluding tombstones. */
+  async listProjects(signal: AbortSignal): Promise<DoubaoProjectSummary[]> {
+    return this.projectOperation(signal, async life => {
+      const projects: DoubaoProjectSummary[] = []
+      const seen = new Set<string>()
+      let cursor: string | number | undefined
+      for (;;) {
+        life.throwIfAborted()
+        const payload = await this.imCommand(PATHS.projectList, 4605, 'list_projects_uplink_body', {
+          limit: 50, include_invisible_projects: true, sort_type: 1,
+          group_conversation_filter_param: { exclude_archive: true },
+          ...(cursor !== undefined ? { cursor } : {}),
+        }, life)
+        let page: ReturnType<typeof parseProjectPage>
+        try { page = parseProjectPage(payload) }
+        catch { throw new DoubaoError('豆包项目列表响应格式无效。', 'PROJECT_INVALID_RESPONSE', 502) }
+        projects.push(...page.projects)
+        if (page.nextCursor === undefined) return projects
+        const key = String(page.nextCursor)
+        if (seen.has(key)) throw new DoubaoError('豆包项目列表返回了重复游标。', 'PROJECT_INVALID_RESPONSE', 502)
+        seen.add(key)
+        cursor = page.nextCursor
+      }
+    })
+  }
+
+  /** Create a project and return its server id. */
+  async createProject(name: string, signal: AbortSignal): Promise<DoubaoProjectSummary> {
+    const trimmed = name.trim()
+    if (!trimmed) throw new DoubaoError('项目名不能为空。', 'PROJECT_NAME_REQUIRED', 400)
+    return this.projectOperation(signal, async life => {
+      try { return parseCreatedProject(await this.imCommand(PATHS.projectCreate, 4600, 'create_project_uplink_body', { name: trimmed }, life)) }
+      catch (error) {
+        life.throwIfAborted()
+        if (error instanceof DoubaoError) throw error
+        throw new DoubaoError('豆包创建项目失败。', 'PROJECT_CREATE_FAILED', 502)
+      }
+    })
+  }
+
+  /** Resolve a project by exact name; create it on first use. */
+  async resolveProjectByName(name: string, signal: AbortSignal): Promise<DoubaoProjectSummary> {
+    const trimmed = name.trim()
+    if (!trimmed) throw new DoubaoError('项目名不能为空。', 'PROJECT_NAME_REQUIRED', 400)
+    return this.projectOperation(signal, async life => {
+      const projects = await this.listProjects(life)
+      life.throwIfAborted()
+      const existing = projects.find(project => project.name === trimmed)
+      return existing ?? await this.createProject(trimmed, life)
+    })
   }
 
   private async json(path: string, body: unknown, signal: AbortSignal, pending = false, checkinPhase?: CheckinPhase, onDispatch?: () => void): Promise<Record<string, unknown>> {

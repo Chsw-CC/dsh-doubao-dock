@@ -48,6 +48,8 @@ export interface AdapterDeps {
   clientOptions?: Partial<DoubaoClientOptions>
   conversations?: ConversationStore
   project?: () => { projectId: string; projectName?: string } | undefined
+  /** Resolve a configured project name for the account bound to this attempt. */
+  resolveProject?: (account: Account, signal?: AbortSignal) => Promise<{ projectId: string; projectName?: string } | undefined>
 }
 
 function flatten(content: Block[] | string): string {
@@ -372,7 +374,6 @@ export class DoubaoAdapter extends LlmAdapterBase {
       options.signal?.throwIfAborted()
       if (this.deps.isAccountCurrent && !this.deps.isAccountCurrent(current)) throw new DoubaoError('账号已移除或会话已更新，请重新发起请求。', 'ACCOUNT_CHANGED', 409, undefined, true)
       const client = this.client(structuredClone(current))
-      const project = this.deps.project?.()
       let conversation: WorkConversation | undefined = sessionId ? this.conversations.get(sessionId, current) : undefined
       // Harness executes the prompt-level tools after the completed reply.
       // A native Doubao task would wait on a separate runtime that cannot read
@@ -382,6 +383,8 @@ export class DoubaoAdapter extends LlmAdapterBase {
       // history. An old cursor or suffix is not valid in the other protocol.
       if (conversation && (conversation.requestMode ?? 'task') !== requestMode) conversation = undefined
       const startedWithContinuation = conversation !== undefined
+      let project = this.deps.project?.()
+      if (!startedWithContinuation && this.deps.resolveProject) project = await this.deps.resolveProject(current, options.signal) ?? project
       const context = {
         systemHash: semanticHash({ system: options.system ?? '', model: { id: model.id, modelItemKey: model.modelItemKey, mode: model.mode } }),
         toolsHash: semanticHash(tools),
@@ -478,6 +481,7 @@ export class DoubaoAdapter extends LlmAdapterBase {
           this.conversations.forget(sessionId, current)
           retriedFresh = true
           conversation = undefined
+          if (!project && this.deps.resolveProject) project = await this.deps.resolveProject(current, options.signal)
           incremental = false
           prompt = freshPrompt
           pendingText = ''

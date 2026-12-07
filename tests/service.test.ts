@@ -768,3 +768,50 @@ test.for(['remove','dispose']as const)('removing an account or disposing the ser
   await rejected
   assert.deepEqual(store.snapshot().checkins,{})
 })
+
+test('resolves a name-only project once and reuses the account-scoped cache', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'doubao-project-service-test-')); t.onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new DockStore(dir)
+  let calls = 0
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const service = new DockService({
+    store, projectName: 'Alpha',
+    createClient: () => ({ resolveProjectByName: async () => { calls++; await gate; return { projectId: 'p1', name: 'Alpha', conversationCount: 0 } } }) as unknown as DoubaoClient,
+  })
+  t.onTestFinished(() => service.dispose())
+  store.saveSession({ ...session, cookie: 'sessionid=project-cache-test' }, { userId: 'project-user' }, '主账号', 'manual')
+  const first = service.resolveProject(service.getAccount()!)
+  const second = service.resolveProject(service.getAccount()!)
+  release()
+  assert.deepEqual(await first, { projectId: 'p1', projectName: 'Alpha' })
+  assert.deepEqual(await second, { projectId: 'p1', projectName: 'Alpha' })
+  assert.deepEqual(await service.resolveProject(service.getAccount()!), { projectId: 'p1', projectName: 'Alpha' })
+  assert.equal(calls, 1)
+})
+
+test('a fixed project id wins over a configured project name without a project API call', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'doubao-project-priority-test-')); t.onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new DockStore(dir)
+  let calls = 0
+  const service = new DockService({
+    store, projectId: '123', projectName: 'Alpha',
+    createClient: () => ({ resolveProjectByName: async () => { calls++; throw new Error('must not run') } }) as unknown as DoubaoClient,
+  })
+  t.onTestFinished(() => service.dispose())
+  store.saveSession(session, { userId: 'project-priority-user' }, '主账号', 'manual')
+  assert.deepEqual(await service.resolveProject(service.getAccount()!), { projectId: '123', projectName: 'Alpha' })
+  assert.equal(calls, 0)
+})
+
+test('a failed project-name lookup leaves the turn unbound instead of rejecting', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'doubao-project-failure-test-')); t.onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new DockStore(dir)
+  const service = new DockService({
+    store, projectName: 'Alpha',
+    createClient: () => ({ resolveProjectByName: async () => { throw new Error('project service down') } }) as unknown as DoubaoClient,
+  })
+  t.onTestFinished(() => service.dispose())
+  store.saveSession({ ...session, cookie: 'sessionid=project-failure-test' }, { userId: 'project-failure-user' }, '主账号', 'manual')
+  assert.equal(await service.resolveProject(service.getAccount()!), undefined)
+})
