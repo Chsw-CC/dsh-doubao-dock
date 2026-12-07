@@ -781,12 +781,12 @@ test('resolves a name-only project once and reuses the account-scoped cache', as
   })
   t.onTestFinished(() => service.dispose())
   store.saveSession({ ...session, cookie: 'sessionid=project-cache-test' }, { userId: 'project-user' }, '主账号', 'manual')
-  const first = service.resolveProject()
-  const second = service.resolveProject()
+  const first = service.resolveProject(service.getAccount()!)
+  const second = service.resolveProject(service.getAccount()!)
   release()
   assert.deepEqual(await first, { projectId: 'p1', projectName: 'Alpha' })
   assert.deepEqual(await second, { projectId: 'p1', projectName: 'Alpha' })
-  assert.deepEqual(await service.resolveProject(), { projectId: 'p1', projectName: 'Alpha' })
+  assert.deepEqual(await service.resolveProject(service.getAccount()!), { projectId: 'p1', projectName: 'Alpha' })
   assert.equal(calls, 1)
 })
 
@@ -799,7 +799,8 @@ test('a fixed project id wins over a configured project name without a project A
     createClient: () => ({ resolveProjectByName: async () => { calls++; throw new Error('must not run') } }) as unknown as DoubaoClient,
   })
   t.onTestFinished(() => service.dispose())
-  assert.deepEqual(await service.resolveProject(), { projectId: '123', projectName: 'Alpha' })
+  store.saveSession(session, { userId: 'project-priority-user' }, '主账号', 'manual')
+  assert.deepEqual(await service.resolveProject(service.getAccount()!), { projectId: '123', projectName: 'Alpha' })
   assert.equal(calls, 0)
 })
 
@@ -812,5 +813,5 @@ test('a failed project-name lookup leaves the turn unbound instead of rejecting'
   })
   t.onTestFinished(() => service.dispose())
   store.saveSession({ ...session, cookie: 'sessionid=project-failure-test' }, { userId: 'project-failure-user' }, '主账号', 'manual')
-  assert.equal(await service.resolveProject(), undefined)
+  assert.equal(await service.resolveProject(service.getAccount()!), undefined)
 })

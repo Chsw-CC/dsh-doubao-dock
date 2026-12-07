@@ -5,15 +5,29 @@ export interface DoubaoProjectSummary {
   conversationCount: number
 }
 
+export interface DoubaoProjectPage {
+  projects: DoubaoProjectSummary[]
+  nextCursor?: string | number
+}
+
 function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
 
 export function parseProjectList(payload: unknown): DoubaoProjectSummary[] {
+  return parseProjectPage(payload).projects
+}
+
+export function parseProjectPage(payload: unknown): DoubaoProjectPage {
   const body = object(object(payload)?.downlink_body)
   const downlink = object(body?.list_projects_downlink_body)
-  const rows = Array.isArray(downlink?.projects) ? downlink.projects : []
-  return rows.flatMap((row): DoubaoProjectSummary[] => {
+  if (!downlink || !Array.isArray(downlink.projects)) throw new Error('豆包项目列表响应格式无效。')
+  const hasMore = downlink.has_more
+  if (hasMore !== undefined && ![true, false, 0, 1, '0', '1'].includes(hasMore as boolean | number | string)) throw new Error('豆包项目分页状态无效。')
+  const more = hasMore === true || hasMore === 1 || hasMore === '1'
+  const cursor = downlink.next_cursor
+  if (more && !((typeof cursor === 'string' && cursor.trim()) || (typeof cursor === 'number' && Number.isSafeInteger(cursor) && cursor >= 0))) throw new Error('豆包项目分页缺少有效游标。')
+  const projects = downlink.projects.flatMap((row): DoubaoProjectSummary[] => {
     const value = object(row)
     if (!value || typeof value.project_id !== 'string' || !value.project_id) return []
     // Deleted projects can linger briefly in the list with status 0.
@@ -24,6 +38,7 @@ export function parseProjectList(payload: unknown): DoubaoProjectSummary[] {
       conversationCount: Number(value.conversation_count ?? 0) || 0,
     }]
   })
+  return { projects, ...(more ? { nextCursor: cursor as string | number } : {}) }
 }
 
 export function parseCreatedProject(payload: unknown): DoubaoProjectSummary {
