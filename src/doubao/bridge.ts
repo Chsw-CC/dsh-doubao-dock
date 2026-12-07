@@ -22,6 +22,8 @@ import { join, posix } from 'node:path'
 import { record } from './protocol.js'
 
 export const DEFAULT_BRIDGE_PORT = 9222
+/** A human confirmation must not consume the whole generation deadline. */
+const BRIDGE_CONFIRM_TIMEOUT_MS = 30_000
 const PUSH_BINDING = '__dshDoubaoDockPush'
 const SESSION_VAR = '__dshDoubaoDockSession'
 
@@ -83,6 +85,11 @@ const RESTART_MESSAGE = '检测到豆包已在运行但未开启调试端口。�
 const MANUAL_MESSAGE = '请保存未完成的内容并手动退出豆包，再重新发起会话；插件会带调试端口启动豆包。'
 const RESTART_CHOICE = '退出并重启（带调试端口）'
 const MANUAL_CHOICE = '我自己手动退出'
+const CONFIRM_TIMEOUT_MESSAGE = `未在 ${BRIDGE_CONFIRM_TIMEOUT_MS / 1000} 秒内确认重启豆包。本轮未发送聊天请求。请先保存内容，再完全退出豆包后重试；或再次发起并点击「${RESTART_CHOICE}」。`
+
+function isConfirmationTimeout(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' && ((error as { killed?: unknown }).killed === true || (error as { code?: unknown }).code === 'ETIMEDOUT'))
+}
 
 function probeSignal(signal?: AbortSignal): AbortSignal {
   const timeout = AbortSignal.timeout(1200)
@@ -164,26 +171,31 @@ async function confirmRestart(platform: NodeJS.Platform, signal?: AbortSignal): 
   try {
     if (platform === 'darwin') {
       const script = `button returned of (display dialog ${JSON.stringify(message)} with title "豆包驿站" buttons {${JSON.stringify(MANUAL_CHOICE)}, ${JSON.stringify(RESTART_CHOICE)}} default button ${JSON.stringify(MANUAL_CHOICE)} cancel button ${JSON.stringify(MANUAL_CHOICE)})`
-      const { stdout } = await run('osascript', ['-e', script], 300_000, signal)
+      const { stdout } = await run('osascript', ['-e', script], BRIDGE_CONFIRM_TIMEOUT_MS, signal)
       return stdout.trim() === RESTART_CHOICE
     }
     if (platform === 'win32') {
       // All strings are constants; the process path and user input never enter code.
-      const script = `Add-Type -AssemblyName System.Windows.Forms; $form = New-Object System.Windows.Forms.Form; $form.Text = '豆包驿站'; $form.Width = 570; $form.Height = 250; $form.StartPosition = 'CenterScreen'; $label = New-Object System.Windows.Forms.Label; $label.Text = '${message}'; $label.SetBounds(20,20,520,120); $form.Controls.Add($label); $manual = New-Object System.Windows.Forms.Button; $manual.Text = '${MANUAL_CHOICE}'; $manual.SetBounds(20,150,180,35); $manual.DialogResult = 'Cancel'; $form.Controls.Add($manual); $restart = New-Object System.Windows.Forms.Button; $restart.Text = '${RESTART_CHOICE}'; $restart.SetBounds(220,150,290,35); $restart.DialogResult = 'OK'; $form.Controls.Add($restart); $form.AcceptButton = $manual; $form.CancelButton = $manual; if ($form.ShowDialog() -eq 'OK') { Write-Output 'restart' }`
-      const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 300_000, signal)
+      const script = `Add-Type -AssemblyName System.Windows.Forms; $form = New-Object System.Windows.Forms.Form; $form.Text = '豆包驿站'; $form.Width = 570; $form.Height = 250; $form.StartPosition = 'CenterScreen'; $form.TopMost = $true; $form.ShowInTaskbar = $true; $label = New-Object System.Windows.Forms.Label; $label.Text = '${message}'; $label.SetBounds(20,20,520,120); $form.Controls.Add($label); $manual = New-Object System.Windows.Forms.Button; $manual.Text = '${MANUAL_CHOICE}'; $manual.SetBounds(20,150,180,35); $manual.DialogResult = 'Cancel'; $form.Controls.Add($manual); $restart = New-Object System.Windows.Forms.Button; $restart.Text = '${RESTART_CHOICE}'; $restart.SetBounds(220,150,290,35); $restart.DialogResult = 'OK'; $form.Controls.Add($restart); $form.AcceptButton = $manual; $form.CancelButton = $manual; if ($form.ShowDialog() -eq 'OK') { Write-Output 'restart' }`
+      const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], BRIDGE_CONFIRM_TIMEOUT_MS, signal)
       return stdout.trim() === 'restart'
     }
     for (const [file, args] of [
       ['zenity', ['--question', '--title=豆包驿站', `--text=${message}`, `--ok-label=${RESTART_CHOICE}`, `--cancel-label=${MANUAL_CHOICE}`, '--default-cancel']],
       ['kdialog', ['--title', '豆包驿站', '--yesno', message, '--yes-label', RESTART_CHOICE, '--no-label', MANUAL_CHOICE, '--defaultno']],
     ] as const) {
-      try { await run(file, [...args], 300_000, signal); return true }
+      try { await run(file, [...args], BRIDGE_CONFIRM_TIMEOUT_MS, signal); return true }
       catch (error) {
         signal?.throwIfAborted()
+        if (isConfirmationTimeout(error)) throw new BridgeStartupError(CONFIRM_TIMEOUT_MESSAGE, 'BRIDGE_RESTART_REQUIRED')
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false
       }
     }
-  } catch { signal?.throwIfAborted() }
+  } catch (error) {
+    signal?.throwIfAborted()
+    if (error instanceof BridgeStartupError) throw error
+    if (isConfirmationTimeout(error)) throw new BridgeStartupError(CONFIRM_TIMEOUT_MESSAGE, 'BRIDGE_RESTART_REQUIRED')
+  }
   return false
 }
 
