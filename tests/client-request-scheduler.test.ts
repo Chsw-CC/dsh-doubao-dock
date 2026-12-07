@@ -16,7 +16,7 @@ test('clients created for one account share a capacity-one HTTP token bucket', a
   const accountId = randomUUID(), times: number[] = [], start = Date.now()
   try {
     const fetcher: typeof fetch = async () => { times.push(Date.now() - start); return identity() }
-    const first = new DoubaoClient({ session, accountId, fetch: fetcher }), second = new DoubaoClient({ session, accountId, fetch: fetcher })
+    const first = new DoubaoClient({ session, accountId, requestForTests: fetcher }), second = new DoubaoClient({ session, accountId, requestForTests: fetcher })
     const a = first.getIdentity(), b = second.getIdentity()
     await vi.advanceTimersByTimeAsync(0)
     assert.deepEqual(times, [0])
@@ -34,11 +34,11 @@ test('new upstream 429 responses advance 10s, 30s and 120s cooldown without auto
   let requests = 0
   try {
     const fetcher: typeof fetch = async () => { requests++; return Response.json({}, { status: 429 }) }
-    const client = new DoubaoClient({ session, accountId, fetch: fetcher })
+    const client = new DoubaoClient({ session, accountId, requestForTests: fetcher })
     for (const delay of [10000, 30000, 120000]) {
       await assert.rejects(client.getIdentity(), error => error instanceof DoubaoError && error.code === 'RATE_LIMITED' && error.retryAfterMs === delay)
       const before = requests
-      const another = new DoubaoClient({ session, accountId, fetch: fetcher })
+      const another = new DoubaoClient({ session, accountId, requestForTests: fetcher })
       await assert.rejects(another.getIdentity(), error => error instanceof WorkCooldownError && error.local && error.retryAfterMs === delay)
       await vi.advanceTimersByTimeAsync(delay)
       assert.equal(requests, before, 'cooldown expiry must never resend the failed generation or queued work')
@@ -57,7 +57,7 @@ test('429 headers freeze queued requests before an error body finishes', async (
       requests++; headersReady()
       return new Response(new ReadableStream<Uint8Array>({ cancel() { cancelled = true } }), { status: 429, headers: { 'content-type': 'application/json' } })
     }
-    const first = new DoubaoClient({ session, accountId, fetch: fetcher }), second = new DoubaoClient({ session, accountId, fetch: fetcher })
+    const first = new DoubaoClient({ session, accountId, requestForTests: fetcher }), second = new DoubaoClient({ session, accountId, requestForTests: fetcher })
     const failed = assert.rejects(first.getIdentity(), { code: 'RATE_LIMITED' })
     await ready
     await vi.advanceTimersByTimeAsync(0)
@@ -78,12 +78,12 @@ test('a verification response cools the account and leaves all clients paused af
       requests++
       return new Response('event: STREAM_ERROR\ndata: ' + JSON.stringify({ error_code: 710022004, decision: { type: 'verify', subtype: 'device' } }) + '\n\n')
     }
-    const client = new DoubaoClient({ session, accountId, fetch: fetcher })
+    const client = new DoubaoClient({ session, accountId, requestForTests: fetcher })
     await assert.rejects((async () => { for await (const _event of client.streamWorkChat('offline', { model, requestMode: 'chat' })) { /* no output expected */ } })(), error => error instanceof WorkRiskDiagnosticError && error.code === 'RISK_CHALLENGE' && error.retryAfterMs === 10000)
-    await assert.rejects(new DoubaoClient({ session, accountId, fetch: fetcher }).getIdentity(), { code: 'REQUEST_COOLDOWN' })
+    await assert.rejects(new DoubaoClient({ session, accountId, requestForTests: fetcher }).getIdentity(), { code: 'REQUEST_COOLDOWN' })
     await vi.advanceTimersByTimeAsync(10000)
     await assert.rejects(client.getIdentity(), error => error instanceof DoubaoError && error.local && error.code === 'RISK_CHALLENGE')
-    await assert.rejects(new DoubaoClient({ session, accountId, fetch: fetcher }).getIdentity(), error => error instanceof DoubaoError && error.local && error.code === 'RISK_CHALLENGE')
+    await assert.rejects(new DoubaoClient({ session, accountId, requestForTests: fetcher }).getIdentity(), error => error instanceof DoubaoError && error.local && error.code === 'RISK_CHALLENGE')
     assert.equal(requests, 1)
   } finally { resetAccountScheduler(accountId); vi.useRealTimers() }
 })
@@ -96,19 +96,19 @@ test.each(['sse', 'json', 'http429'] as const)('verification from %s rejects oth
   const payload = { error_code: 710022004, decision: { type: 'verify', subtype: 'device' } }
   try {
     const fetcher: typeof fetch = async () => { requests++; return response }
-    const active = new DoubaoClient({ session, accountId, fetch: fetcher })
+    const active = new DoubaoClient({ session, accountId, requestForTests: fetcher })
     const failed = assert.rejects((async () => { for await (const _event of active.streamWorkChat('offline', { model, requestMode: 'chat' })) { /* consume */ } })(), error => error instanceof WorkRiskDiagnosticError && error.code === 'RISK_CHALLENGE' && error.retryAfterMs === 10000)
     await vi.advanceTimersByTimeAsync(0)
-    const waiting = assert.rejects(new DoubaoClient({ session, accountId, fetch: fetcher }).getIdentity(), { code: 'REQUEST_COOLDOWN' })
+    const waiting = assert.rejects(new DoubaoClient({ session, accountId, requestForTests: fetcher }).getIdentity(), { code: 'REQUEST_COOLDOWN' })
     respond(transport === 'sse'
       ? new Response('event: STREAM_ERROR\ndata: ' + JSON.stringify(payload) + '\n\n')
       : Response.json(payload, transport === 'http429' ? { status: 429 } : undefined))
     await Promise.all([failed, waiting])
     await vi.advanceTimersByTimeAsync(10000)
-    await assert.rejects(new DoubaoClient({ session, accountId, fetch: fetcher }).getIdentity(), { code: 'RISK_CHALLENGE', local: true })
+    await assert.rejects(new DoubaoClient({ session, accountId, requestForTests: fetcher }).getIdentity(), { code: 'RISK_CHALLENGE', local: true })
     assert.equal(requests, 1)
     resumeAccountScheduler(accountId)
-    const next = new DoubaoClient({ session, accountId, fetch: async () => { requests++; return Response.json({}, { status: 429 }) } })
+    const next = new DoubaoClient({ session, accountId, requestForTests: async () => { requests++; return Response.json({}, { status: 429 }) } })
     await assert.rejects(next.getIdentity(), error => error instanceof DoubaoError && error.retryAfterMs === 30000)
     assert.equal(requests, 2, 'only the new explicit request is sent after verification recovery')
   } finally { resetAccountScheduler(accountId); vi.useRealTimers() }
@@ -122,7 +122,7 @@ test('native ACK shares the bucket while streamed content uses one SSE connectio
   const started = new Promise<void>(resolve => { chatStarted = resolve })
   const frame = (event: string, data: unknown) => new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
   try {
-    const client = new DoubaoClient({ session, accountId, fetch: async (url, init) => {
+    const client = new DoubaoClient({ session, accountId, requestForTests: async (url, init) => {
       const path = new URL(String(url)).pathname
       starts.push({ path, at: Date.now() - start })
       if (path === PATHS.chat) return new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; chatStarted(); init?.signal?.addEventListener('abort', () => { try { controller.close() } catch { /* reader already cancelled */ } }, { once: true }) } }))
@@ -156,7 +156,7 @@ test.each(['http429', 'json', 'sse'] as const)('a late %s refusal from the previ
   let respond!: (response: Response) => void, oldSignal: AbortSignal | undefined
   const response = new Promise<Response>(resolve => { respond = resolve })
   try {
-    const old = new DoubaoClient({ session, accountId, fetch: async (_url, init) => { oldSignal = init?.signal ?? undefined; return response } })
+    const old = new DoubaoClient({ session, accountId, requestForTests: async (_url, init) => { oldSignal = init?.signal ?? undefined; return response } })
     const pending = transport === 'sse'
       ? (async () => { for await (const _event of old.streamWorkChat('old request', { model, requestMode: 'chat' })) { /* consume */ } })()
       : old.getIdentity()
@@ -171,7 +171,7 @@ test.each(['http429', 'json', 'sse'] as const)('a late %s refusal from the previ
     await failed
 
     let freshRequests = 0
-    const fresh = new DoubaoClient({ session: { ...session, cookie: 'sessionid=renewed-fixture' }, accountId, fetch: async () => { freshRequests++; return identity() } })
+    const fresh = new DoubaoClient({ session: { ...session, cookie: 'sessionid=renewed-fixture' }, accountId, requestForTests: async () => { freshRequests++; return identity() } })
     const completed = fresh.getIdentity()
     await vi.advanceTimersByTimeAsync(1000)
     await completed
@@ -185,7 +185,7 @@ test.each(['json-body', 'sse-frame'] as const)('renewal invalidates an already-r
   const accountId = randomUUID()
   let stream!: ReadableStreamDefaultController<Uint8Array>, cancelled = false
   try {
-    const old = new DoubaoClient({ session, accountId, fetch: async () => new Response(new ReadableStream<Uint8Array>({
+    const old = new DoubaoClient({ session, accountId, requestForTests: async () => new Response(new ReadableStream<Uint8Array>({
       start(controller) { stream = controller }, cancel() { cancelled = true },
     }), transport === 'json-body' ? { headers: { 'content-type': 'application/json' } } : undefined) })
     const pending = transport === 'json-body' ? old.getIdentity()
@@ -208,13 +208,13 @@ test('renewal rejects old HTTP waiters and prevents reuse of an obsolete client 
   const accountId = randomUUID(), starts: number[] = [], start = Date.now()
   try {
     const fetcher: typeof fetch = async () => { starts.push(Date.now() - start); return identity() }
-    const old = new DoubaoClient({ session, accountId, fetch: fetcher })
+    const old = new DoubaoClient({ session, accountId, requestForTests: fetcher })
     await old.getIdentity()
     const discarded = assert.rejects(old.getIdentity(), { code: 'ACCOUNT_CHANGED', status: 409, local: true })
     resumeAccountScheduler(accountId)
     await discarded
     await assert.rejects(old.getIdentity(), { code: 'ACCOUNT_CHANGED', status: 409, local: true })
-    const fresh = new DoubaoClient({ session, accountId, fetch: fetcher }).getIdentity()
+    const fresh = new DoubaoClient({ session, accountId, requestForTests: fetcher }).getIdentity()
     await vi.advanceTimersByTimeAsync(1000)
     await fresh
     assert.deepEqual(starts, [0, 1000], 'only the new explicit call may use the next token')

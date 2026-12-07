@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { test, vi } from 'vitest'
 import { apply, Config, inject, name } from '../src/index.js'
 import { ROUTES } from '../src/http.js'
@@ -14,7 +14,11 @@ import type { GenerateOptions, HostChunk } from '../src/adapter.js'
 import type { ModelConfig } from '../src/types.js'
 
 type Context = Parameters<typeof apply>[0]
-type RegisteredRoute = { kind: 'exact'; path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }
+type WebContext = Parameters<Parameters<Context['inject']>[1]>[0]
+type RegisteredRoute = Parameters<WebContext['webServer']['register']>[0]
+type HostPeer = NonNullable<Parameters<RegisteredRoute['handler']>[2]>
+type Admission = ReturnType<WebContext['connection']['admit']>
+type Rejection = Extract<Admission, { rejection: unknown }>['rejection']
 
 function fixture(entryId?: string, connectionAvailable = true) {
   const home = mkdtempSync(join(tmpdir(), 'doubao-registration-'))
@@ -27,12 +31,13 @@ function fixture(entryId?: string, connectionAvailable = true) {
   const cleanups: Array<() => unknown> = []
   const events: Array<[string, string]> = []
   const accessChecks: IncomingMessage[] = []
-  let rejection: 401 | 403 | undefined
+  let rejection: Rejection | undefined
+  let admittedPeer: HostPeer = { principal: { kind: 'owner' }, signal: new AbortController().signal }
   const connection = {
-    requestRejection(req: IncomingMessage) {
+    admit(req: IncomingMessage): Admission {
       assert.equal(this, connection, 'the host connection method must retain its receiver')
       accessChecks.push(req)
-      return rejection
+      return rejection === undefined ? { peer: admittedPeer } : { rejection }
     },
   }
   let registrationsReleased = 0
@@ -66,7 +71,8 @@ function fixture(entryId?: string, connectionAvailable = true) {
   }
   return {
     home, ctx, adapters, directories, discoveries, routes, requestedServices, events, accessChecks,
-    rejectRequests(status: 401 | 403 | undefined) { rejection = status },
+    rejectRequests(status: Rejection | undefined) { rejection = status },
+    admitAs(peer: HostPeer) { admittedPeer = peer },
     activate(config: Parameters<typeof apply>[1] = {}) {
       process.env.DOUBAO_DOCK_HOME = home
       try { return apply(ctx, config) }
@@ -75,7 +81,7 @@ function fixture(entryId?: string, connectionAvailable = true) {
         else process.env.DOUBAO_DOCK_HOME = previous
       }
     },
-    rawRequest(path: string, body: unknown = {}, method = 'POST') {
+    rawRequest(path: string, body: unknown = {}, method = 'POST', peer?: HostPeer) {
       const route = routes.find(route => route.path === ROUTE_PREFIX + path)
       assert.ok(route, `route ${path} must be registered`)
       let bodyRead = false
@@ -86,13 +92,14 @@ function fixture(entryId?: string, connectionAvailable = true) {
         method, url: ROUTE_PREFIX + path,
         headers: { 'content-type': 'application/json', host: 'localhost' },
       }) as IncomingMessage
-      return new Promise<{ status: number; body: string; bodyRead: boolean; req: IncomingMessage }>((resolve, reject) => {
+      return new Promise<{ status: number; body: string; bodyRead: boolean; req: IncomingMessage; headers: Record<string, string> }>((resolve, reject) => {
+        const headers: Record<string, string> = {}
         const res = {
           statusCode: 200,
-          setHeader() {},
-          end(body = '') { resolve({ status: res.statusCode, body, bodyRead, req }) },
+          setHeader(name: string, value: string) { headers[name.toLowerCase()] = value },
+          end(body = '') { resolve({ status: res.statusCode, body, bodyRead, req, headers }) },
         }
-        try { route.handler(req, res as unknown as ServerResponse) }
+        try { Promise.resolve(route.handler(req, res as unknown as ServerResponse, peer)).catch(reject) }
         catch (error) { reject(error) }
       })
     },
@@ -119,6 +126,8 @@ test('package identity and Config expose an enabled-by-default native plugin', (
   assert.equal(Config({}).autoRestartRunning, false)
   assert.equal(Config({ autoRestartRunning: true }).autoRestartRunning, true)
   assert.equal(Config({ autoRestartRunning: false }).autoRestartRunning, false)
+  assert.deepEqual(Config({}).allowedPluginTools, [])
+  assert.deepEqual(Config({ allowedPluginTools: ['example_plugin_lookup'] }).allowedPluginTools, ['example_plugin_lookup'])
 })
 
 test('activation returns a valid void Cordis effect and installs the adapter, directory and discovery', () => {
@@ -192,6 +201,40 @@ test('settings namespaces follow the loader entry id and safely fall back when e
   }
 })
 
+test('disabling the signing bridge blocks both settings requests and the registered chat adapter', async () => {
+  const f = fixture(), previous = process.env.DOUBAO_DOCK_SIGNED_BRIDGE
+  const direct = vi.fn(async () => { throw new Error('unsigned account request must never be sent') })
+  const ensure = vi.spyOn(liveBridge, 'ensure').mockImplementation(async () => { assert.fail('a disabled signer must not launch the client') })
+  vi.stubGlobal('fetch', direct)
+  process.env.DOUBAO_DOCK_SIGNED_BRIDGE = '0'
+  try {
+    const store = new DockStore(f.home)
+    store.saveSession({ cookie: 'sessionid=offline-disabled-signing', userAgent: 'Offline', capturedAt: '2026-12-07', query: { aid: 'offline', device_id: 'offline' } }, { userId: 'offline-disabled-user' }, 'Offline', 'manual')
+    const model: ModelConfig = { id: 'offline-disabled-model', modelItemKey: '9', name: 'Offline', mode: 'work', source: 'manual', enabled: true, contextWindow: 128000, maxTokens: 8192, images: false, reasoning: false, tools: false, thinking: 'disabled' }
+    store.mutate(state => { state.models = [model] })
+    f.activate()
+    for (const [path, body] of [['/quota/refresh', {}], ['/models/test', { id: model.id }]] as const) {
+      const response = await f.rawRequest(path, body)
+      assert.equal(response.status, 409)
+      assert.equal(JSON.parse(response.body).code, 'BRIDGE_DISABLED')
+    }
+    const adapter = f.adapters[0].adapter as { stream(options: GenerateOptions): AsyncIterable<HostChunk> }
+    const chunks: HostChunk[] = []
+    for await (const chunk of adapter.stream({ model: model.id, messages: [{ role: 'user', content: 'offline' }] })) chunks.push(chunk)
+    const last = chunks.at(-1)
+    assert.ok(last?.type === 'finish')
+    assert.equal(last.reason.failure?.code, 'BRIDGE_DISABLED')
+    assert.equal(direct.mock.calls.length, 0)
+    assert.equal(ensure.mock.calls.length, 0)
+  } finally {
+    if (previous === undefined) delete process.env.DOUBAO_DOCK_SIGNED_BRIDGE
+    else process.env.DOUBAO_DOCK_SIGNED_BRIDGE = previous
+    vi.unstubAllGlobals()
+    ensure.mockRestore()
+    f.dispose()
+  }
+})
+
 test('enabled false installs no effects, routes or services and does not write config', () => {
   const f = fixture()
   try {
@@ -210,6 +253,7 @@ test('every HTTP path is exact, unique and scoped to the plugin prefix', () => {
     assert.equal(new Set(f.routes.map(route => route.path)).size, ROUTES.length)
     for (const route of f.routes) {
       assert.equal(route.kind, 'exact')
+      assert.equal(route.auth, 'required')
       assert.equal(typeof route.handler, 'function')
     }
     f.dispose()
@@ -217,7 +261,7 @@ test('every HTTP path is exact, unique and scoped to the plugin prefix', () => {
   } finally { rmSync(f.home, { recursive: true, force: true }) }
 })
 
-test.for([401, 403] as const)('host access rejection %i blocks every route before reading the body or dispatching', async status => {
+test.for([401, 403, 503] as const)('host access rejection %i blocks every route before reading the body or dispatching', async status => {
   const f = fixture()
   const dispatch = vi.spyOn(DockService.prototype, 'dispatch')
   try {
@@ -257,6 +301,75 @@ test('host access is checked per request and admitted requests still reach the H
   } finally { f.dispose() }
 })
 
+test.for(['0.2.2-rc.5', '0.2.3-alpha.2'] as const)('settings reads and writes return JSON over HTTP with DSH %s admission', async version => {
+  const f = fixture()
+  const peer: HostPeer = { principal: { kind: 'owner' }, signal: new AbortController().signal }
+  const errors: unknown[] = []
+  const server = createServer((req, res) => {
+    const route = f.routes.find(route => route.path === req.url)
+    if (!route) { res.writeHead(404); res.end(); return }
+    // rc.5 supplies two arguments; alpha.2 supplies the Peer it already admitted.
+    Promise.resolve().then(() => route.handler(req, res, version === '0.2.3-alpha.2' ? peer : undefined)).catch(error => {
+      errors.push(error)
+      res.writeHead(400)
+      res.end()
+    })
+  })
+  try {
+    f.activate()
+    // Re-admitting a modern request must not replace the host-selected identity.
+    if (version === '0.2.3-alpha.2') f.rejectRequests(503)
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    assert.ok(address && typeof address !== 'string')
+    const base = `http://127.0.0.1:${address.port}${ROUTE_PREFIX}`
+    const state = await fetch(base + '/state')
+    assert.equal(state.status, 200)
+    assert.match(state.headers.get('content-type') ?? '', /^application\/json/)
+    assert.equal((await state.json()).ok, true)
+    const saved = await fetch(base + '/models/save', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ models: [] }) })
+    assert.equal(saved.status, 200)
+    assert.match(saved.headers.get('content-type') ?? '', /^application\/json/)
+    assert.equal((await saved.json()).ok, true)
+    assert.equal(f.accessChecks.length, version === '0.2.2-rc.5' ? 2 : 0)
+    assert.deepEqual(errors, [])
+  } finally {
+    server.closeAllConnections()
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+    f.dispose()
+  }
+})
+
+test.for([
+  { label: 'non-owner', kind: 'remote', ended: false, status: 403 },
+  { label: 'ended owner', kind: 'owner', ended: true, status: 401 },
+] as const)('$label Peers cannot read or modify any management route', async ({ kind, ended, status }) => {
+  const controller = new AbortController()
+  if (ended) controller.abort()
+  const peer: HostPeer = { principal: { kind }, signal: controller.signal }
+  const dispatch = vi.spyOn(DockService.prototype, 'dispatch')
+  try {
+    for (const source of ['connection admission', 'host-selected Peer']) {
+      const f = fixture()
+      try {
+        f.activate()
+        if (source === 'connection admission') f.admitAs(peer)
+        // In the modern case the fallback would admit an owner, but must never run.
+        for (const path of ROUTES) {
+          for (const method of ['GET', 'POST']) {
+            const response = await f.rawRequest(path, {}, method, source === 'host-selected Peer' ? peer : undefined)
+            assert.equal(response.status, status, `${source}: ${method} ${path}`)
+            assert.equal(response.body, '')
+            assert.equal(response.bodyRead, false)
+          }
+        }
+        assert.equal(f.accessChecks.length, source === 'connection admission' ? ROUTES.length * 2 : 0)
+      } finally { f.dispose() }
+    }
+    assert.equal(dispatch.mock.calls.length, 0)
+  } finally { dispatch.mockRestore() }
+})
+
 test('HTTP routes are not registered when the host connection service is unavailable', () => {
   const f = fixture(undefined, false)
   try {
@@ -291,5 +404,23 @@ test('registered discovery reads the current catalog without gateway access', as
     assert.deepEqual(listed.badge, { text: model.badge, tone: 'info' })
     await f.request('/models/save', { models: [] })
     assert.deepEqual(await discover(), [])
+  } finally { f.dispose() }
+})
+
+test('model discovery labels subscription requirements without changing model ids or saved names', async () => {
+  const f = fixture()
+  try {
+    f.activate()
+    const model: ModelConfig = {
+      id: '5', name: '豆包 2.1 Pro', modelItemKey: '5', mode: 'work', source: 'remote', enabled: true,
+      contextWindow: 128000, maxTokens: 8192, images: false, reasoning: false, tools: true, thinking: 'auto', badge: '0.65x',
+    }
+    await f.request('/models/save', { models: [model] })
+    const entries = await f.discoveries[0].discover() as Array<{ id: string; name: string }>
+    assert.equal(entries[0].id, '5')
+    assert.equal(entries[0].name, '豆包 2.1 Pro（订阅专享）')
+    const saved = new DockStore(f.home).snapshot().models
+    assert.equal(saved[0].name, '豆包 2.1 Pro')
+    assert.equal(saved[0].badge, '0.65x')
   } finally { f.dispose() }
 })

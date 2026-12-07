@@ -1794,6 +1794,27 @@ test('image input controls reflect each model configuration and Seedream exposes
   app.unmount()
 })
 
+test('model cards explain subscription requirements for both legacy Pro settings and restricted image carriers', async () => {
+  const state = { ...workState(), models: [
+    { ...model, name: '豆包 2.1 Pro', badge: '0.65x' },
+    { ...model, id: 'image-gen', name: '豆包 生图（Seedream）', subscriptionRequired: true },
+    { ...model, id: 'lite', name: '豆包 2.1 Lite' },
+  ] }
+  const app = pageHarness(async (path) => {
+    if (path === '/state') return structuredClone(state)
+    throw new Error(path)
+  })
+  await app.flush(); await app.clickTab('模型')
+  const requirement = app.find((node) => node.props?.['aria-label'] === '订阅要求 — 豆包 2.1 Pro')
+  assert.match(app.textOf(requirement), /仅订阅用户可用/)
+  assert.match(app.textOf(requirement), /积分余额不代表已取得订阅资格/)
+  assert.ok(app.find((node) => node.props?.['aria-label'] === '订阅要求 — 豆包 生图（Seedream）'))
+  assert.equal(app.find((node) => node.props?.['aria-label'] === '订阅要求 — 豆包 2.1 Lite'), undefined)
+  assert.equal(app.find((node) => node.props?.['aria-label'] === '启用 豆包 2.1 Pro').props.disabled, false, 'unknown account eligibility must not block explicit subscriber selection')
+  assert.match(app.text, /订阅专享/)
+  app.unmount()
+})
+
 test('model save feedback remains beside the button, survives tab changes and locks duplicate submissions', async () => {
   const state = { ...workState(), models: [{ ...model }] }
   let finishSave, finishRefresh, submitted

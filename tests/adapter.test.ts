@@ -12,7 +12,7 @@ const frame = (event: string, data: unknown): string => `event: ${event}\ndata: 
 const block = (text: string): unknown => ({ block_type: 10000, block_id: 'answer', parent_id: '', content: { text_block: { text } } })
 const collect = async (stream: AsyncIterable<HostChunk>): Promise<HostChunk[]> => { const rows: HostChunk[] = []; for await (const row of stream) rows.push(row); return rows }
 function client(text: string, onBody?: (body: Record<string, unknown>) => void, terminal = true): DoubaoClient {
-  return new DoubaoClient({ session, fetch: async (url, init) => {
+  return new DoubaoClient({ session, requestForTests: async (url, init) => {
     if (String(url).includes('/msg/ack')) return Response.json({ code: 0, data: { msgs: [{ body: { agent_finished: {} } }] } })
     onBody?.(JSON.parse(String(init?.body)) as Record<string, unknown>)
     return new Response(frame('STREAM_CHUNK', block(text)) + (terminal ? frame('SSE_REPLY_END', { end_type: 3 }) : ''))
@@ -68,7 +68,7 @@ test.each([undefined, 'compaction'])('title-like user text with purpose %s still
     role: 'user', content: 'Generate the session title from this JSON array of human messages: [{"seq":9,"text":"review"}]',
   }] }))
   assert.equal(requests, 1)
-  assert.ok(rows.some(row => row.type === 'text-delta' && row.text.includes('model response')))
+  assert.match(rows.flatMap(row => row.type === 'text-delta' ? [row.text] : []).join(''), /model response/)
 })
 
 test('cancelled local title requests never finish successfully or open an upstream request', async () => {
@@ -142,7 +142,7 @@ test('oversized historical prompts report the Host overflow code with tool overh
   let switches = 0
   const adapter = createDoubaoAdapter({
     getAccount: () => account, getModels: () => [{ ...model, contextWindow: 1_000_000 }],
-    createClient: () => new DoubaoClient({ session, fetch: async (url, init) => {
+    createClient: () => new DoubaoClient({ session, requestForTests: async (url, init) => {
       if (String(url).includes('/msg/ack')) return Response.json({ code: 0, data: { msgs: [{ body: { agent_finished: {} } }] } })
       requests.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
       return new Response(frame('STREAM_ERROR', { error_code: 710020202, error_msg: 'common invalid param' }))
@@ -519,7 +519,7 @@ test('SSE_ACK is an acceptance barrier even without visible reply or a conversat
   let switches = 0
   const adapter = createDoubaoAdapter({
     getAccount: () => account, getModels: () => [model],
-    createClient: () => new DoubaoClient({ session, fetch: async url => String(url).includes('/msg/ack')
+    createClient: () => new DoubaoClient({ session, requestForTests: async url => String(url).includes('/msg/ack')
       ? Response.json({ code: 0, data: { msgs: [{ body: { agent_finished: {} } }] } })
       : new Response(frame('SSE_ACK', {}) + frame('STREAM_ERROR', { error_code: 999999, error_msg: '当前账号积分不足' })) }),
     switchAccount: () => { switches++; return alternate },

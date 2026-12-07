@@ -31,7 +31,7 @@ const prompt = (body: ChatBody): string => body.messages[0].content_block[0].con
 test('absolute local file reads use ordinary chat and continue after a Harness tool result without a native task', async () => {
   const paths: string[] = [], bodies: ChatBody[] = []
   const store = new MemoryConversationStore()
-  const instance = new DoubaoClient({ session, fetch: async (url, init) => {
+  const instance = new DoubaoClient({ session, requestForTests: async (url, init) => {
     const path = new URL(String(url)).pathname
     paths.push(path)
     assert.equal(path, PATHS.chat, 'Harness tools must not launch the native command channel')
@@ -86,7 +86,7 @@ test.each([
   { name: 'invalid declared arguments', tool: 'read_file', arguments: {}, terminal: true, code: 'INVALID_TOOL_CALL' },
 ])('ordinary chat never dispatches a tool from an $name', async scenario => {
   const paths: string[] = []
-  const instance = new DoubaoClient({ session, fetch: async url => {
+  const instance = new DoubaoClient({ session, requestForTests: async url => {
     const path = new URL(String(url)).pathname
     paths.push(path)
     assert.equal(path, PATHS.chat)
@@ -102,7 +102,7 @@ test.each([
 })
 
 test.each(['```doubao-tool', '```doubao-tool\n{"name":"read_file","arguments":{"path":"unfinished.ts"}}'])('a terminal reply with an unfinished tool fence fails without exposing the call: %s', async fence => {
-  const instance = new DoubaoClient({ session, fetch: async () => new Response(metadata(1) + text(`我先读取文件。\n${fence}`, 'unfinished-tool') + end) })
+  const instance = new DoubaoClient({ session, requestForTests: async () => new Response(metadata(1) + text(`我先读取文件。\n${fence}`, 'unfinished-tool') + end) })
   const adapter = createDoubaoAdapter({ getAccount: () => account, getModels: () => [model], createClient: () => instance })
   const chunks = await collect(adapter.stream(base))
   assert.ok(!chunks.some(chunk => chunk.type === 'tool-call-delta' || chunk.type === 'block-end' && chunk.block.type === 'tool-call'))

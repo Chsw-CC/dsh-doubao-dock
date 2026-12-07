@@ -18,16 +18,16 @@ test('switching the official client account invalidates the next bridge request 
     json: async () => { checked++; return { status: 200, text: JSON.stringify({ data: { name: 'Offline', user_id_str: officialUser } }) } },
     stream: async function* () { streamed++; yield answer },
   }
-  const client = new DoubaoClient({ session, bridge: true, identity: { userId: 'u1' }, bridgeTransport, fetch: async () => { direct++; return risk() } })
+  const client = new DoubaoClient({ session, bridge: true, bridgePolicy: 'fallback' as const, identity: { userId: 'u1' }, bridgeTransport, fetch: async () => { direct++; return risk() } })
   await collect(client.streamWorkChat('first', { model, requestMode: 'chat' }))
   officialUser = 'u2'
-  await assert.rejects(collect(client.streamWorkChat('second', { model, requestMode: 'chat' })), (error: unknown) => error instanceof DoubaoError && error.code === 'RISK_CHALLENGE')
+  await assert.rejects(collect(client.streamWorkChat('second', { model, requestMode: 'chat' })), (error: unknown) => error instanceof DoubaoError && error.code === 'BRIDGE_ACCOUNT_MISMATCH' && error.local)
   assert.equal(streamed, 1, 'the second prompt must never reach the other account')
-  assert.equal(direct, 2)
+  assert.equal(direct, 0)
   assert.ok(checked >= 2)
 })
 
-test('a preferred bridge generation failure before its first byte never replays the request', async () => {
+test('a signed bridge generation failure before its first byte never replays the request', async () => {
   let direct = 0, streamed = 0
   const bridgeTransport: BridgeTransport = {
     available: async () => true, ensure: async () => true,
@@ -38,22 +38,23 @@ test('a preferred bridge generation failure before its first byte never replays 
       yield answer
     },
   }
-  const client = new DoubaoClient({ session, bridge: true, identity: { userId: 'u1' }, bridgeTransport, fetch: async () => { direct++; return risk() } })
-  await collect(client.streamWorkChat('arm bridge preference', { model, requestMode: 'chat' }))
-  await assert.rejects(collect(client.streamWorkChat('must run only once', { model, requestMode: 'chat' })), (error: unknown) => error instanceof DoubaoError && error.code === 'TRANSPORT')
-  assert.equal(direct, 1, 'an ambiguous dispatched bridge failure must not send a direct request')
+  const client = new DoubaoClient({ session, bridge: true, bridgePolicy: 'fallback' as const, identity: { userId: 'u1' }, bridgeTransport, fetch: async () => { direct++; return risk() } })
+  await collect(client.streamWorkChat('first generation', { model, requestMode: 'chat' }))
+  await assert.rejects(collect(client.streamWorkChat('must run only once', { model, requestMode: 'chat' })), (error: unknown) => error instanceof DoubaoError && error.code === 'BRIDGE_TRANSPORT' && error.local)
+  assert.equal(direct, 0, 'an ambiguous dispatched bridge failure must not send a direct request')
   assert.equal(streamed, 2, 'an ambiguous dispatched bridge failure must not start another bridge generation')
 })
 
 test.each(['SSE_ACK', 'STREAM_CHUNK'])('a risk error after %s in the same network chunk never triggers bridge replay', async event => {
-  let streamed = 0
+  let streamed = 0, direct = 0
   const bridgeTransport: BridgeTransport = {
     available: async () => true, ensure: async () => true,
     json: async () => ({ status: 200, text: JSON.stringify({ data: { name: 'Offline', user_id_str: 'u1' } }) }),
-    stream: async function* () { streamed++; yield answer },
+    stream: async function* () { streamed++; yield frame(event, accepted) + frame('STREAM_ERROR', { error_code: 710022004, decision: { type: 'verify' } }) },
   }
   const accepted = event === 'SSE_ACK' ? {} : { block_type: 10000, block_id: 'partial', content: { text_block: { text: 'accepted' } } }
-  const client = new DoubaoClient({ session, bridge: true, identity: { userId: 'u1' }, bridgeTransport, fetch: async () => new Response(frame(event, accepted) + frame('STREAM_ERROR', { error_code: 710022004, decision: { type: 'verify' } }), { headers: { 'content-type': 'text/event-stream' } }) })
+  const client = new DoubaoClient({ session, bridge: true, bridgePolicy: 'fallback' as const, identity: { userId: 'u1' }, bridgeTransport, fetch: async () => { direct++; throw new Error('unsigned generation forbidden') } })
   await assert.rejects(collect(client.streamWorkChat('accepted already', { model, requestMode: 'chat' })), (error: unknown) => error instanceof DoubaoError && error.code === 'RISK_CHALLENGE')
-  assert.equal(streamed, 0)
+  assert.equal(streamed, 1)
+  assert.equal(direct, 0)
 })

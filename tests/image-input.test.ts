@@ -20,7 +20,7 @@ const frame = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.s
 test('vision input uploads actual bytes before sending a chat attachment, without leaking session credentials to storage', async () => {
   const seen: string[] = []
   let sent: any
-  const client = new DoubaoClient({ session, fetch: async (input, init) => {
+  const client = new DoubaoClient({ session, requestForTests: async (input, init) => {
     const url = new URL(String(input)), headers = new Headers(init?.headers)
     const action = url.searchParams.get('Action')
     seen.push(action ?? url.pathname)
@@ -67,7 +67,7 @@ test('vision input uploads actual bytes before sending a chat attachment, withou
 
 test('unsupported models and invalid images are rejected before any upload or model request', async () => {
   let requests = 0
-  const client = new DoubaoClient({ session, fetch: async () => { requests++; throw Error('should not send') } })
+  const client = new DoubaoClient({ session, requestForTests: async () => { requests++; throw Error('should not send') } })
   await assert.rejects(collect(client.streamWorkChat('x', { model: { ...model, images: false }, images: [image] })), (error: unknown) => error instanceof DoubaoError && error.code === 'UNSUPPORTED_IMAGE')
   await assert.rejects(collect(client.streamWorkChat('x', { model, images: [{ ...image, mediaType: 'text/html' }] })), (error: unknown) => error instanceof DoubaoError && error.code === 'INVALID_IMAGE')
   for (const images of [[{ ...image, data: new Uint8Array() }], Array(11).fill(image), [{ ...image, data: new Uint8Array(MAX_INPUT_IMAGE_BYTES + 1) }]]) assert.throws(() => validateWorkImages(images), ImageInputError)
@@ -77,7 +77,7 @@ test('unsupported models and invalid images are rejected before any upload or mo
 test('image upload failures stop before chat and expose only fixed diagnostics', async () => {
   for (const stage of ['prepare', 'apply', 'binary', 'commit']) {
     let chatRequests = 0
-    const client = new DoubaoClient({ session, fetch: async (input, init) => {
+    const client = new DoubaoClient({ session, requestForTests: async (input, init) => {
       const url = new URL(String(input)), action = url.searchParams.get('Action')
       const current = url.pathname === '/alice/resource/prepare_upload' ? 'prepare' : action === 'ApplyImageUpload' ? 'apply' : action === 'CommitImageUpload' ? 'commit' : url.pathname.startsWith('/upload/v1/') ? 'binary' : 'chat'
       if (current === 'chat') { chatRequests++; throw Error('chat should not be sent') }
@@ -98,7 +98,7 @@ test('storage address validation prevents external or insecure upload redirects'
 })
 
 test('signed upload transport failures cannot expose temporary credentials in diagnostics', async () => {
-  const client = new DoubaoClient({ session, fetch: async input => {
+  const client = new DoubaoClient({ session, requestForTests: async input => {
     if (new URL(String(input)).pathname === '/alice/resource/prepare_upload') return Response.json(prepared)
     throw Error('temporary-secret temporary-token image-private-session')
   } })
@@ -109,7 +109,7 @@ test('signed upload transport failures cannot expose temporary credentials in di
 test('cancelling an image upload aborts binary transfer and prevents committing or chatting', async () => {
   const controller = new AbortController()
   const seen: string[] = []
-  const client = new DoubaoClient({ session, fetch: async (input, init) => {
+  const client = new DoubaoClient({ session, requestForTests: async (input, init) => {
     const url = new URL(String(input)), action = url.searchParams.get('Action')
     seen.push(action ?? url.pathname)
     if (url.pathname === '/alice/resource/prepare_upload') return Response.json(prepared)
@@ -151,10 +151,10 @@ test('all image upload stages share the account HTTP bucket with other clients w
       if (stage === PATHS.chat) return new Response(frame('STREAM_CHUNK', { block_type: 10000, block_id: 'reply', content: { text_block: { text: 'image reply' } } }) + frame('SSE_REPLY_END', { end_type: 3 }))
       return uploadResponse(stage)
     }
-    const client = new DoubaoClient({ session, accountId, fetch: fetcher })
+    const client = new DoubaoClient({ session, accountId, requestForTests: fetcher })
     const generated = collect(client.streamWorkChat('describe', { model, requestMode: 'chat', images: [image] }))
     await vi.advanceTimersByTimeAsync(0)
-    const identity = new DoubaoClient({ session, accountId, fetch: fetcher }).getIdentity()
+    const identity = new DoubaoClient({ session, accountId, requestForTests: fetcher }).getIdentity()
     await vi.advanceTimersByTimeAsync(5000)
     await Promise.all([generated, identity])
     assert.deepEqual(starts, [
@@ -184,12 +184,12 @@ test.each(uploadRefusalStages)('%s 429 headers reject queued HTTP calls and gene
       assert.notEqual(stage, PATHS.chat, 'an upload refusal must never dispatch a model request')
       return uploadResponse(stage)
     }
-    const client = new DoubaoClient({ session, accountId, fetch: fetcher })
+    const client = new DoubaoClient({ session, accountId, requestForTests: fetcher })
     const run = () => collect(client.streamWorkChat('describe', { model, requestMode: 'chat', images: [image] }))
     const first = assert.rejects(run(), error => error instanceof DoubaoError && error.code === 'IMAGE_UPLOAD_FAILED' && error.status === 429 && error.retryAfterMs === 10000)
     await vi.advanceTimersByTimeAsync(rejectedAt)
     assert.equal(starts.at(-1), rejectedStage)
-    const queuedHttp = assert.rejects(new DoubaoClient({ session, accountId, fetch: fetcher }).getIdentity(), { code: 'REQUEST_COOLDOWN', retryAfterMs: 10000 })
+    const queuedHttp = assert.rejects(new DoubaoClient({ session, accountId, requestForTests: fetcher }).getIdentity(), { code: 'REQUEST_COOLDOWN', retryAfterMs: 10000 })
     const queuedGeneration = assert.rejects(Promise.resolve(acquireAccountGeneration(accountId)), { code: 'REQUEST_COOLDOWN', retryAfterMs: 10000 })
     respond(new Response(new ReadableStream<Uint8Array>({ cancel() { cancelled = true } }), { status: 429 }))
     await Promise.all([first, queuedHttp, queuedGeneration])
@@ -203,7 +203,7 @@ test.each(uploadRefusalStages)('%s 429 headers reject queued HTTP calls and gene
       const failed = assert.rejects(run(), error => error instanceof DoubaoError && error.status === 429 && error.retryAfterMs === delay)
       await vi.advanceTimersByTimeAsync(rejectedAt)
       await failed
-      await assert.rejects(new DoubaoClient({ session, accountId, fetch: fetcher }).getIdentity(), { code: 'REQUEST_COOLDOWN', retryAfterMs: delay })
+      await assert.rejects(new DoubaoClient({ session, accountId, requestForTests: fetcher }).getIdentity(), { code: 'REQUEST_COOLDOWN', retryAfterMs: delay })
       count = starts.length
       await vi.advanceTimersByTimeAsync(delay)
       assert.equal(starts.length, count)
@@ -218,7 +218,7 @@ test.each(uploadRefusalStages)('a late %s 429 cannot cool a renewed login', asyn
   let respond!: (response: Response) => void, oldSignal: AbortSignal | undefined, cancelled = false
   const response = new Promise<Response>(resolve => { respond = resolve })
   try {
-    const old = new DoubaoClient({ session, accountId, fetch: async (input, init) => {
+    const old = new DoubaoClient({ session, accountId, requestForTests: async (input, init) => {
       const stage = uploadStage(new URL(String(input)))
       if (stage === rejectedStage) { oldSignal = init?.signal ?? undefined; return response }
       return uploadResponse(stage)
@@ -233,7 +233,7 @@ test.each(uploadRefusalStages)('a late %s 429 cannot cool a renewed login', asyn
     assert.equal(cancelled, true)
     assert.doesNotThrow(() => getAccountScheduler(accountId).assertAvailable())
     let freshRequests = 0
-    const fresh = new DoubaoClient({ session: { ...session, cookie: 'sessionid=renewed-image-session' }, accountId, fetch: async () => {
+    const fresh = new DoubaoClient({ session: { ...session, cookie: 'sessionid=renewed-image-session' }, accountId, requestForTests: async () => {
       freshRequests++
       return Response.json({ code: 0, data: { user_id_str: 'image-user', name: 'Image user' } })
     } }).getIdentity()
@@ -248,7 +248,7 @@ test.each(['cancel', 'timeout'] as const)('%s during image-upload admission prev
   vi.useFakeTimers()
   const accountId = randomUUID(), controller = new AbortController(), starts: string[] = []
   try {
-    const client = new DoubaoClient({ session, accountId, timeoutMs: mode === 'timeout' ? 500 : 5000, fetch: async input => {
+    const client = new DoubaoClient({ session, accountId, timeoutMs: mode === 'timeout' ? 500 : 5000, requestForTests: async input => {
       const stage = uploadStage(new URL(String(input)))
       starts.push(stage)
       return uploadResponse(stage)

@@ -105,7 +105,7 @@ test('imports reject unverified identities without creating state or trusting fi
 })
 
 test('numeric upstream user IDs merge imported sessions and survive later account checks', async t => {
-  const { store, service } = fixture(t, account => new DoubaoClient({ session: account.session, fetch: async () => Response.json({ code: 0, data: { name: '在线昵称', user_id: 123 } }) }).getIdentity())
+  const { store, service } = fixture(t, account => new DoubaoClient({ session: account.session, requestForTests: async () => Response.json({ code: 0, data: { name: '在线昵称', user_id: 123 } }) }).getIdentity())
   const existing = store.saveSession(session('old'), { userId: '123' }, '已有账号', 'browser')
   const result = await service.dispatch('POST', '/accounts/import-file', { backup: backup(['renewed']) }) as unknown as ImportReply
   assert.deepEqual([result.added, result.updated, result.failed], [0, 1, 0])

@@ -1,15 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import { DockStore } from './store.js'
 import { createAccountPool } from './account-pool.js'
-import { BrowserLoginManager, AuthError, type BrowserLoginOptions } from './auth.js'
+import { BrowserLoginManager, AuthError, verifySessionInBrowser, type BrowserLoginOptions } from './auth.js'
 import { CheckinRequestError, DoubaoClient, DoubaoError, WorkCooldownError, WorkRequestError, WorkRiskDiagnosticError, WorkTimeoutError, formatWorkRequestError, formatWorkRiskDiagnostics, formatWorkTimeoutError, type DoubaoClientOptions } from './doubao/client.js'
 import { checkinWithBrowser, getCheckinStatusWithBrowser } from './doubao/browser-checkin.js'
 import { resumeAccountScheduler, retireAccountScheduler } from './doubao/request-scheduler.js'
 import { acquireAccountGeneration } from './doubao/generation-queue.js'
 import { ACCOUNT_BACKUP_FORMAT, ACCOUNT_IMPORT_MAX_BYTES, InputError, object, text, validateAccountBackup, validateModels } from './validation.js'
 import { DEFAULT_CONTEXT_WINDOW } from './model-context.js'
+import { requiresSubscription } from './model-access.js'
 import type { Account, AccountBackup, ActivityItem, ActivityMetadata, CheckinCheck, CheckinStatus, Health, ModelConfig, QuotaSummary, SessionIdentity, VerifiedAccountImport } from './types.js'
-export const VERSION='0.5.1'
+export const VERSION='0.6.0'
 export const ROUTE_PREFIX='/plugins/dsh-doubao-dock'
 export const CHECKIN_TIMEZONE='Asia/Shanghai'
 export const ACCOUNT_CHECK_INTERVAL_MS=24*60*60*1000
@@ -27,12 +28,20 @@ type AccountImportResult={index:number;label:string;ok:true}|{index:number;label
 type ProjectBinding={projectId:string;projectName?:string}
 type ProjectPending={accountId:string;session:string;controller:AbortController;waiters:number;promise:Promise<ProjectBinding|undefined>}
 export class HttpError extends Error {constructor(readonly status:number,message:string,readonly code='REQUEST_FAILED'){super(message)}}
+const BRIDGE_PUBLIC_ERRORS:Record<string,{status:number;message:string}>={
+  BRIDGE_DISABLED:{status:409,message:'签名桥已关闭，已停止全部豆包账号请求。请启用签名桥后重试，本轮未发送直连请求。'},
+  BRIDGE_UNAVAILABLE:{status:503,message:'豆包签名桥不可用，请打开启用调试端口的官方客户端后重试。本轮未发送直连请求。'},
+  BRIDGE_ACCOUNT_MISMATCH:{status:409,message:'官方客户端与插件所选账号不一致，请在官方客户端切换到所选账号后重试。本轮未发送业务请求或直连请求。'},
+  BRIDGE_IDENTITY_UNCONFIRMED:{status:409,message:'无法核验官方客户端与所选账号的身份，请检查登录状态；缺少用户身份时请重新浏览器登录。本轮未发送业务请求或直连请求。'},
+  BRIDGE_TRANSPORT:{status:502,message:'豆包签名请求连接失败，请检查官方客户端后重试。本轮未回退直连。'},
+}
 export function publicError(error:unknown):{status:number;error:string;code:string}{
   if(error instanceof InputError||error instanceof HttpError||error instanceof AuthError)return{status:error.status,error:error.message,code:error.code}
   if(error instanceof WorkRequestError)return{status:error.status??400,error:formatWorkRequestError(error),code:error.code}
   if(error instanceof WorkRiskDiagnosticError)return{status:error.status??429,error:`${error.message} ${formatWorkRiskDiagnostics(error)}`,code:error.code}
   if(error instanceof WorkTimeoutError)return{status:504,error:formatWorkTimeoutError(error),code:'TIMEOUT'}
   if(error instanceof WorkCooldownError)return{status:429,error:new WorkCooldownError(error.retryAfterMs??120000).message,code:'REQUEST_COOLDOWN'}
+  if(error instanceof DoubaoError&&Object.hasOwn(BRIDGE_PUBLIC_ERRORS,error.code)){const safe=BRIDGE_PUBLIC_ERRORS[error.code];return{status:safe.status,error:safe.message,code:error.code}}
   if(error instanceof DoubaoError&&['BRIDGE_RESTART_REQUIRED','BRIDGE_QUIT_FAILED'].includes(error.code))return{status:409,error:error.message,code:error.code}
   const e=error as {status?:number;code?:string|number;name?:string}
   if(e?.code==='REQUEST_COOLDOWN')return{status:429,error:'该账号请求正在冷却，请稍后手动再试；本轮未发送或重放模型请求。',code:'REQUEST_COOLDOWN'}
@@ -63,7 +72,7 @@ export interface ServiceOptions {
   store?:DockStore
   onModelsUpdated?:()=>void
   createClient?:(account:Account)=>DoubaoClient
-  /** Production transport options; tests leave this unset so no desktop identity or client bridge is touched. */
+  /** Shared strict transport options for every account API. Offline tests inject createClient. */
   clientOptions?:Partial<DoubaoClientOptions>
   createLogin?:(options:BrowserLoginOptions)=>BrowserLoginManager
   preview?:boolean
@@ -91,6 +100,7 @@ export class DockService {
   private readonly projectPending=new Map<string,ProjectPending>()
   private sessionSource:Account['source']='browser'
   private accountImportPending=false
+  private accountImportController:AbortController|undefined
   private readonly accountCheckPending=new Map<string,{session:string;operation:Promise<Health>;controller:AbortController}>()
   private readonly accountAuthFailures=new Map<string,number>()
   private readonly checkinPending=new Map<string,{session:string;operation:Promise<CheckinStatus>;controller:AbortController;source:'manual'|'auto'}>()
@@ -160,7 +170,11 @@ export class DockService {
           if(!this.isAccountCurrent(account))return undefined
           this.projectCache.set(key,{accountId:account.id,session,projectId:project.projectId,at:Date.now()})
           return{projectId:project.projectId,projectName:name}
-        }catch{entry.controller.signal.throwIfAborted();return undefined}
+        }catch(error){
+          entry.controller.signal.throwIfAborted()
+          if(error instanceof DoubaoError&&(error.code.startsWith('BRIDGE_')||['RISK_CHALLENGE','REQUEST_RESTRICTED','REQUEST_RATE_LIMITED','REQUEST_COOLDOWN','ACCOUNT_CHANGED','AUTH'].includes(error.code)))throw error
+          return undefined
+        }
       })().finally(()=>{if(this.projectPending.get(key)===entry)this.projectPending.delete(key)})
       this.projectPending.set(key,entry)
       pending=entry
@@ -194,7 +208,7 @@ export class DockService {
   }
   isAccountCurrent=(account:Account):boolean=>!this.disposed&&this.sameSession(account)
   bindAccountPool=(signal?:AbortSignal)=>this.accountPool.bind(signal)
-  private client(account:Account):DoubaoClient{return this.options.createClient?.(account)??new DoubaoClient({session:account.session,accountId:account.id,identity:account.identity,...this.options.clientOptions})}
+  private client(account:Account):DoubaoClient{return this.options.createClient?.(account)??new DoubaoClient({...this.options.clientOptions,session:account.session,accountId:account.id,identity:account.identity})}
   private requireAccount():Account{const account=this.getAccount();if(!account)throw new HttpError(400,'请先登录豆包工作账号。','NO_ACCOUNT');return account}
   private record(action:string,status:'success'|'error',metadata:ActivityMetadata={}){if(this.disposed)return;try{this.store.activity(action,status,{outcome:status,...metadata})}catch{/* Never replace a completed operation with a logging failure. */}}
   private accountActivity(account:Pick<Account,'id'|'label'>|undefined):ActivityMetadata{return account?{accountId:account.id,accountLabel:account.label}:{}}
@@ -242,16 +256,23 @@ export class DockService {
     this.assertLoginIdle()
     const backup=validateAccountBackup(value)
     this.accountImportPending=true
+    const controller=new AbortController()
+    this.accountImportController=controller
+    const browserVerification=!this.options.createClient
     try{
       const results:AccountImportResult[]=new Array(backup.accounts.length),verified:Array<VerifiedAccountImport|undefined>=new Array(backup.accounts.length)
       let cursor=0
-      const workers=Array.from({length:Math.min(4,backup.accounts.length)},async()=>{
+      const workers=Array.from({length:Math.min(browserVerification?1:4,backup.accounts.length)},async()=>{
         while(!this.disposed){
           const index=cursor++;if(index>=backup.accounts.length)return
           const entry=backup.accounts[index]
           try{
             const account:Account={id:randomUUID(),label:entry.label,session:entry.session,source:'manual',createdAt:new Date().toISOString()}
-            const identity=await this.client(account).getIdentity()
+            // Backup files deliberately contain no trusted identity. Verify their
+            // own cookies in an owned browser; never label them as the desktop user.
+            const identity=browserVerification
+              ?await verifySessionInBrowser(entry.session,{directory:this.store.directory,signal:controller.signal})
+              :await this.client(account).getIdentity()
             if(this.disposed)return
             const userId=typeof identity?.userId==='string'?identity.userId.trim():''
             if(!userId||userId.length>200||/[\u0000-\u001f]/.test(userId))throw new HttpError(400,'无法验证该会话的稳定用户身份，请重新登录后再导出。','IDENTITY_UNCONFIRMED')
@@ -271,19 +292,20 @@ export class DockService {
       const importedIds=new Set(verified.flatMap(entry=>entry?[entry.identity.userId]:[]))
       for(const account of this.store.snapshot('accounts').accounts)if(importedIds.has(account.identity?.userId??''))this.checkAddedAccount(account)
       return{...this.state(),added:committed.added,updated:committed.updated,failed:results.filter(result=>!result.ok).length,results}
-    }finally{this.accountImportPending=false}
+    }finally{this.accountImportPending=false;if(this.accountImportController===controller)this.accountImportController=undefined}
   }
-  async dispose(){this.disposed=true;this.clearProjectResolution();clearInterval(this.checkinTimer);for(const pending of this.checkinPending.values())pending.controller.abort();for(const pending of this.accountCheckPending.values())pending.controller.abort();await this.login.cancel()}
+  async dispose(){this.disposed=true;this.accountImportController?.abort();this.clearProjectResolution();clearInterval(this.checkinTimer);for(const pending of this.checkinPending.values())pending.controller.abort();for(const pending of this.accountCheckPending.values())pending.controller.abort();await this.login.cancel()}
   private async refreshModels(){
     const account=this.requireAccount(),rows=await this.client(account).listModels()
     const current=this.getAccount();if(this.disposed||current?.id!==account.id||!this.sameSession(account))throw new HttpError(409,'账号已切换或会话已更新，请重新刷新当前账号的模型。','ACCOUNT_CHANGED')
     const previous=this.getModels(),hadModels=previous.length>0
-    const models=rows.map(row=>{const old=previous.find(m=>m.id!=='image-gen'&&m.modelItemKey===row.modelItemKey);return{...row,enabled:old?.enabled??(!hadModels&&row.mode==='work'),contextWindow:old?.contextWindow??row.contextWindow,maxTokens:old?.maxTokens??row.maxTokens,images:old?.images??row.images,tools:old?.tools??row.tools,thinking:old?.thinking??row.thinking,...(old?.defaultReasoningEffort&&row.reasoningLevels?.some(level=>level.id===old.defaultReasoningEffort)?{defaultReasoningEffort:old.defaultReasoningEffort}:{})}})
+    const models=rows.map(row=>{const old=previous.find(m=>m.id!=='image-gen'&&m.modelItemKey===row.modelItemKey);return{...row,enabled:old?.enabled??(!hadModels&&row.mode==='work'&&!requiresSubscription(row)),contextWindow:old?.contextWindow??row.contextWindow,maxTokens:old?.maxTokens??row.maxTokens,images:old?.images??row.images,tools:old?.tools??row.tools,thinking:old?.thinking??row.thinking,...(old?.defaultReasoningEffort&&row.reasoningLevels?.some(level=>level.id===old.defaultReasoningEffort)?{defaultReasoningEffort:old.defaultReasoningEffort}:{})}})
     const validated=validateModels(models)
     if(!validated.length)throw new HttpError(502,'豆包未返回可用的工作模型目录，请稍后刷新，或在豆包官方页面确认账号是否可使用工作模式。','EMPTY_CATALOG')
     const oldImage=previous.find(m=>m.id==='image-gen')
-    const carrier=validated.find(m=>m.enabled&&/^\d+$/.test(m.modelItemKey))??validated[0]
-    const imageModel:ModelConfig={id:'image-gen',modelItemKey:carrier.modelItemKey,name:'豆包 生图（Seedream）',badge:'生图',mode:'work',source:'fallback',enabled:oldImage?.enabled??true,contextWindow:oldImage?.contextWindow??DEFAULT_CONTEXT_WINDOW,maxTokens:oldImage?.maxTokens??8192,images:false,reasoning:false,tools:false,thinking:'disabled'}
+    const nonSubscription=validated.filter(m=>!requiresSubscription(m))
+    const carrier=nonSubscription.find(m=>m.enabled&&/^\d+$/.test(m.modelItemKey))??nonSubscription[0]??validated[0]
+    const imageModel:ModelConfig={id:'image-gen',modelItemKey:carrier.modelItemKey,name:'豆包 生图（Seedream）',badge:'生图',mode:'work',source:'fallback',enabled:oldImage?.enabled??!requiresSubscription(carrier),contextWindow:oldImage?.contextWindow??DEFAULT_CONTEXT_WINDOW,maxTokens:oldImage?.maxTokens??8192,images:false,reasoning:false,tools:false,thinking:'disabled',...(requiresSubscription(carrier)?{subscriptionRequired:true}:{})}
     const catalog=[...validated.filter(m=>m.id!=='image-gen'),imageModel]
     this.store.mutate(d=>{d.models=catalog});this.record('models.discover','success',{category:'model',source:'manual',...this.accountActivity(account),detail:'已同步 '+catalog.length+' 个工作模型。'});this.notify()
     return{ok:true,count:catalog.length,added:catalog.filter(m=>!previous.some(p=>p.id===m.id)).length}

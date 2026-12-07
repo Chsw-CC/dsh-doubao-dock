@@ -26,7 +26,7 @@ const pendingUntilAbort = (signal: AbortSignal | null | undefined, onAbort: () =
 test('identity lookups preserve string user IDs and normalize safe numeric account IDs', async () => {
   for (const field of ['user_id_str', 'user_id', 'uid']) {
     for (const id of ['12345678901234567890', '000123', 'user-'.repeat(30), 0, 123, Number.MAX_SAFE_INTEGER]) {
-      const client = new DoubaoClient({ session, fetch: async () => Response.json({ code: 0, data: { name: '测试账号', [field]: id } }) })
+      const client = new DoubaoClient({ session, requestForTests: async () => Response.json({ code: 0, data: { name: '测试账号', [field]: id } }) })
       assert.deepEqual(await client.getIdentity(), { nickname: '测试账号', userId: String(id) })
     }
   }
@@ -35,7 +35,7 @@ test('identity lookups preserve string user IDs and normalize safe numeric accou
 test('identity lookups never use fractional or unsafe numbers as stable user IDs', async () => {
   for (const field of ['user_id_str', 'user_id', 'uid']) {
     for (const id of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
-      const client = new DoubaoClient({ session, fetch: async () => Response.json({ code: 0, data: { name: '测试账号', [field]: id } }) })
+      const client = new DoubaoClient({ session, requestForTests: async () => Response.json({ code: 0, data: { name: '测试账号', [field]: id } }) })
       assert.deepEqual(await client.getIdentity(), { nickname: '测试账号' })
     }
   }
@@ -44,7 +44,7 @@ test('identity lookups never use fractional or unsafe numbers as stable user IDs
 test('check-in discovers the account daily task, claims its confirmed scene and verifies today again', async () => {
   const seen: Array<{ path: string; body: unknown }> = []
   let reads = 0
-  const client = new DoubaoClient({ session: checkinSession, fetch: async (url, init) => {
+  const client = new DoubaoClient({ session: checkinSession, requestForTests: async (url, init) => {
     const endpoint = new URL(String(url))
     assert.equal(endpoint.origin, 'https://www.doubao.com')
     assert.equal(endpoint.searchParams.get('runtime_version'), 'own-runtime')
@@ -65,32 +65,32 @@ test('check-in discovers the account daily task, claims its confirmed scene and 
 test('check-in accepts its endpoints business success codes 0 and 200 without loosening task confirmation', async () => {
   for (const code of [200, '200', 0, '0']) {
     let reads = 0
-    const client = new DoubaoClient({ session: checkinSession, fetch: async url => {
+    const client = new DoubaoClient({ session: checkinSession, requestForTests: async url => {
       if (path(url) === PATHS.campaign) return Response.json({ ...record(checkinDetail(reads++ > 0)), code })
       return Response.json({ code, data: { checked_in: true, reward_status: 3, reward_amount: 200 } })
     } })
     assert.deepEqual(await client.checkin(), { status: 'success', reward: 200 })
     assert.equal(reads, 2)
   }
-  const unconfirmed = new DoubaoClient({ session: checkinSession, fetch: async () => Response.json({ code: 200, data: {} }) })
+  const unconfirmed = new DoubaoClient({ session: checkinSession, requestForTests: async () => Response.json({ code: 200, data: {} }) })
   await assert.rejects(unconfirmed.checkin(), (error: unknown) => error instanceof CheckinRequestError && error.code === 'INVALID_RESPONSE' && error.phase === 'activity')
-  const nonCampaign = new DoubaoClient({ session, fetch: async () => Response.json({ code: 200, data: { user_id_str: '1' } }) })
+  const nonCampaign = new DoubaoClient({ session, requestForTests: async () => Response.json({ code: 200, data: { user_id_str: '1' } }) })
   await assert.rejects(nonCampaign.getIdentity(), (error: unknown) => error instanceof DoubaoError && error.code === 'UPSTREAM_ERROR' && error.upstreamCode === 200)
 })
 
 test('check-in failures retain only fixed request phases and HTTP status for safe diagnostics', async () => {
   for (const phase of ['activity', 'claim', 'verification'] as const) {
     let reads = 0
-    const client = new DoubaoClient({ session: checkinSession, fetch: async url => {
+    const client = new DoubaoClient({ session: checkinSession, requestForTests: async url => {
       const current = path(url) === PATHS.checkin ? 'claim' : reads++ === 0 ? 'activity' : 'verification'
       if (current === phase) return new Response('private-session private-ms-token must not be returned', { status: 404 })
       return Response.json(current === 'claim' ? { code: 0, data: { checked_in: true } } : checkinDetail(false))
     } })
     await assert.rejects(client.checkin(), (error: unknown) => error instanceof CheckinRequestError && error.phase === phase && error.httpStatus === 404 && !error.message.includes('private-session'))
   }
-  const invalidJson = new DoubaoClient({ session: checkinSession, fetch: async () => new Response('<html>private-session</html>') })
+  const invalidJson = new DoubaoClient({ session: checkinSession, requestForTests: async () => new Response('<html>private-session</html>') })
   await assert.rejects(invalidJson.checkin(), (error: unknown) => error instanceof CheckinRequestError && error.phase === 'activity' && error.httpStatus === 200 && error.code === 'INVALID_RESPONSE' && !error.message.includes('private-session'))
-  const rejected = new DoubaoClient({ session: checkinSession, fetch: async () => Response.json({ code: 710010202, msg: 'private-session user-specific upstream text' }) })
+  const rejected = new DoubaoClient({ session: checkinSession, requestForTests: async () => Response.json({ code: 710010202, msg: 'private-session user-specific upstream text' }) })
   await assert.rejects(rejected.checkin(), (error: unknown) => error instanceof CheckinRequestError && error.httpStatus === 200 && error.upstreamCode === 710010202)
 })
 
@@ -99,7 +99,7 @@ test('aborting a pending check-in detail prevents claims and verification, inclu
     const controller = new AbortController(), seen: string[] = []
     let finish: ((response: Response) => void) | undefined
     let requestSignal: AbortSignal | null | undefined
-    const client = new DoubaoClient({ session: checkinSession, fetch: async (url, init) => {
+    const client = new DoubaoClient({ session: checkinSession, requestForTests: async (url, init) => {
       seen.push(path(url)); requestSignal = init?.signal
       // Deliberately return a late reply even after cancellation to exercise the boundary.
       return new Promise<Response>(resolve => { finish = resolve })
@@ -116,7 +116,7 @@ test('aborting a pending check-in detail prevents claims and verification, inclu
   let requests = 0
   const controller = new AbortController()
   controller.abort()
-  const client = new DoubaoClient({ session: checkinSession, fetch: async () => { requests++; return Response.json(checkinDetail(false)) } })
+  const client = new DoubaoClient({ session: checkinSession, requestForTests: async () => { requests++; return Response.json(checkinDetail(false)) } })
   await assert.rejects(client.checkin(controller.signal), { name: 'AbortError' })
   assert.equal(requests, 0, 'an already-aborted operation must not access the network')
 })
@@ -127,7 +127,7 @@ test('already checked-in and accounts without the task make no claim requests', 
     [{ code: 0, data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [{ task_kind: 'chat_activity' }] } }, { status: 'unavailable', message: '豆包当前未向该账号提供每日签到活动。' }],
   ] as const) {
     const seen: string[] = []
-    const client = new DoubaoClient({ session: checkinSession, fetch: async url => { seen.push(path(url)); return Response.json(payload) } })
+    const client = new DoubaoClient({ session: checkinSession, requestForTests: async url => { seen.push(path(url)); return Response.json(payload) } })
     assert.deepEqual(await client.checkin(), expected)
     assert.deepEqual(seen, [PATHS.campaign])
   }
@@ -135,7 +135,7 @@ test('already checked-in and accounts without the task make no claim requests', 
 
 test('incomplete or reduced campaign reads never imply eligibility or no available check-in', async () => {
   let requests = 0
-  const missing = new DoubaoClient({ session: { ...session, query: undefined }, fetch: async () => { requests++; return Response.json({}) } })
+  const missing = new DoubaoClient({ session: { ...session, query: undefined }, requestForTests: async () => { requests++; return Response.json({}) } })
   await assert.rejects(missing.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === 'IDENTITY_INCOMPLETE')
   assert.equal(requests, 0)
   for (const [payload, expectedCode] of [
@@ -145,7 +145,7 @@ test('incomplete or reduced campaign reads never imply eligibility or no availab
     [{ code: 0, data: { campaign_code: DAILY_CHECKIN_GROUP, tasks: [{ campaign_code: 'daily_signin', daily_checkin: {} }] } }, 'INVALID_RESPONSE'],
   ] as const) {
     const seen: string[] = []
-    const client = new DoubaoClient({ session, fetch: async url => { seen.push(path(url)); return Response.json(payload) } })
+    const client = new DoubaoClient({ session, requestForTests: async url => { seen.push(path(url)); return Response.json(payload) } })
     await assert.rejects(client.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === expectedCode)
     assert.deepEqual(seen, [PATHS.campaign])
   }
@@ -161,31 +161,31 @@ test('idempotent claims are already done and malformed, unrewarded or unconfirme
     [{ checked_in: true, reward_status: 3 }, false, 'error'],
   ] as const) {
     let reads = 0
-    const client = new DoubaoClient({ session: checkinSession, fetch: async url => Response.json(path(url) === PATHS.campaign ? checkinDetail(reads++ > 0 && confirmed) : { code: 0, data }) })
+    const client = new DoubaoClient({ session: checkinSession, requestForTests: async url => Response.json(path(url) === PATHS.campaign ? checkinDetail(reads++ > 0 && confirmed) : { code: 0, data }) })
     if (expected === 'error') await assert.rejects(client.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === 'CHECKIN_UNCONFIRMED')
     else assert.equal((await client.checkin()).status, expected)
   }
-  const client = new DoubaoClient({ session: checkinSession, fetch: async () => Response.json(checkinDetail(true, { reward_status: 4 })) })
+  const client = new DoubaoClient({ session: checkinSession, requestForTests: async () => Response.json(checkinDetail(true, { reward_status: 4 })) })
   await assert.rejects(client.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === 'CHECKIN_REWARD_FAILED')
 })
 
 test('check-in authentication, risk challenges and transport errors preserve safe failure handling', async () => {
   for (const code of [710012001, 710022004]) {
     let requests = 0
-    const client = new DoubaoClient({ session: checkinSession, fetch: async () => { requests++; return Response.json({ code, msg: 'private-session private-ms-token' }) } })
+    const client = new DoubaoClient({ session: checkinSession, requestForTests: async () => { requests++; return Response.json({ code, msg: 'private-session private-ms-token' }) } })
     await assert.rejects(client.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === (code === 710012001 ? 'AUTH' : 'REQUEST_RESTRICTED') && !error.message.includes('private-session') && !error.message.includes('private-ms-token'))
     if (code === 710022004) {
       await assert.rejects(client.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === 'REQUEST_RESTRICTED')
       assert.equal(requests, 1)
     }
   }
-  const broken = new DoubaoClient({ session: checkinSession, fetch: async () => { throw new Error('network private-session private-ms-token') } })
+  const broken = new DoubaoClient({ session: checkinSession, requestForTests: async () => { throw new Error('network private-session private-ms-token') } })
   await assert.rejects(broken.checkin(), (error: unknown) => error instanceof DoubaoError && error.code === 'TRANSPORT' && !error.message.includes('private-session') && !error.message.includes('private-ms-token'))
 })
 
 test('cookie and captured identity go only to fixed official origin; redirects are refused', async () => {
   const seen: string[] = []
-  const client = new DoubaoClient({ session, fetch: async (url, init) => {
+  const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
     const endpoint = new URL(String(url)); seen.push(endpoint.origin)
     const headers = new Headers(init?.headers)
     assert.equal(endpoint.origin, 'https://www.doubao.com')
@@ -203,14 +203,14 @@ test('cookie and captured identity go only to fixed official origin; redirects a
 
 test('work calls require the signed-in browser device identity before any network request', async () => {
   let count = 0
-  const client = new DoubaoClient({ session: { ...session, query: undefined }, fetch: async () => { count++; return new Response('') } })
+  const client = new DoubaoClient({ session: { ...session, query: undefined }, requestForTests: async () => { count++; return new Response('') } })
   await assert.rejects(collect(client.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'IDENTITY_INCOMPLETE')
   assert.equal(count, 0)
 })
 
 test('work request does not reject prompts at the former fixed byte threshold', async () => {
   let chatRequests = 0
-  const client = new DoubaoClient({ session, fetch: async url => {
+  const client = new DoubaoClient({ session, requestForTests: async url => {
     if (path(url) === PATHS.ack) return finishedAck()
     chatRequests++
     return new Response(frame('STREAM_CHUNK', textBlock('OK')) + end)
@@ -221,7 +221,7 @@ test('work request does not reject prompts at the former fixed byte threshold', 
 })
 
 test('upstream request-size rejection reports prompt bytes and declared tool count', async () => {
-  const client = new DoubaoClient({ session, fetch: async () => new Response('too large', { status: 413 }) })
+  const client = new DoubaoClient({ session, requestForTests: async () => new Response('too large', { status: 413 }) })
   await assert.rejects(collect(client.streamWorkChat('中文', {
     model,
     declaredTools: [
@@ -243,7 +243,7 @@ test.each(['a', '中', '😀'])('invalid-parameter rejection uses the exact UTF-
     const unitBytes = Buffer.byteLength(character, 'utf8')
     const prompt = character.repeat(Math.floor(bytes / unitBytes)) + 'a'.repeat(bytes % unitBytes)
     let requests = 0
-    const client = new DoubaoClient({ session, fetch: async (url, init) => {
+    const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
       if (path(url).endsWith('/ack')) return finishedAck()
       requests++
       const body = JSON.parse(String(init?.body))
@@ -267,7 +267,7 @@ test.each(['a', '中', '😀'])('invalid-parameter rejection uses the exact UTF-
 })
 
 test('small invalid-parameter failures keep actionable diagnostics without claiming a size overflow', async () => {
-  const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
+  const client = new DoubaoClient({ session, requestForTests: async url => path(url).endsWith('/ack') ? finishedAck()
     : new Response(frame('STREAM_ERROR', { error_code: 710020202, error_msg: 'common invalid param; PRIVATE_UPSTREAM_DETAIL' })) })
   await assert.rejects(collect(client.streamWorkChat('短会话', { model })), (error: unknown) => {
     assert.ok(error instanceof WorkRequestError)
@@ -283,7 +283,7 @@ test('small invalid-parameter failures keep actionable diagnostics without claim
 test.each([
   [710012001, 'AUTH'], [710022004, 'REQUEST_RESTRICTED'], [710010702, 'TASK_RUNTIME_UNAVAILABLE'], [999999, 'UPSTREAM_ERROR'],
 ] as const)('oversized prompts preserve unrelated failure %i as %s', async (code, expected) => {
-  const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
+  const client = new DoubaoClient({ session, requestForTests: async url => path(url).endsWith('/ack') ? finishedAck()
     : new Response(frame('STREAM_ERROR', { error_code: code, error_msg: 'unrelated failure' })) })
   await assert.rejects(collect(client.streamWorkChat('a'.repeat(DOUBAO_PROMPT_MAX_BYTES + 1), { model })), (error: unknown) => {
     assert.ok(error instanceof DoubaoError)
@@ -299,7 +299,7 @@ test.each([
   ['当前账号积分不足', 'QUOTA_EXHAUSTED'],
   ['account rate limit exceeded', 'ACCOUNT_RATE_LIMITED'],
 ])('explicit rejection "%s" keeps priority over an oversized invalid-parameter envelope', async (message, expected) => {
-  const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
+  const client = new DoubaoClient({ session, requestForTests: async url => path(url).endsWith('/ack') ? finishedAck()
     : new Response(frame('STREAM_ERROR', { error_code: 710020202, error_msg: message })) })
   await assert.rejects(collect(client.streamWorkChat('a'.repeat(DOUBAO_PROMPT_MAX_BYTES + 1), { model })), (error: unknown) => {
     assert.ok(error instanceof DoubaoError)
@@ -332,7 +332,7 @@ test('initial notify text, incremental answer, public reasoning and final split 
     end.slice(0, -3), end.slice(-3),
   ]
   const raw = new TextEncoder().encode(chunks.join(''))
-  const client = new DoubaoClient({ session, fetch: async url => path(url) === '/alice/office/tool_local/msg/ack' ? finishedAck() : new Response(new ReadableStream({
+  const client = new DoubaoClient({ session, requestForTests: async url => path(url) === '/alice/office/tool_local/msg/ack' ? finishedAck() : new Response(new ReadableStream({
     start(controller) { for (let index = 0; index < raw.length; index += 2) controller.enqueue(raw.slice(index, index + 2)); controller.close() },
   })) })
   const events = await collect(client.streamWorkChat('hi', { model }))
@@ -359,7 +359,7 @@ test.each(['STREAM_CHUNK', 'CHUNK_DELTA'] as const)('%s preserves overlapping an
   for (const requestMode of ['chat', 'task'] as const) for (const sample of cases) {
     const raw = sample.notify.map(text => frame('STREAM_MSG_NOTIFY', { content: { content_block: [textBlock(text)] } })).join('')
       + sample.chunks.map(chunk => frame(eventName, chunk)).join('') + end
-    const client = new DoubaoClient({ session, fetch: async url => path(url) === PATHS.chat ? new Response(raw) : finishedAck() })
+    const client = new DoubaoClient({ session, requestForTests: async url => path(url) === PATHS.chat ? new Response(raw) : finishedAck() })
     const events = await collect(client.streamWorkChat('hi', { model, requestMode }))
     assert.equal(events.map(event => event.text ?? '').join(''), sample.expected, `${requestMode}: ${JSON.stringify(sample)}`)
     assert.equal(events.map(event => event.reasoning ?? '').join(''), sample.reasoning ?? '')
@@ -372,7 +372,7 @@ test.each(['STREAM_CHUNK', 'CHUNK_DELTA'] as const)('%s does not infer cumulativ
   for (const requestMode of ['chat', 'task'] as const) for (const [first, second] of [['哈', '哈哈'], ['1', '10'], ['哈', '哈']]) {
     const raw = frame('STREAM_MSG_NOTIFY', { content: { content_block: [summary(first)] } })
       + frame(eventName, summary(second)) + frame(eventName, textBlock('答案')) + end
-    const client = new DoubaoClient({ session, fetch: async url => path(url) === PATHS.chat ? new Response(raw) : finishedAck() })
+    const client = new DoubaoClient({ session, requestForTests: async url => path(url) === PATHS.chat ? new Response(raw) : finishedAck() })
     const events = await collect(client.streamWorkChat('hi', { model, requestMode }))
     assert.equal(events.map(event => event.reasoning ?? '').join(''), first + second)
     assert.equal(events.map(event => event.text ?? '').join(''), '答案')
@@ -381,7 +381,7 @@ test.each(['STREAM_CHUNK', 'CHUNK_DELTA'] as const)('%s does not infer cumulativ
 })
 
 test('socket close without SSE_REPLY_END is never a successful work response', async () => {
-  const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck() : new Response(frame('STREAM_CHUNK', textBlock('half'))) })
+  const client = new DoubaoClient({ session, requestForTests: async url => path(url).endsWith('/ack') ? finishedAck() : new Response(frame('STREAM_CHUNK', textBlock('half'))) })
   await assert.rejects(collect(client.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'STREAM_CLOSED')
 })
 
@@ -389,7 +389,7 @@ test.each(['request', 'body'] as const)('SSE terminal drains a stalled idle ACK 
   vi.useFakeTimers()
   try {
     let ackAborted = false, runtimeRoot = ''
-    const client = new DoubaoClient({ session, fetch: async (url, init) => {
+    const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
       if (path(url) === PATHS.chat) {
         const body = JSON.parse(String(init?.body)) as Record<string, unknown>
         runtimeRoot = String(record(record(record(body.option)?.general_task_param)?.client_option)?.workspace)
@@ -419,7 +419,7 @@ test.each([PATHS.upload, PATHS.complete])('SSE terminal never cancels an active 
     const waiting = new Promise<void>(resolve => { started = resolve })
     let commandSignal: AbortSignal | null | undefined
     const requests: string[] = []
-    const client = new DoubaoClient({ session, fetch: async (url, init) => {
+    const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
       const endpoint = path(url)
       requests.push(endpoint)
       if (endpoint === PATHS.chat) return new Response(frame('STREAM_CHUNK', textBlock('transfer')) + end)
@@ -456,7 +456,7 @@ test.each(['before-terminal', 'after-terminal'] as const)('a slow metadata hands
     const waiting = new Promise<void>(resolve => { started = resolve })
     let emitEnd: () => void = () => {}, commandSignal: AbortSignal | null | undefined
     let ackCount = 0, uploadCount = 0, completeCount = 0
-    const client = new DoubaoClient({ session, fetch: async (url, init) => {
+    const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
       const endpoint = path(url)
       if (endpoint === PATHS.chat) return new Response(new ReadableStream<Uint8Array>({ start(controller) {
         controller.enqueue(new TextEncoder().encode(frame('STREAM_CHUNK', textBlock('transfer')) + (accepted === 'after-terminal' ? end : '')))
@@ -502,7 +502,7 @@ test.each([
   vi.useFakeTimers()
   try {
     let requests = 0
-    const client = new DoubaoClient({ session, fetch: async (url, init) => {
+    const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
       requests++
       if (path(url) === PATHS.chat) return new Response(frame('STREAM_CHUNK', textBlock('answer')) + end)
       return new Promise<Response>(resolve => { init?.signal?.addEventListener('abort', () => { resolve(response()) }, { once: true }) })
@@ -522,7 +522,7 @@ test.each([
 
 test('EOF without a terminal frame fails promptly and cancels a pending ACK even after a complete tool fence', async () => {
   let ackAborted = false
-  const client = new DoubaoClient({ session, fetch: async (url, init) => path(url) === PATHS.chat
+  const client = new DoubaoClient({ session, requestForTests: async (url, init) => path(url) === PATHS.chat
     ? new Response(frame('STREAM_CHUNK', textBlock('```doubao-tool\n{"name":"read_file","arguments":{"path":"package.json"}}\n```')))
     : pendingUntilAbort(init?.signal, () => { ackAborted = true }),
   })
@@ -545,7 +545,7 @@ test.each([
   try {
     let started: () => void = () => {}
     const waiting = new Promise<void>(resolve => { started = resolve })
-    const client = new DoubaoClient({ session, timeoutMs: 100, fetch: async (url, init) => {
+    const client = new DoubaoClient({ session, timeoutMs: 100, requestForTests: async (url, init) => {
       const endpoint = path(url)
       if (endpoint === PATHS.chat) {
         if (stage === 'request') { started(); return pendingUntilAbort(init?.signal) }
@@ -577,7 +577,7 @@ test.each(['idle', 'command'] as const)('caller cancellation during terminal %s 
     const controller = new AbortController()
     let started: () => void = () => {}
     const waiting = new Promise<void>(resolve => { started = resolve })
-    const client = new DoubaoClient({ session, fetch: async (url, init) => {
+    const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
       const endpoint = path(url)
       if (endpoint === PATHS.chat) return new Response(frame('STREAM_CHUNK', textBlock('answer')) + end)
       if (endpoint === PATHS.ack && stage === 'command') return Response.json({ code: 0, data: { msgs: [{ body: { cmd_call: { id: 'work_apply', input: JSON.stringify({ operations: [{ type: 'write_file', path: 'not-written.txt', content: 'x' }] }) } } }] } })
@@ -598,7 +598,7 @@ test.each(['idle', 'command'] as const)('caller cancellation during terminal %s 
 
 test('risk challenge stops automatic attempts and blocks later requests on the same client', async () => {
   let requests = 0
-  const client = new DoubaoClient({ session, fetch: async url => {
+  const client = new DoubaoClient({ session, requestForTests: async url => {
     requests++
     return path(url).endsWith('/ack') ? finishedAck() : new Response(frame('STREAM_ERROR', { error_code: 710022004, error_msg: 'risk' }))
   } })
@@ -610,7 +610,7 @@ test('risk challenge stops automatic attempts and blocks later requests on the s
 
 test('risk diagnostics compare only request shape and never retain prompt or session identifiers', async () => {
   const privatePrompt = `private review text ${session.cookie} ${session.query?.device_id}`
-  const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
+  const client = new DoubaoClient({ session, requestForTests: async url => path(url).endsWith('/ack') ? finishedAck()
     : new Response(frame('STREAM_ERROR', { error_code: 710022004, error_msg: 'risk' })) })
   await assert.rejects(collect(client.streamWorkChat(privatePrompt, {
     model, reasoningEffort: '5', requestKind: 'harness',
@@ -640,7 +640,7 @@ test('tool_local bookkeeps only a private temp folder and hands user work to dec
   let runtimeRoot = ''
   let uniqueKey = ''
   let ackIndex = 0
-  const client = new DoubaoClient({ session, fetch: async (url, init) => {
+  const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
     const endpoint = path(url)
     const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
     if (endpoint === '/chat/completion') {
@@ -676,7 +676,7 @@ test('tool_local bookkeeps only a private temp folder and hands user work to dec
 test('unknown or traversal tool_local operations report failure and never fake success', async () => {
   let ackIndex = 0
   let upload: Record<string, unknown> = {}
-  const client = new DoubaoClient({ session, fetch: async (url, init) => {
+  const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
     const endpoint = path(url)
     if (endpoint === '/chat/completion') return new Response(frame('STREAM_CHUNK', textBlock('tool')) + end)
     if (endpoint.endsWith('/ack')) return ackIndex++ === 0 ? Response.json({ code: 0, data: { msgs: [{ body: { cmd_call: { id: 'init_agent_workspace', input: JSON.stringify({ operations: [{ type: 'write_file', path: '.sessions/../../escape', content: 'x' }] }) } } }] } }) : finishedAck()
@@ -690,7 +690,7 @@ test('unknown or traversal tool_local operations report failure and never fake s
 
 test('cookie rotations stay within the same client and provider errors redact secrets', async () => {
   let index = 0
-  const client = new DoubaoClient({ session, fetch: async (_url, init) => {
+  const client = new DoubaoClient({ session, requestForTests: async (_url, init) => {
     if (index++ === 0) return Response.json({ code: 0, data: { name: 'One' } }, { headers: { 'set-cookie': 'sessionid=new-own-session; Path=/; Secure' } })
     assert.match(new Headers(init?.headers).get('cookie') ?? '', /sessionid=new-own-session/)
     throw new Error('network echoed new-own-session private-ms-token')
@@ -710,10 +710,10 @@ test('body timeout and caller abort cancel the stalled upstream instead of finis
   }
   const keepAlive = setTimeout(() => {}, 200)
   try {
-    const timed = new DoubaoClient({ session, timeoutMs: 5, fetch: fetcher })
+    const timed = new DoubaoClient({ session, timeoutMs: 5, requestForTests: fetcher })
     await assert.rejects(collect(timed.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'TIMEOUT')
     const controller = new AbortController()
-    const stream = new DoubaoClient({ session, fetch: fetcher }).streamWorkChat('hi', { model, signal: controller.signal })
+    const stream = new DoubaoClient({ session, requestForTests: fetcher }).streamWorkChat('hi', { model, signal: controller.signal })
     assert.equal((await stream.next()).value?.text, 'first')
     controller.abort()
     await assert.rejects(stream.next(), { name: 'AbortError' })
@@ -722,7 +722,7 @@ test('body timeout and caller abort cancel the stalled upstream instead of finis
 
 test('completed tool handoff ends at the Host tool boundary without fabricating SSE text completion', async () => {
   let cancelled = false
-  const client = new DoubaoClient({ session, fetch: async (url) => {
+  const client = new DoubaoClient({ session, requestForTests: async (url) => {
     const endpoint = path(url)
     if (endpoint === '/chat/completion') return new Response(new ReadableStream<Uint8Array>({
       start(controller) { controller.enqueue(new TextEncoder().encode(frame('STREAM_CHUNK', textBlock('转交操作。')))) },
@@ -740,7 +740,7 @@ test('completed tool handoff ends at the Host tool boundary without fabricating 
 
 test('responder authentication failure promptly cancels a stalled SSE reader', async () => {
   let cancelled = false
-  const client = new DoubaoClient({ session, timeoutMs: 300000, fetch: async url => {
+  const client = new DoubaoClient({ session, timeoutMs: 300000, requestForTests: async url => {
     if (path(url).endsWith('/ack')) return new Response('', { status: 401 })
     return new Response(new ReadableStream<Uint8Array>({ start() {}, cancel() { cancelled = true } }))
   } })
@@ -752,7 +752,7 @@ test('responder authentication failure promptly cancels a stalled SSE reader', a
 
 test('710010702 during an accepted HANDOFF does not lose the pending Host call', async () => {
   let streamController: ReadableStreamDefaultController<Uint8Array> | undefined
-  const client = new DoubaoClient({ session, fetch: async url => {
+  const client = new DoubaoClient({ session, requestForTests: async url => {
     const endpoint = path(url)
     if (endpoint === '/chat/completion') return new Response(new ReadableStream<Uint8Array>({ start(controller) { streamController = controller } }))
     if (endpoint.endsWith('/ack')) return Response.json({ code: 0, data: { msgs: [{ body: { cmd_call: { id: 'work_apply', input: JSON.stringify({ operations: [{ type: 'write_file', path: 'a.txt', content: 'x' }] }) } } }] } })
@@ -776,7 +776,7 @@ test.each([
 ])('explicit account error "$message" is classified identically from SSE and HTTP 429 JSON', async ({ message, expected }) => {
   for (const transport of ['sse', 'http'] as const) {
     let progress = 0
-    const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
+    const client = new DoubaoClient({ session, requestForTests: async url => path(url).endsWith('/ack') ? finishedAck()
       : transport === 'sse' ? new Response(frame('STREAM_ERROR', { error_code: 999999, error_msg: message + ' private-session private-ms-token' }))
         : Response.json({ code: 999999, msg: message + ' private-session private-ms-token' }, { status: 429 }) })
     await assert.rejects(collect(client.streamWorkChat('hi', { model, onProgress: () => { progress++ } })), (error: unknown) => {
@@ -805,7 +805,7 @@ test.each([
   '请检查是否额度不足',
 ])('ambiguous, model-scoped or verification error "%s" is never classified for failover', async message => {
   for (const transport of ['sse', 'http'] as const) {
-    const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
+    const client = new DoubaoClient({ session, requestForTests: async url => path(url).endsWith('/ack') ? finishedAck()
       : transport === 'sse' ? new Response(frame('STREAM_ERROR', { error_code: 999999, error_msg: message }))
         : Response.json({ code: 999999, msg: message }, { status: 429 }) })
     await assert.rejects(collect(client.streamWorkChat('hi', { model })), (error: unknown) => {
@@ -819,7 +819,7 @@ test.each([
 test.each([
   [710022004, 'REQUEST_RESTRICTED'], [710012001, 'AUTH'], [710010702, 'TASK_RUNTIME_UNAVAILABLE'],
 ] as const)('known business failure %i takes priority over quota wording', async (code, expected) => {
-  const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
+  const client = new DoubaoClient({ session, requestForTests: async url => path(url).endsWith('/ack') ? finishedAck()
     : new Response(frame('STREAM_ERROR', { error_code: code, error_msg: '当前账号积分不足' })) })
   await assert.rejects(collect(client.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === expected)
 })
@@ -833,17 +833,17 @@ test('bare HTTP 429, HTML, invalid JSON and non-JSON bodies never imply account 
     () => Response.json({ code: 999999, msg: '请求过于频繁' }, { status: 429 }),
   ]) {
     let requests = 0
-    const client = new DoubaoClient({ session, fetch: async () => { requests++; return createResponse() } })
+    const client = new DoubaoClient({ session, requestForTests: async () => { requests++; return createResponse() } })
     await assert.rejects(collect(client.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'RATE_LIMITED' && error.status === 429 && !error.message.includes('private-session'))
     assert.equal(requests, 1)
   }
 })
 
 test('HTTP 429 JSON without a numeric code still needs explicit account evidence and known risk remains blocking', async () => {
-  const explicit = new DoubaoClient({ session, fetch: async () => Response.json({ msg: '当前账号额度不足' }, { status: 429 }) })
+  const explicit = new DoubaoClient({ session, requestForTests: async () => Response.json({ msg: '当前账号额度不足' }, { status: 429 }) })
   await assert.rejects(collect(explicit.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'QUOTA_EXHAUSTED')
   let requests = 0
-  const risk = new DoubaoClient({ session, fetch: async () => { requests++; return Response.json({ error_code: 710022004, error_msg: '账号积分不足' }, { status: 429 }) } })
+  const risk = new DoubaoClient({ session, requestForTests: async () => { requests++; return Response.json({ error_code: 710022004, error_msg: '账号积分不足' }, { status: 429 }) } })
   await assert.rejects(collect(risk.streamWorkChat('hi', { model })), (error: unknown) => error instanceof DoubaoError && error.code === 'REQUEST_RESTRICTED')
   await assert.rejects(risk.getIdentity(), (error: unknown) => error instanceof DoubaoError && error.code === 'REQUEST_RESTRICTED')
   assert.equal(requests, 1)
@@ -851,7 +851,7 @@ test('HTTP 429 JSON without a numeric code still needs explicit account evidence
 
 test('oversized HTTP error envelopes are cancelled at the byte bound and never used as account evidence', async () => {
   let cancelled = false
-  const client = new DoubaoClient({ session, fetch: async () => new Response(new ReadableStream<Uint8Array>({
+  const client = new DoubaoClient({ session, requestForTests: async () => new Response(new ReadableStream<Uint8Array>({
     start(controller) { controller.enqueue(new TextEncoder().encode(JSON.stringify({ msg: '当前账号积分不足', padding: 'x'.repeat(17_000) }))) },
     cancel() { cancelled = true },
   }), { status: 429, headers: { 'content-type': 'application/json' } }) })
@@ -861,7 +861,7 @@ test('oversized HTTP error envelopes are cancelled at the byte bound and never u
 
 test.each(['SSE_ACK', 'STREAM_MSG_NOTIFY', 'STREAM_CHUNK', 'CHUNK_DELTA'] as const)('%s sets the replay barrier before a later explicit account rejection', async eventName => {
   let progress = 0
-  const client = new DoubaoClient({ session, fetch: async url => path(url).endsWith('/ack') ? finishedAck()
+  const client = new DoubaoClient({ session, requestForTests: async url => path(url).endsWith('/ack') ? finishedAck()
     : new Response(frame(eventName, {}) + frame('STREAM_ERROR', { error_code: 999999, error_msg: '账号积分不足' })) })
   await assert.rejects(collect(client.streamWorkChat('hi', { model, onProgress: () => { progress++ } })), (error: unknown) => error instanceof DoubaoError && error.code === 'QUOTA_EXHAUSTED')
   assert.ok(progress > 0, 'accepted or started work must not be replayed even when its frame contains no visible text')
@@ -869,7 +869,7 @@ test.each(['SSE_ACK', 'STREAM_MSG_NOTIFY', 'STREAM_CHUNK', 'CHUNK_DELTA'] as con
 
 test('local command receipt sets the replay barrier before upload or any bookkeeping can be reported upstream', async () => {
   let progressed = false, uploadSeen = false, cancelled = false, runtimeRoot = ''
-  const client = new DoubaoClient({ session, fetch: async (url, init) => {
+  const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
     const endpoint = path(url)
     if (endpoint === PATHS.chat) {
       const body = record(JSON.parse(String(init?.body)))
@@ -891,7 +891,7 @@ test('local command receipt sets the replay barrier before upload or any bookkee
 
 test('local ACK failures also block replay because chat acceptance already opened the task responder', async () => {
   let progress = 0, cancelled = false
-  const client = new DoubaoClient({ session, fetch: async url => path(url) === PATHS.ack
+  const client = new DoubaoClient({ session, requestForTests: async url => path(url) === PATHS.ack
     ? Response.json({ code: 999999, msg: '当前账号请求频率过高' })
     : new Response(new ReadableStream<Uint8Array>({ start() {}, cancel() { cancelled = true } })) })
   await assert.rejects(collect(client.streamWorkChat('hi', { model, onProgress: () => { progress++ } })), (error: unknown) => error instanceof DoubaoError && error.code === 'ACCOUNT_RATE_LIMITED')
@@ -907,7 +907,7 @@ const acceptedTurn = frame('SSE_ACK', {
 test.each(['abort', 'return', 'upstream-error', 'eof'] as const)('%s stops an ACKed unfinished turn exactly once', async reason => {
   const stops: Array<{ body: Record<string, unknown>; signal: AbortSignal | null | undefined }> = []
   const controller = new AbortController()
-  const client = new DoubaoClient({ session, fetch: async (url, init) => {
+  const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
     if (path(url) === PATHS.breakStream) {
       stops.push({ body: record(JSON.parse(String(init?.body)))!, signal: init?.signal })
       return Response.json({ code: 0 })
@@ -943,7 +943,7 @@ test('a stop owns its three-second deadline and cannot delay or replace cancella
     let stopSignal: AbortSignal | null | undefined
     let stopAborted = false
     const controller = new AbortController()
-    const client = new DoubaoClient({ session, fetch: async (url, init) => {
+    const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
       if (path(url) === PATHS.breakStream) {
         stopSignal = init?.signal
         return pendingUntilAbort(stopSignal, () => { stopAborted = true })
@@ -967,7 +967,7 @@ test('an ACKed request timeout stops the server and preserves the timeout failur
   vi.useFakeTimers()
   try {
     let stops = 0
-    const client = new DoubaoClient({ session, timeoutMs: 50, fetch: async url => {
+    const client = new DoubaoClient({ session, timeoutMs: 50, requestForTests: async url => {
       if (path(url) === PATHS.breakStream) { stops++; throw new Error('stop refused') }
       return new Response(new ReadableStream<Uint8Array>({ start(stream) { stream.enqueue(new TextEncoder().encode(acceptedTurn)) } }))
     } })
@@ -985,7 +985,7 @@ test('an ACKed request timeout stops the server and preserves the timeout failur
 test.each([true, false])('a normally completed turn sends no stop (ACK %s)', async acknowledged => {
   const requests: string[] = []
   const controller = new AbortController()
-  const client = new DoubaoClient({ session, fetch: async url => {
+  const client = new DoubaoClient({ session, requestForTests: async url => {
     requests.push(path(url))
     return new Response((acknowledged ? acceptedTurn : '') + frame('STREAM_CHUNK', textBlock('done')) + end)
   } })
@@ -998,7 +998,7 @@ test.each([true, false])('a normally completed turn sends no stop (ACK %s)', asy
 test('cancellation without an ACK never guesses a question to stop', async () => {
   const requests: string[] = []
   const controller = new AbortController()
-  const client = new DoubaoClient({ session, fetch: async url => {
+  const client = new DoubaoClient({ session, requestForTests: async url => {
     requests.push(path(url))
     return new Response(new ReadableStream<Uint8Array>({ start(stream) { stream.enqueue(new TextEncoder().encode(frame('STREAM_CHUNK', textBlock('partial')))) } }))
   } })
@@ -1012,7 +1012,7 @@ test('cancellation without an ACK never guesses a question to stop', async () =>
 test('an ACKed 710010702 handoff settles complete before considering cancellation', async () => {
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined
   const requests: string[] = []
-  const client = new DoubaoClient({ session, fetch: async url => {
+  const client = new DoubaoClient({ session, requestForTests: async url => {
     const endpoint = path(url)
     requests.push(endpoint)
     if (endpoint === PATHS.chat) return new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; controller.enqueue(new TextEncoder().encode(acceptedTurn)) } }))
@@ -1053,7 +1053,7 @@ test('signed-page generations are stopped through the same bridge with an indepe
   controller.abort()
   await assert.rejects(iterator.next(), (error: unknown) => (error as Error).name === 'AbortError')
   assert.equal(stopped, 1)
-  assert.equal(direct, 1)
+  assert.equal(direct, 0)
 })
 
 const imageBlock = (url: string, variant = 'image_ori_raw'): unknown => ({
@@ -1067,7 +1067,7 @@ test.each(['STREAM_MSG_NOTIFY', 'STREAM_CHUNK', 'CHUNK_DELTA', 'FULL_MSG_NOTIFY'
   { eventName, kind: 'rich media', image: richMediaImageBlock, url: 'https://fixture.invalid/original-raw.png' },
 ]))('$eventName $kind image-only turns finish without an empty-response error', async ({ eventName, image, url }) => {
   const payload = eventName === 'STREAM_MSG_NOTIFY' ? { content: { content_block: [image] } } : image
-  const client = new DoubaoClient({ session, fetch: async () => new Response(frame(eventName, payload) + end) })
+  const client = new DoubaoClient({ session, requestForTests: async () => new Response(frame(eventName, payload) + end) })
   const events = await collect(client.streamWorkChat('生成图片', { model, requestMode: 'chat', skill: 'imageGen' }))
   assert.equal(events.flatMap(event => event.images ?? []).length, 1)
   assert.equal(events.flatMap(event => event.images ?? [])[0].url, url)
@@ -1077,7 +1077,7 @@ test.each(['STREAM_MSG_NOTIFY', 'STREAM_CHUNK', 'CHUNK_DELTA', 'FULL_MSG_NOTIFY'
 test('image previews are emitted once and a better URL for the same task produces an update', async () => {
   const preview = imageBlock('https://p1-doubao-image.byteimg.com/preview.png', 'image_preview')
   const original = imageBlock('https://p1-doubao-image.byteimg.com/original.png')
-  const client = new DoubaoClient({ session, fetch: async () => new Response(
+  const client = new DoubaoClient({ session, requestForTests: async () => new Response(
     frame('STREAM_CHUNK', preview) + frame('STREAM_CHUNK', preview) + frame('STREAM_CHUNK', original) + end,
   ) })
   const events = await collect(client.streamWorkChat('生成图片', { model, requestMode: 'chat', skill: 'imageGen' }))
@@ -1089,7 +1089,7 @@ test('image previews are emitted once and a better URL for the same task produce
 
 test('work client forwards project binding and image skill into a new chat request', async () => {
   let body: Record<string, unknown> | undefined
-  const client = new DoubaoClient({ session, fetch: async (_url, init) => {
+  const client = new DoubaoClient({ session, requestForTests: async (_url, init) => {
     body = record(JSON.parse(String(init?.body)))
     return new Response(frame('STREAM_CHUNK', imageBlock('https://p1-doubao-image.byteimg.com/original.png')) + end)
   } })
