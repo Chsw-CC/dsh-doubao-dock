@@ -212,7 +212,7 @@ test('resolves a name-only project once, before a new conversation, and not on c
     getAccount: () => account, getModels: () => [model], createClient: () => client,
     conversations: new MemoryConversationStore(),
     project: () => undefined,
-    resolveProject: async () => { resolved++; return { projectId: 'p1', projectName: 'Alpha' } },
+    resolveProject: async resolvedAccount => { assert.equal(resolvedAccount.id, account.id); resolved++; return { projectId: 'p1', projectName: 'Alpha' } },
   })
   const one = { model: model.id, sessionId: 'host', messages: [{ role: 'user', content: 'one' }] } satisfies GenerateOptions
   await collect(adapter.stream(one))
