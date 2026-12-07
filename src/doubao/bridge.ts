@@ -15,7 +15,7 @@ import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
-import { join, posix } from 'node:path'
+import { posix, win32 } from 'node:path'
 import { PATHS, record } from './protocol.js'
 
 export const DEFAULT_BRIDGE_PORT = 9222
@@ -125,34 +125,73 @@ function run(file: string, args: string[], timeout: number, signal?: AbortSignal
 }
 
 /** A running process is the best source; install records and known paths follow. */
-export async function discoverClientExe(platform = process.platform, env = process.env): Promise<string | undefined> {
+async function windowsRunningClient(signal?: AbortSignal): Promise<string | undefined> {
+  try {
+    const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "Get-Process -Name Doubao -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path"], 6000, signal)
+    const executable = stdout.split(/\r?\n/).map(value => value.trim()).find(Boolean)
+    if (executable && /(?:^|[\\/])Doubao\.exe$/i.test(executable) && existsSync(executable)) return executable
+  } catch { signal?.throwIfAborted() }
+  return undefined
+}
+
+function registryPath(value: string): string {
+  const trimmed = value.trim()
+  const quoted = trimmed.match(/^"([^"]+)"/)?.[1]
+  return (quoted ?? trimmed.split(/\s+/)[0] ?? '').replace(/,\d+$/, '')
+}
+
+/** The uninstall entry survives after the client is closed and may live on any drive. */
+async function windowsInstalledClient(signal?: AbortSignal): Promise<string | undefined> {
+  try {
+    const script = "$keys=@('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Doubao','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Doubao','HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Doubao'); foreach($k in $keys){$p=Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue; if($p){if($p.DisplayIcon){$p.DisplayIcon};if($p.UninstallString){$p.UninstallString};break}}"
+    const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 6000, signal)
+    for (const line of stdout.split(/\r?\n/)) {
+      const raw = registryPath(line)
+      if (!raw) continue
+      const candidates = /(?:^|[\\/])Doubao\.exe$/i.test(raw)
+        ? [raw]
+        : [win32.join(win32.dirname(raw), 'app', 'Doubao.exe'), win32.join(win32.dirname(raw), 'Doubao.exe')]
+      for (const executable of candidates) if (existsSync(executable)) return executable
+    }
+  } catch { signal?.throwIfAborted() }
+  return undefined
+}
+
+export async function discoverClientExe(platform = process.platform, env = process.env, signal?: AbortSignal): Promise<string | undefined> {
   if (env.DOUBAO_DOCK_CLIENT_PATH && existsSync(env.DOUBAO_DOCK_CLIENT_PATH)) return env.DOUBAO_DOCK_CLIENT_PATH
   if (platform === 'darwin') {
     try {
-      const { stdout } = await run('mdfind', ['kMDItemFSName == "Doubao.app"'], 6000)
+      const { stdout } = await run('mdfind', ['kMDItemFSName == "Doubao.app"'], 6000, signal)
       for (const app of stdout.split(/\r?\n/).map(value => value.trim()).filter(Boolean)) {
         const executable = posix.join(app, 'Contents', 'MacOS', 'Doubao')
         if (existsSync(executable)) return executable
       }
     } catch { /* Spotlight unavailable; try the running process. */ }
     try {
-      const { stdout } = await run('ps', ['-axo', 'command='], 6000)
+      const { stdout } = await run('ps', ['-axo', 'command='], 6000, signal)
       const match = stdout.match(/(\/[^\n ]*Doubao\.app\/Contents\/MacOS\/Doubao)(?=\s|$)/)
       if (match && existsSync(match[1])) return match[1]
     } catch { /* Not running; probe the default location below. */ }
   } else if (platform === 'linux') {
     for (const [file, args] of [['which', ['doubao']], ['pgrep', ['-a', 'doubao']]] as const) {
       try {
-        const { stdout } = await run(file, [...args], 6000)
+        const { stdout } = await run(file, [...args], 6000, signal)
         const line = stdout.split(/\r?\n/).map(value => value.trim()).find(Boolean)
         const executable = line?.split(/\s+/)[0]
         if (executable && existsSync(executable)) return executable
       } catch { /* Try the next probe. */ }
     }
-  } else {
-    const roots = [env.LOCALAPPDATA, env.ProgramFiles, env['ProgramFiles(x86)']].filter((value): value is string => Boolean(value))
-    for (const root of roots) {
-      for (const executable of [join(root, 'Doubao', 'app', 'Doubao.exe'), join(root, 'Doubao', 'Doubao.exe')]) if (existsSync(executable)) return executable
+  } else if (platform === 'win32') {
+    // Doubao may be installed on D: or another custom drive. The running process
+    // path and the uninstall record are authoritative; Program Files roots are
+    // only a fallback.
+    const running = await windowsRunningClient(signal)
+    if (running) return running
+    const installed = await windowsInstalledClient(signal)
+    if (installed) return installed
+    const roots = [env.LOCALAPPDATA, env.ProgramFiles, env['ProgramFiles(x86)'], env.ProgramW6432, 'C:\\Program Files', 'C:\\Program Files (x86)'].filter((value): value is string => Boolean(value))
+    for (const root of new Set(roots)) {
+      for (const executable of [win32.join(root, 'Doubao', 'app', 'Doubao.exe'), win32.join(root, 'Doubao', 'Doubao.exe')]) if (existsSync(executable)) return executable
     }
   }
   const fallback = platform === 'darwin' ? '/Applications/Doubao.app/Contents/MacOS/Doubao' : platform === 'linux' ? '/opt/Doubao/doubao' : undefined
@@ -253,7 +292,7 @@ export async function launchClient(port = DEFAULT_BRIDGE_PORT, platform = proces
   }
   signal?.throwIfAborted()
   // Discover before requesting exit, so a missing executable never leaves the app closed.
-  const executable = await discoverClientExe(platform, env).catch(() => undefined)
+  const executable = await discoverClientExe(platform, env, signal).catch(() => undefined)
   signal?.throwIfAborted()
   if (!executable) return false
   // The user may have quit or reopened the app while the dialog was visible.
