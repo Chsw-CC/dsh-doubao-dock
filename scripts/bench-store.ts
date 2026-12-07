@@ -19,9 +19,9 @@ writeFileSync(baselineFile, baselineSource.replace(/(['"])\.\/([^'"]+)\.js\1/gu,
   (_match, quote: string, path: string) => `${quote}${pathToFileURL(join(root, 'src', `${path}.ts`)).href}${quote}`))
 try {
   const beforeModule = await import(pathToFileURL(baselineFile).href) as { DockStore: typeof DockStore }
-  const store = new DockStore(temporary)
+  const seedStore = new beforeModule.DockStore(temporary)
   const now = new Date().toISOString()
-  store.mutate(state => {
+  seedStore.mutate(state => {
     state.accounts = Array.from({ length: 50 }, (_, index) => ({
       id: `offline-${index}`, label: `测试账号${index}`, source: 'manual', createdAt: now, identity: { userId: `user-${index}` },
       session: { cookie: `sessionid=${'x'.repeat(32000)}`, userAgent: 'Offline Browser', capturedAt: now },
@@ -54,7 +54,7 @@ try {
     scenario: 'getModels selective snapshot', timestamp: new Date().toISOString(), node: process.version, platform: process.platform, cpu: cpus()[0]?.model,
     baselineRevision: revision, baselineSourceSha256: createHash('sha256').update(baselineSource).digest('hex'),
     currentSourceSha256: createHash('sha256').update(readFileSync(join(root, 'src/store.ts'))).digest('hex'),
-    accounts: 50, activities: 200, stateBytes: Buffer.byteLength(readFileSync(store.file)), iterations, runs,
+    accounts: 50, activities: 200, stateBytes: Buffer.byteLength(readFileSync(seedStore.file)), iterations, runs,
     methodology: 'One warm-up, seven alternating batches, median wall time; identical models returned. Measures local reads, not network or model generation.',
     beforeMs, afterMs, speedup: beforeMs / afterMs, samplesMs: samples, checksum,
   }
