@@ -56,6 +56,9 @@ test.each([
   'doubao://doubao-chat.attacker.invalid/',
   'doubao://doubao-chat@attacker.invalid/',
   'doubao://doubao-chat:9222/',
+  'chrome://doubao-chat.attacker.invalid/',
+  'chrome://doubao-chat@attacker.invalid/',
+  'chrome://doubao-chat:9222/',
   'not a URL',
 ])('bridge target selection rejects a lookalike or nonofficial page: %s', url => {
   const fake = { type: 'page', url, webSocketDebuggerUrl: 'ws://untrusted-page' }
@@ -64,7 +67,7 @@ test.each([
   assert.equal(pickTarget([fake, official]), official)
 })
 
-test.each(['doubao://doubao-chat', 'doubao://doubao-chat/chat?source=dock#work', 'https://www.doubao.com/chat/', 'https://www.doubao.com:443/chat/'])('bridge target selection accepts an official page: %s', url => {
+test.each(['doubao://doubao-chat', 'doubao://doubao-chat/chat?source=dock#work', 'chrome://doubao-chat', 'chrome://doubao-chat/chat?source=dock#work', 'https://www.doubao.com/chat/', 'https://www.doubao.com:443/chat/'])('bridge target selection accepts an official page: %s', url => {
   const target = { type: 'page', url, webSocketDebuggerUrl: 'ws://official-page' }
   assert.equal(pickTarget([target]), target)
 })
