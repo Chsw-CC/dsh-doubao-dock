@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { BridgeStartupError, ensureBridge, forgetBridgeAttempts, launchClient } from '../src/doubao/bridge.js'
+import { BridgeStartupError, discoverClientExe, ensureBridge, forgetBridgeAttempts, launchClient } from '../src/doubao/bridge.js'
 
 const native = vi.hoisted(() => ({ execFile: vi.fn(), spawn: vi.fn(), existsSync: vi.fn(), delay: vi.fn() }))
 vi.mock('node:child_process', () => ({ execFile: native.execFile, spawn: native.spawn }))
@@ -123,6 +123,36 @@ test('a stopped client launches on loopback with the configured debugging port',
   assert.equal(native.spawn.mock.calls[0][1].some((arg: string) => arg.startsWith('--remote-allow-origins')), false)
   assert.equal(quits, 0)
   assert.equal(commands().some(command => command.includes('display dialog')), false)
+})
+
+test('Windows discovers a running client installed on a non-system drive', async () => {
+  const executable = 'D:\\Program Files (x86)\\Doubao\\app\\Doubao.exe'
+  native.existsSync.mockImplementation((value: string) => value === executable)
+  native.execFile.mockImplementation((file: string, args: string[], _options, callback) => {
+    if (file === 'powershell.exe' && args.at(-1)?.includes('Get-Process -Name Doubao')) return callback(null, `${executable}\r\n`)
+    return callback(Object.assign(new Error('missing command'), { code: 'ENOENT' }), '')
+  })
+  assert.equal(await discoverClientExe('win32', {}), executable)
+})
+
+test('Windows falls back to Program Files roots when no running client is available', async () => {
+  const executable = 'C:\\Program Files\\Doubao\\app\\Doubao.exe'
+  native.existsSync.mockImplementation((value: string) => value === executable)
+  native.execFile.mockImplementation((_file, _args, _options, callback) => callback(Object.assign(new Error('missing command'), { code: 'ENOENT' }), ''))
+  assert.equal(await discoverClientExe('win32', { ProgramFiles: 'C:\\Program Files' }), executable)
+})
+
+test('Windows follows the uninstall record when the client is closed on a custom drive', async () => {
+  const executable = 'D:\\Program Files (x86)\\Doubao\\app\\Doubao.exe'
+  native.existsSync.mockImplementation((value: string) => value === executable)
+  native.execFile.mockImplementation((file: string, args: string[], _options, callback) => {
+    if (file !== 'powershell.exe') return callback(Object.assign(new Error('missing command'), { code: 'ENOENT' }), '')
+    const command = args.at(-1) ?? ''
+    if (command.includes('Get-Process -Name Doubao')) return callback(Object.assign(new Error('no process'), { code: 'ENOENT' }), '')
+    if (command.includes('Get-ItemProperty')) return callback(null, '"D:\\Program Files (x86)\\Doubao\\icon.ico"\r\n"D:\\Program Files (x86)\\Doubao\\uninstall.exe"\r\n')
+    return callback(Object.assign(new Error('missing command'), { code: 'ENOENT' }), '')
+  })
+  assert.equal(await discoverClientExe('win32', {}), executable)
 })
 
 test('a running client without debugging asks with two explicit choices and manual exit never quits', async () => {
