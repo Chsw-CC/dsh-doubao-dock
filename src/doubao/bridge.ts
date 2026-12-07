@@ -63,7 +63,7 @@ export function pickTarget(list: unknown): Target | undefined {
       const url = new URL(target.url)
       if (url.username || url.password) return false
       return url.origin === 'https://www.doubao.com'
-        || (url.protocol === 'doubao:' && url.hostname === 'doubao-chat' && !url.port)
+        || ((url.protocol === 'doubao:' || url.protocol === 'chrome:') && url.hostname === 'doubao-chat' && !url.port)
     } catch { return false }
   }) as Target | undefined
 }
@@ -451,7 +451,7 @@ function pageIdentityGuard(url: string, expectedUserId?: string, preserveRefusal
     const identityFailure = (code = 'BRIDGE_IDENTITY_UNCONFIRMED') => { const error = new Error(code); error.bridgeIdentityCode = code; return error }
     let page
     try { page = new URL(window.location.href) } catch { throw identityFailure() }
-    const officialPage = !page.username && !page.password && (page.origin === 'https://www.doubao.com' || (page.protocol === 'doubao:' && page.hostname === 'doubao-chat' && !page.port))
+    const officialPage = !page.username && !page.password && (page.origin === 'https://www.doubao.com' || ((page.protocol === 'doubao:' || page.protocol === 'chrome:') && page.hostname === 'doubao-chat' && !page.port))
     if (!${JSON.stringify(official && expectedValid)} || !officialPage) throw identityFailure()
     let verifiedIdentityResult
     try {
@@ -477,7 +477,7 @@ function pageIdentityGuard(url: string, expectedUserId?: string, preserveRefusal
       if (!identityData || typeof identityData !== 'object' || Array.isArray(identityData)) throw identityFailure()
       const rawUserId = identityData.user_id_str ?? identityData.user_id ?? identityData.uid
       const actualUserId = typeof rawUserId === 'string' ? rawUserId : typeof rawUserId === 'number' && Number.isSafeInteger(rawUserId) && rawUserId >= 0 ? String(rawUserId) : undefined
-      if (!actualUserId || actualUserId.length > 200 || /[\\u0000-\\u001f\\u007f]/.test(actualUserId) || typeof identityData.name !== 'string' || !identityData.name.trim()) throw identityFailure()
+      if (!actualUserId || actualUserId.length > 200 || /[\\u0000-\\u001f\\u007f]/.test(actualUserId)) throw identityFailure()
       if (actualUserId !== ${JSON.stringify(expectedUserId)}) throw identityFailure('BRIDGE_ACCOUNT_MISMATCH')
       verifiedIdentityResult = { status: identityResponse.status, text: identityText }
     } catch (error) {

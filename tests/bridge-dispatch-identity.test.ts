@@ -75,6 +75,29 @@ test.each(['json', 'stream'] as const)('%s checks the actual dispatch page and s
   assert.equal(f.sockets[0].closed, true)
 })
 
+test.each(['json', 'stream'] as const)('%s accepts the chrome internal page and an identity without a display name', async kind => {
+  let business = 0
+  fixture(async url => {
+    if (new URL(String(url)).pathname === PATHS.identity) return Response.json({ data: { user_id_str: expectedUserId } })
+    business++
+    return new Response('business-result')
+  }, 'chrome://doubao-chat/chat?source=work')
+  const result = await request(kind)
+  assert.deepEqual(result, kind === 'json' ? { status: 200, text: 'business-result' } : 'business-result')
+  assert.equal(business, 1)
+})
+
+test.each(['json', 'stream'] as const)('%s rejects a chrome lookalike page before the business fetch', async kind => {
+  let business = 0
+  fixture(async url => {
+    if (new URL(String(url)).pathname === PATHS.identity) return Response.json(identity())
+    business++
+    return new Response('must not be sent')
+  }, 'chrome://doubao-chat.attacker.invalid/chat')
+  await assert.rejects(request(kind), { code: 'BRIDGE_IDENTITY_UNCONFIRMED' })
+  assert.equal(business, 0)
+})
+
 const invalidIdentities = [
   { label: 'different account on the selected target', response: () => Response.json(identity('private-other-account')), code: 'BRIDGE_ACCOUNT_MISMATCH' },
   { label: 'not logged in', response: () => Response.json(identity(), { status: 401 }) },
@@ -88,7 +111,6 @@ const invalidIdentities = [
   { label: 'unsafe numeric identity', response: () => Response.json(identity(Number.MAX_SAFE_INTEGER + 1)) },
   { label: 'invalid identity characters', response: () => Response.json(identity('private\naccount')) },
   { label: 'empty identity', response: () => Response.json(identity('')) },
-  { label: 'empty name', response: () => Response.json({ data: { user_id_str: expectedUserId, name: '' } }) },
   { label: 'redirected identity', response: () => { const response = Response.json(identity()); Object.defineProperty(response, 'redirected', { value: true }); return response } },
   { label: 'identity transport failure', response: () => { throw new Error('private network diagnostics') } },
 ]
