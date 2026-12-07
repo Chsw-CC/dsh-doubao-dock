@@ -1,5 +1,6 @@
 import { test } from 'vitest'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { blockState, buildWorkBody, collectImages, collectText, DAILY_CHECKIN_GROUP, parseCheckinResult, parseDailyCheckin, parseFrames, parseModels, parseQuota, record, type DoubaoImage } from '../src/doubao/protocol.js'
 import { DEFAULT_CONTEXT_WINDOW } from '../src/model-context.js'
 import type { ModelConfig } from '../src/types.js'
@@ -256,6 +257,36 @@ test.each([false, true])('summary deltas append while identical thinking titles 
   assert.equal(collectText(summary, state).reasoning, '核对完成')
   if (late) assert.equal(collectText({ block_type: 10040, block_id: 'thinking', is_finish: true, content: title }, state).reasoning, '')
   assert.equal(collectText(summary, state).reasoning, '核对完成', 'title metadata must not suppress an ordinary summary delta')
+})
+
+test('real SSE title echoed as first and finish summary is displayed once without treating later deltas as snapshots', () => {
+  const frames = JSON.parse(readFileSync(new URL('./fixtures/thinking-title-echo-issue9.json', import.meta.url), 'utf8')) as unknown[]
+  const state = blockState()
+  const output = frames.map(frame => collectText(frame, state).reasoning).join('')
+  assert.equal(output, '明确回复要求\n\n', 'title plus two identical summaries must render once')
+  assert.equal(collectText({ block_type: 10040, block_id: 'thinking', content: { text_block: { summary: '明确回复要求，继续核对' } } }, state).reasoning, '明确回复要求，继续核对', 'only the exact title echo is suppressed')
+})
+
+test('ordinary repeated summary deltas after a different thinking title are still preserved', () => {
+  const state = blockState()
+  collectText({ block_type: 10040, block_id: 'thinking', content: { thinking_block: { finish_title: '核对完成' } } }, state)
+  const summary = { block_type: 10040, block_id: 'thinking', content: { text_block: { summary: '普通摘要' } } }
+  assert.equal(collectText(summary, state).reasoning, '普通摘要')
+  assert.equal(collectText(summary, state).reasoning, '普通摘要', 'repeated non-title summary remains an ordinary delta')
+})
+
+test('thinking title on the parent block also suppresses a child summary echo', () => {
+  const state = blockState()
+  collectText({ block_type: 10040, block_id: 'thinking', content: { thinking_block: { finish_title: '明确回复要求' } } }, state)
+  const child = { block_type: 10000, block_id: 'child', parent_id: 'thinking', content: { text_block: { summary: '明确回复要求' } } }
+  assert.equal(collectText(child, state).reasoning, '', 'child summary must use the parent thinking title')
+})
+
+test('a finish summary still echoing the title is suppressed after a different first summary', () => {
+  const state = blockState()
+  collectText({ block_type: 10040, block_id: 'thinking', content: { thinking_block: { finish_title: '核对完成' } } }, state)
+  assert.equal(collectText({ block_type: 10040, block_id: 'thinking', content: { text_block: { summary: '普通摘要' } } }, state).reasoning, '普通摘要')
+  assert.equal(collectText({ block_type: 10040, block_id: 'thinking', is_finish: true, content: { text_block: { summary: '核对完成' } } }, state).reasoning, '')
 })
 
 // These synthetic tests define the local caller contract, not upstream semantics.
