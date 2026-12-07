@@ -24,6 +24,8 @@ function autoCheckinDue(previous:CheckinStatus|undefined,now=Date.now(),observat
 }
 type CheckinResult={accountId:string;ok:true;checkin:CheckinStatus}|{accountId:string;ok:false;error:string;code:string}
 type AccountImportResult={index:number;label:string;ok:true}|{index:number;label:string;ok:false;error:string;code:string}
+type ProjectBinding={projectId:string;projectName?:string}
+type ProjectPending={accountId:string;session:string;controller:AbortController;waiters:number;promise:Promise<ProjectBinding|undefined>}
 export class HttpError extends Error {constructor(readonly status:number,message:string,readonly code='REQUEST_FAILED'){super(message)}}
 export function publicError(error:unknown):{status:number;error:string;code:string}{
   if(error instanceof InputError||error instanceof HttpError||error instanceof AuthError)return{status:error.status,error:error.message,code:error.code}
@@ -72,6 +74,7 @@ export interface ServiceOptions {
   /** @internal Use an injected client for offline check-in tests; never read from host config. */
   checkinForTests?:boolean
   projectId?:string
+  /** Used when projectId is empty: lookup by exact name, creating it on first use. */
   projectName?:string
 }
 export class DockService {
@@ -84,6 +87,8 @@ export class DockService {
     this.notify()
   }})
   private pendingLabel:string|undefined
+  private readonly projectCache=new Map<string,{accountId:string;session:string;projectId:string;at:number}>()
+  private readonly projectPending=new Map<string,ProjectPending>()
   private sessionSource:Account['source']='browser'
   private accountImportPending=false
   private readonly accountCheckPending=new Map<string,{session:string;operation:Promise<Health>;controller:AbortController}>()
@@ -108,11 +113,15 @@ export class DockService {
       this.accountPool.clear()
       this.record('account.login','success',{category:'account',source:'manual',...this.accountActivity(account)});this.notify()
       if(account)this.checkAddedAccount(account)
+      this.clearProjectResolution(saved.id)
+      if(account)void this.resolveProject(account).catch(()=>{})
       void this.refreshModels().catch(error=>{this.recordError('models.discover',error,{category:'model',source:'auto',...this.accountActivity(account)})})
       void this.runAutoCheckin().catch(error=>{this.recordError('checkin.auto',error,{category:'checkin',source:'auto'})})
     }}
     this.login=options.createLogin?.(authOptions)??new BrowserLoginManager(authOptions)
     this.startAutoCheckin()
+    const account=this.getAccount()
+    if(account)void this.resolveProject(account).catch(()=>{})
   }
   private startAutoCheckin():void{
     if(this.disposed||!this.store.snapshot('autoCheckin').autoCheckin)return
@@ -129,6 +138,59 @@ export class DockService {
     if(!projectId||!/^\d{1,32}$/.test(projectId))return undefined
     const projectName=this.options.projectName?.trim().slice(0,200)
     return{projectId,...(projectName?{projectName}:{})}
+  }
+  /** Resolve a name-only project before a new conversation is created. */
+  resolveProject=async(account:Account,signal?:AbortSignal):Promise<ProjectBinding|undefined>=>{
+    signal?.throwIfAborted()
+    const fixed=this.project()
+    if(fixed)return fixed
+    const name=this.options.projectName?.trim().slice(0,200)
+    if(!name||!this.isAccountCurrent(account))return undefined
+    const key=JSON.stringify([account.id,name]),session=JSON.stringify(account.session)
+    const cached=this.projectCache.get(key)
+    if(cached&&cached.session===session&&Date.now()-cached.at<10*60_000)return{projectId:cached.projectId,projectName:name}
+    let pending=this.projectPending.get(key)
+    if(pending&&pending.session!==session){pending.controller.abort();this.projectPending.delete(key);pending=undefined}
+    if(!pending){
+      const entry:ProjectPending={accountId:account.id,session,controller:new AbortController(),waiters:0,promise:Promise.resolve(undefined)}
+      entry.promise=(async()=>{
+        try{
+          const project=await this.client(account).resolveProjectByName(name,entry.controller.signal)
+          entry.controller.signal.throwIfAborted()
+          if(!this.isAccountCurrent(account))return undefined
+          this.projectCache.set(key,{accountId:account.id,session,projectId:project.projectId,at:Date.now()})
+          return{projectId:project.projectId,projectName:name}
+        }catch{entry.controller.signal.throwIfAborted();return undefined}
+      })().finally(()=>{if(this.projectPending.get(key)===entry)this.projectPending.delete(key)})
+      this.projectPending.set(key,entry)
+      pending=entry
+    }
+    // Each caller can leave a shared lookup independently. Stop upstream work
+    // once nobody needs it, including the gap between listing and creation.
+    pending.waiters++
+    let left=false
+    const leave=()=>{
+      if(left)return
+      left=true
+      if(--pending.waiters===0&&this.projectPending.get(key)===pending){this.projectPending.delete(key);pending.controller.abort()}
+    }
+    let abort:(()=>void)|undefined
+    try{
+      if(!signal)return await pending.promise
+      return await new Promise<ProjectBinding|undefined>((resolve,reject)=>{
+        abort=()=>{leave();reject(signal.reason)}
+        signal.addEventListener('abort',abort,{once:true})
+        pending.promise.then(resolve,reject)
+        if(signal.aborted)abort()
+      })
+    }finally{
+      if(abort)signal?.removeEventListener('abort',abort)
+      leave()
+    }
+  }
+  private clearProjectResolution(accountId?:string):void{
+    for(const[key,pending]of this.projectPending)if(accountId===undefined||pending.accountId===accountId){this.projectPending.delete(key);pending.controller.abort()}
+    for(const[key,cached]of this.projectCache)if(accountId===undefined||cached.accountId===accountId)this.projectCache.delete(key)
   }
   isAccountCurrent=(account:Account):boolean=>!this.disposed&&this.sameSession(account)
   bindAccountPool=(signal?:AbortSignal)=>this.accountPool.bind(signal)
@@ -204,14 +266,14 @@ export class DockService {
       if(this.disposed)throw new HttpError(409,'插件已停用，未导入账号。','DISPOSED')
       if(['starting','waiting'].includes(this.login.status().state))throw new HttpError(409,'登录状态已变化，未导入账号，请完成或取消登录后重试。','LOGIN_BUSY')
       const committed=this.store.importAccounts(verified.filter((entry):entry is VerifiedAccountImport=>Boolean(entry)))
-      for(const id of committed.changedSessionIds){resumeAccountScheduler(id);this.checkinPending.get(id)?.controller.abort();this.accountCheckPending.get(id)?.controller.abort()}
+      for(const id of committed.changedSessionIds){resumeAccountScheduler(id);this.clearProjectResolution(id);this.checkinPending.get(id)?.controller.abort();this.accountCheckPending.get(id)?.controller.abort()}
       if(committed.added||committed.updated){this.accountPool.clear();this.notify()}
       const importedIds=new Set(verified.flatMap(entry=>entry?[entry.identity.userId]:[]))
       for(const account of this.store.snapshot('accounts').accounts)if(importedIds.has(account.identity?.userId??''))this.checkAddedAccount(account)
       return{...this.state(),added:committed.added,updated:committed.updated,failed:results.filter(result=>!result.ok).length,results}
     }finally{this.accountImportPending=false}
   }
-  async dispose(){this.disposed=true;clearInterval(this.checkinTimer);for(const pending of this.checkinPending.values())pending.controller.abort();for(const pending of this.accountCheckPending.values())pending.controller.abort();await this.login.cancel()}
+  async dispose(){this.disposed=true;this.clearProjectResolution();clearInterval(this.checkinTimer);for(const pending of this.checkinPending.values())pending.controller.abort();for(const pending of this.accountCheckPending.values())pending.controller.abort();await this.login.cancel()}
   private async refreshModels(){
     const account=this.requireAccount(),rows=await this.client(account).listModels()
     const current=this.getAccount();if(this.disposed||current?.id!==account.id||!this.sameSession(account))throw new HttpError(409,'账号已切换或会话已更新，请重新刷新当前账号的模型。','ACCOUNT_CHANGED')
@@ -502,7 +564,7 @@ export class DockService {
         this.record('account.switchsettings','success',{category:'account',source:'manual',detail:enabled?'已开启自动选择，参与账号 '+ids.length+' 个。':'已关闭账号自动选择。'});return this.state()
       }
       case'/accounts/activate':{const id=text(value.id,'账号 ID'),account=this.store.account(id);if(!account)throw new InputError('账号不存在');this.store.mutate(d=>{d.activeAccountId=id});this.accountPool.clear(id);this.record('account.activate','success',{category:'account',source:'manual',...this.accountActivity(account)});this.notify();return{ok:true}}
-      case'/accounts/remove':{const id=text(value.id,'账号 ID'),account=this.store.account(id);if(!account)throw new InputError('账号不存在');this.store.mutate(d=>{d.accounts=d.accounts.filter(a=>a.id!==id);delete d.health[id];delete d.quota[id];delete d.checkins[id];delete d.checkinChecks[id];d.accountPoolIds=d.accountPoolIds.filter(member=>member!==id);if(!d.accountPoolIds.length)d.autoSwitch=false;if(d.activeAccountId===id)d.activeAccountId=d.accounts[0]?.id??null});retireAccountScheduler(id);this.accountPool.clear(id);this.accountAuthFailures.delete(id);this.checkinPending.get(id)?.controller.abort();this.accountCheckPending.get(id)?.controller.abort();this.record('account.remove','success',{category:'account',source:'manual',...this.accountActivity(account)});this.notify();return{ok:true}}
+      case'/accounts/remove':{const id=text(value.id,'账号 ID'),account=this.store.account(id);if(!account)throw new InputError('账号不存在');this.store.mutate(d=>{d.accounts=d.accounts.filter(a=>a.id!==id);delete d.health[id];delete d.quota[id];delete d.checkins[id];delete d.checkinChecks[id];d.accountPoolIds=d.accountPoolIds.filter(member=>member!==id);if(!d.accountPoolIds.length)d.autoSwitch=false;if(d.activeAccountId===id)d.activeAccountId=d.accounts[0]?.id??null});retireAccountScheduler(id);this.clearProjectResolution(id);this.accountPool.clear(id);this.accountAuthFailures.delete(id);this.checkinPending.get(id)?.controller.abort();this.accountCheckPending.get(id)?.controller.abort();this.record('account.remove','success',{category:'account',source:'manual',...this.accountActivity(account)});this.notify();return{ok:true}}
       case'/accounts/check':{if(value.automatic!==undefined&&typeof value.automatic!=='boolean')throw new InputError('自动检查标记必须为布尔值');const automatic=value.automatic===true;if(value.id!==undefined){const id=text(value.id,'账号 ID'),a=this.store.account(id);if(!a)throw new InputError('账号不存在');return{ok:true,id,health:await this.checkAccount(a,automatic),checkinCheck:this.store.snapshot('checkinChecks').checkinChecks[id]}}const accounts=this.store.snapshot('accounts').accounts;if(!accounts.length)throw new InputError('请先登录豆包账号');const checks=[];for(const a of accounts)checks.push({id:a.id,health:await this.checkAccount(a,automatic),checkinCheck:this.store.snapshot('checkinChecks').checkinChecks[a.id]});return{ok:true,checks}}
       case'/quota/refresh':{const account=this.getAccount();try{const result=await this.currentQuota(true);this.record('quota.refresh','success',{category:'quota',source:'manual',...this.accountActivity(account)});return result}catch(error){this.recordError('quota.refresh',error,{category:'quota',source:'manual',...this.accountActivity(account)});throw error}}
       case'/quotas/refresh':return this.refreshAllQuotas()

@@ -198,3 +198,26 @@ test('guard state is fresh for the next generation', async () => {
   const rows = await collect(f.adapter.stream({ model: model.id }))
   assert.ok(rows.some(row => row.type === 'reasoning-delta' && row.text === 'Normal new reasoning'))
 })
+
+test('resolves a name-only project once, before a new conversation, and not on continuation', async () => {
+  const calls: WorkChatOptions[] = []
+  let resolved = 0
+  const client = new DoubaoClient({ session })
+  client.streamWorkChat = async function* (_prompt, options) {
+    calls.push(options)
+    yield { conversation: { conversationId: 'project-thread' } }
+    yield { done: true }
+  }
+  const adapter = createDoubaoAdapter({
+    getAccount: () => account, getModels: () => [model], createClient: () => client,
+    conversations: new MemoryConversationStore(),
+    project: () => undefined,
+    resolveProject: async resolvedAccount => { assert.equal(resolvedAccount.id, account.id); resolved++; return { projectId: 'p1', projectName: 'Alpha' } },
+  })
+  const one = { model: model.id, sessionId: 'host', messages: [{ role: 'user', content: 'one' }] } satisfies GenerateOptions
+  await collect(adapter.stream(one))
+  await collect(adapter.stream({ ...one, messages: [{ role: 'user', content: 'two' }] }))
+  assert.equal(resolved, 1)
+  assert.deepEqual(calls[0].project, { projectId: 'p1', projectName: 'Alpha' })
+  assert.equal(calls[1].project, undefined)
+})
