@@ -54,7 +54,7 @@ for (const entry of ['login', 'import'] as const) test(`verified ${entry} resume
   vi.useFakeTimers()
   const f = fixture(t), scheduler = getAccountScheduler(f.account.id), controller = new AbortController()
   const originalEpoch = scheduler.epoch
-  const oldClient = new DoubaoClient({ session: session('first'), accountId: f.account.id, fetch: async () => { assert.fail('obsolete client must not dispatch') } })
+  const oldClient = new DoubaoClient({ session: session('first'), accountId: f.account.id, requestForTests: async () => { assert.fail('obsolete client must not dispatch') } })
   let replayed = 0
   await scheduler.acquire(controller.signal)
   const staleRequest = scheduler.acquire(controller.signal).then(() => { replayed++ })

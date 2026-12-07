@@ -1,37 +1,52 @@
 /**
  * Signed-request bridge through the official Doubao desktop client.
  *
- * Doubao's risk engine wants an `a_bogus` + `msToken` pair on every request once
- * the account is under scrutiny. Both are minted by native code inside the
- * official client: its page's own `fetch` is wrapped by a preload hook that
- * appends them, and no script on disk carries the algorithm. A plain Node request
- * is therefore refused with 710022004 no matter how closely it imitates the
- * client's payload.
+ * The official client's own fetch hook supplies its runtime request signature;
+ * this plugin does not implement that algorithm. A signed page request can
+ * resolve a direct-request refusal, but does not guarantee upstream acceptance.
  *
  * This module drives the client over the DevTools protocol and lets the page
  * perform the fetch itself, so its own hook adds the signature. Each body chunk
  * is pushed back through a Runtime binding as soon as it arrives, which keeps
- * streaming intact. The bridge is optional infrastructure: when no client is
- * reachable the caller keeps the direct request and reports the refusal.
+ * streaming intact. The caller supplies the expected account; guarded requests
+ * verify it in the same page execution context before dispatching business work.
  */
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { join, posix } from 'node:path'
-import { record } from './protocol.js'
+import { PATHS, record } from './protocol.js'
 
 export const DEFAULT_BRIDGE_PORT = 9222
 const PUSH_BINDING = '__dshDoubaoDockPush'
 const SESSION_VAR = '__dshDoubaoDockSession'
 
 export interface BridgeJsonResult { status: number; text: string }
+export interface BridgeResponseMetadata { status: number; contentType: string }
+/** Fixed page-request header profiles; session headers are never forwarded. */
+export type BridgeJsonProtocol = 'json' | 'im'
+export type BridgeIdentityErrorCode = 'BRIDGE_ACCOUNT_MISMATCH' | 'BRIDGE_IDENTITY_UNCONFIRMED'
+
+/** Fixed diagnostics only: page identities and response bodies never cross this boundary. */
+export class BridgeIdentityError extends Error {
+  constructor(readonly code: BridgeIdentityErrorCode) {
+    super(code === 'BRIDGE_ACCOUNT_MISMATCH'
+      ? '官方页面当前账号与所选账号不一致，本轮未发送业务请求。'
+      : '无法核验实际代发页面的登录账号，本轮未发送业务请求。')
+    this.name = 'BridgeIdentityError'
+  }
+}
+
+function identityErrorCode(value: unknown): BridgeIdentityErrorCode | undefined {
+  return value === 'BRIDGE_ACCOUNT_MISMATCH' || value === 'BRIDGE_IDENTITY_UNCONFIRMED' ? value : undefined
+}
 
 export interface BridgeTransport {
   available(port: number): Promise<boolean>
   ensure(port: number, options?: BridgeEnsureOptions): Promise<boolean>
-  stream(url: string, body: string, port: number, signal?: AbortSignal): AsyncIterable<string>
-  json(url: string, body: string | undefined, port: number, signal?: AbortSignal): Promise<BridgeJsonResult>
+  stream(url: string, body: string, port: number, signal?: AbortSignal, onResponse?: (response: BridgeResponseMetadata) => void, expectedUserId?: string): AsyncIterable<string>
+  json(url: string, body: string | undefined, port: number, signal?: AbortSignal, protocol?: BridgeJsonProtocol, expectedUserId?: string): Promise<BridgeJsonResult>
 }
 
 interface Target { type?: unknown; url?: unknown; webSocketDebuggerUrl?: unknown }
@@ -406,8 +421,64 @@ async function cleanupPageRequest(cdp: Cdp, session: string, binding?: string): 
   }
 }
 
+/** Runs in the very execution context that will dispatch the business fetch. */
+function pageIdentityGuard(url: string, expectedUserId?: string, preserveRefusal = false): { program: string; reuse: boolean } {
+  if (expectedUserId === undefined) return { program: '', reuse: false }
+  let official = false, reuse = false
+  const identityUrl = new URL(PATHS.identity, 'https://www.doubao.com')
+  try {
+    const target = new URL(url)
+    official = target.origin === 'https://www.doubao.com' && !target.username && !target.password
+    reuse = official && target.pathname === PATHS.identity
+    const aid = target.searchParams.get('aid')
+    if (aid) identityUrl.searchParams.set('aid', aid)
+    identityUrl.searchParams.set('device_platform', 'web')
+  } catch { /* A guarded request with an invalid URL stops before any fetch. */ }
+  const expectedValid = typeof expectedUserId === 'string' && expectedUserId.length > 0 && expectedUserId.length <= 200 && !/[\u0000-\u001f\u007f]/.test(expectedUserId)
+  return { reuse, program: `
+    const identityFailure = (code = 'BRIDGE_IDENTITY_UNCONFIRMED') => { const error = new Error(code); error.bridgeIdentityCode = code; return error }
+    let page
+    try { page = new URL(window.location.href) } catch { throw identityFailure() }
+    const officialPage = !page.username && !page.password && (page.origin === 'https://www.doubao.com' || (page.protocol === 'doubao:' && page.hostname === 'doubao-chat' && !page.port))
+    if (!${JSON.stringify(official && expectedValid)} || !officialPage) throw identityFailure()
+    let verifiedIdentityResult
+    try {
+      ctl.signal.throwIfAborted()
+      const identityResponse = await fetch(${JSON.stringify(reuse ? url : identityUrl.toString())}, { method: 'GET', headers: {}, signal: ctl.signal, redirect: 'error' })
+      const identityText = await identityResponse.text()
+      ctl.signal.throwIfAborted()
+      if (identityResponse.redirected || window.location.href !== page.href) throw identityFailure()
+      const identityResult = { status: identityResponse.status, text: identityText }
+      if (identityResponse.status !== 200) {
+        if (${JSON.stringify(preserveRefusal && reuse)} && identityResponse.status >= 100 && identityResponse.status <= 599) return identityResult
+        throw identityFailure()
+      }
+      const identityPayload = JSON.parse(identityText)
+      const identityData = identityPayload && typeof identityPayload === 'object' && !Array.isArray(identityPayload) ? identityPayload.data : undefined
+      if (!identityPayload || typeof identityPayload !== 'object' || Array.isArray(identityPayload)) throw identityFailure()
+      const codes = [identityPayload.code, identityPayload.error_code, identityPayload.status_code, identityData?.code, identityData?.error_code, identityData?.status_code]
+      if (codes.some(code => code !== undefined && code !== 0 && code !== '0')) {
+        const refusal = codes.some(code => (typeof code === 'number' && Number.isSafeInteger(code) && code !== 0) || (typeof code === 'string' && /^-?\\d+$/.test(code) && Number.isSafeInteger(Number(code)) && Number(code) !== 0))
+        if (${JSON.stringify(preserveRefusal && reuse)} && refusal) return identityResult
+        throw identityFailure()
+      }
+      if (!identityData || typeof identityData !== 'object' || Array.isArray(identityData)) throw identityFailure()
+      const rawUserId = identityData.user_id_str ?? identityData.user_id ?? identityData.uid
+      const actualUserId = typeof rawUserId === 'string' ? rawUserId : typeof rawUserId === 'number' && Number.isSafeInteger(rawUserId) && rawUserId >= 0 ? String(rawUserId) : undefined
+      if (!actualUserId || actualUserId.length > 200 || /[\\u0000-\\u001f\\u007f]/.test(actualUserId) || typeof identityData.name !== 'string' || !identityData.name.trim()) throw identityFailure()
+      if (actualUserId !== ${JSON.stringify(expectedUserId)}) throw identityFailure('BRIDGE_ACCOUNT_MISMATCH')
+      verifiedIdentityResult = { status: identityResponse.status, text: identityText }
+    } catch (error) {
+      if (error && error.bridgeIdentityCode === 'BRIDGE_ACCOUNT_MISMATCH') throw error
+      throw identityFailure()
+    }
+    ctl.signal.throwIfAborted()
+` }
+}
+
 /** The program that runs inside the client page; the preload hook signs this fetch. */
-export function streamPageProgram(url: string, body: string, binding = PUSH_BINDING, session = SESSION_VAR): string {
+export function streamPageProgram(url: string, body: string, binding = PUSH_BINDING, session = SESSION_VAR, expectedUserId?: string): string {
+  const identity = pageIdentityGuard(url, expectedUserId)
   return `(() => {
   const push = window.${binding}
   const send = (o) => { try { push(JSON.stringify(o)) } catch (e) {} }
@@ -415,10 +486,13 @@ export function streamPageProgram(url: string, body: string, binding = PUSH_BIND
   window.${session} = { cancel: () => ctl.abort() }
   const timer = setTimeout(() => ctl.abort(), 180000)
   ;(async () => {
+    let reader
     try {
-      const res = await fetch(${JSON.stringify(url)}, { method: 'POST', headers: { 'Content-Type': 'application/json', 'agw-js-conv': 'str' }, body: ${JSON.stringify(body)}, signal: ctl.signal })
-      if (!res.ok || !res.body) { send({ t: 'x', m: 'http ' + res.status }); return }
-      const reader = res.body.getReader()
+      ${identity.program}
+      const res = await fetch(${JSON.stringify(url)}, { method: 'POST', headers: { 'Content-Type': 'application/json', 'agw-js-conv': 'str' }, body: ${JSON.stringify(body)}, signal: ctl.signal, redirect: 'error' })
+      send({ t: 'h', s: res.status, c: res.headers.get('content-type') ?? '' })
+      if (!res.body) { send({ t: 'e' }); return }
+      reader = res.body.getReader()
       const dec = new TextDecoder()
       for (;;) {
         const { value, done } = await reader.read()
@@ -427,33 +501,47 @@ export function streamPageProgram(url: string, body: string, binding = PUSH_BIND
       }
       const tail = dec.decode()
       if (tail) send({ t: 'c', d: tail })
-      reader.cancel().catch(() => {})
       send({ t: 'e' })
-    } catch (e) { send({ t: 'x', m: String(e) }) }
-    finally { clearTimeout(timer); delete window.${session} }
+    } catch (e) { send(e && (e.bridgeIdentityCode === 'BRIDGE_ACCOUNT_MISMATCH' || e.bridgeIdentityCode === 'BRIDGE_IDENTITY_UNCONFIRMED') ? { t: 'x', c: e.bridgeIdentityCode } : { t: 'x', m: String(e) }) }
+    finally { reader?.cancel().catch(() => {}); clearTimeout(timer); delete window.${session} }
   })()
   return 'ok'
 })()`
 }
 
-export function jsonPageProgram(url: string, body?: string, session = SESSION_VAR): string {
+export function jsonPageProgram(url: string, body?: string, session = SESSION_VAR, protocol: BridgeJsonProtocol = 'json', expectedUserId?: string): string {
+  // Only the identity read itself can return an upstream refusal to the client
+  // classifier. A business request's internal guard must always stop dispatch.
+  const identity = pageIdentityGuard(url, expectedUserId, body === undefined)
+  let im = false
+  if (protocol === 'im') {
+    try {
+      const target = new URL(url)
+      im = target.origin === 'https://www.doubao.com' && target.pathname.startsWith('/im/')
+    } catch { /* Invalid URLs retain the ordinary JSON profile. */ }
+  }
+  const headers = im
+    ? { 'Content-Type': 'application/json; encoding=utf-8', 'agw-js-conv': 'str' }
+    : { 'Content-Type': 'application/json', 'agw-js-conv': 'str' }
   const init = body === undefined
-    ? `{ method: 'GET', headers: {}, signal: ctl.signal }`
-    : `{ method: 'POST', headers: ${JSON.stringify({ 'Content-Type': 'application/json', 'agw-js-conv': 'str' })}, body: ${JSON.stringify(body)}, signal: ctl.signal }`
+    ? `{ method: 'GET', headers: {}, signal: ctl.signal, redirect: 'error' }`
+    : `{ method: 'POST', headers: ${JSON.stringify(headers)}, body: ${JSON.stringify(body)}, signal: ctl.signal, redirect: 'error' }`
   return `(async () => {
   const ctl = new AbortController()
   window.${session} = { cancel: () => ctl.abort() }
   const timer = setTimeout(() => ctl.abort(), 30000)
   try {
+    ${identity.program}
+    ${identity.reuse && body === undefined ? 'return verifiedIdentityResult' : ''}
     const res = await fetch(${JSON.stringify(url)}, ${init})
     const text = await res.text()
     return { status: res.status, text }
-  } catch (e) { return { status: 0, text: String(e) } }
+  } catch (e) { return e && (e.bridgeIdentityCode === 'BRIDGE_ACCOUNT_MISMATCH' || e.bridgeIdentityCode === 'BRIDGE_IDENTITY_UNCONFIRMED') ? { status: 0, text: '', identityError: e.bridgeIdentityCode } : { status: 0, text: String(e) } }
   finally { clearTimeout(timer); delete window.${session} }
 })()`
 }
 
-export async function* bridgeStream({ url, body, port = DEFAULT_BRIDGE_PORT, signal }: { url: string; body: string; port?: number; signal?: AbortSignal }): AsyncIterable<string> {
+export async function* bridgeStream({ url, body, port = DEFAULT_BRIDGE_PORT, signal, onResponse, expectedUserId }: { url: string; body: string; port?: number; signal?: AbortSignal; onResponse?: (response: BridgeResponseMetadata) => void; expectedUserId?: string }): AsyncIterable<string> {
   if (signal?.aborted) throw signal.reason ?? new Error('aborted')
   const cdp = await connect(port, signal)
   if (!cdp) throw new Error('no doubao client listening')
@@ -464,6 +552,7 @@ export async function* bridgeStream({ url, body, port = DEFAULT_BRIDGE_PORT, sig
   let notify: (() => void) | undefined
   let finished = false
   let failure: Error | undefined
+  let responseSeen = false
   let cleanupSent: Promise<void> | undefined
   const cleanup = (): Promise<void> => cleanupSent ??= cleanupPageRequest(cdp, session, binding)
   const wake = (): void => { const wake = notify; notify = undefined; wake?.() }
@@ -474,9 +563,19 @@ export async function* bridgeStream({ url, body, port = DEFAULT_BRIDGE_PORT, sig
     if (params?.name !== binding) return
     let payload: Record<string, unknown> | undefined
     try { payload = record(JSON.parse(String(params.payload ?? 'null'))) } catch { return }
-    if (payload?.t === 'c' && typeof payload.d === 'string') queue.push(payload.d)
+    if (payload?.t === 'h' && !responseSeen && typeof payload.s === 'number' && Number.isInteger(payload.s) && payload.s >= 100 && payload.s <= 599 && typeof payload.c === 'string') {
+      responseSeen = true
+      try { onResponse?.({ status: payload.s, contentType: payload.c }) }
+      catch (error) { finished = true; failure = error instanceof Error ? error : new Error('client response handler failed'); wake() }
+    }
+    else if (payload?.t === 'c' && typeof payload.d === 'string') queue.push(payload.d)
     else if (payload?.t === 'e') { finished = true; wake() }
-    else if (payload?.t === 'x') { finished = true; failure = new Error(String(payload.m ?? 'client request failed')); wake() }
+    else if (payload?.t === 'x') {
+      finished = true
+      const code = identityErrorCode(payload.c)
+      failure = code ? new BridgeIdentityError(code) : new Error(String(payload.m ?? 'client request failed'))
+      wake()
+    }
   })
   const onAbort = (): void => {
     finished = true
@@ -489,7 +588,7 @@ export async function* bridgeStream({ url, body, port = DEFAULT_BRIDGE_PORT, sig
   try {
     await cdp.send('Runtime.enable', {}, signal)
     await cdp.send('Runtime.addBinding', { name: binding }, signal)
-    const started = await cdp.send('Runtime.evaluate', { expression: streamPageProgram(url, body, binding, session), returnByValue: true }, signal)
+    const started = await cdp.send('Runtime.evaluate', { expression: streamPageProgram(url, body, binding, session, expectedUserId), returnByValue: true }, signal)
     if (started.exceptionDetails) throw new Error('client rejected the request program')
     watchdog = setTimeout(() => { if (finished) return; finished = true; failure = new Error('client bridge timed out waiting for the response to finish'); wake() }, 200_000)
     watchdog.unref?.()
@@ -509,7 +608,7 @@ export async function* bridgeStream({ url, body, port = DEFAULT_BRIDGE_PORT, sig
   }
 }
 
-export async function bridgeJson({ url, body, port = DEFAULT_BRIDGE_PORT, signal }: { url: string; body?: string; port?: number; signal?: AbortSignal }): Promise<BridgeJsonResult> {
+export async function bridgeJson({ url, body, port = DEFAULT_BRIDGE_PORT, signal, protocol, expectedUserId }: { url: string; body?: string; port?: number; signal?: AbortSignal; protocol?: BridgeJsonProtocol; expectedUserId?: string }): Promise<BridgeJsonResult> {
   if (signal?.aborted) throw signal.reason ?? new Error('aborted')
   const cdp = await connect(port, signal)
   if (!cdp) throw new Error('no doubao client listening')
@@ -519,10 +618,12 @@ export async function bridgeJson({ url, body, port = DEFAULT_BRIDGE_PORT, signal
   const onAbort = (): void => { void cleanup() }
   signal?.addEventListener('abort', onAbort, { once: true })
   try {
-    const result = await cdp.send('Runtime.evaluate', { expression: jsonPageProgram(url, body, session), awaitPromise: true, returnByValue: true }, signal)
-    const value = record(result.result)?.value as BridgeJsonResult | undefined
+    const result = await cdp.send('Runtime.evaluate', { expression: jsonPageProgram(url, body, session, protocol, expectedUserId), awaitPromise: true, returnByValue: true }, signal)
+    const value = record(record(result.result)?.value)
+    const code = identityErrorCode(value?.identityError)
+    if (code) throw new BridgeIdentityError(code)
     if (!value || typeof value.status !== 'number' || typeof value.text !== 'string') throw new Error('client bridge returned no result')
-    return value
+    return { status: value.status, text: value.text }
   } finally {
     signal?.removeEventListener('abort', onAbort)
     await cleanup()
@@ -533,6 +634,6 @@ export async function bridgeJson({ url, body, port = DEFAULT_BRIDGE_PORT, signal
 export const liveBridge: BridgeTransport = {
   available: bridgeAvailable,
   ensure: ensureBridge,
-  stream: async function* (url, body, port, signal) { yield* bridgeStream({ url, body, port, signal }) },
-  json: (url, body, port, signal) => bridgeJson({ url, body, port, signal }),
+  stream: async function* (url, body, port, signal, onResponse, expectedUserId) { yield* bridgeStream({ url, body, port, signal, onResponse, expectedUserId }) },
+  json: (url, body, port, signal, protocol, expectedUserId) => bridgeJson({ url, body, port, signal, protocol, expectedUserId }),
 }

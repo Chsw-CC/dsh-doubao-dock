@@ -8,6 +8,7 @@ import { hostname } from 'node:os'
 import type { ModelConfig, QuotaSummary } from '../types.js'
 import type { WorkConversation } from '../conversations.js'
 import { DEFAULT_CONTEXT_WINDOW } from '../model-context.js'
+import { requiresSubscription } from '../model-access.js'
 import type { UploadedWorkImage } from './image-input.js'
 
 export const DOUBAO_ORIGIN = 'https://www.doubao.com'
@@ -101,6 +102,7 @@ export function parseModels(payload: unknown): ModelConfig[] {
         // Only claim reasoning when the live menu provides its supported effort ladder.
         contextWindow: DEFAULT_CONTEXT_WINDOW, maxTokens: 8192, images: false, reasoning: levels.length > 0, tools: true, thinking: levels.length > 0 ? 'enabled' : 'disabled',
         ...(tags.length ? { badge: tags.join(' · ') } : {}),
+        ...(requiresSubscription({ name }) ? { subscriptionRequired: true } : {}),
         ...(levels.length ? { reasoningLevels: uniqueReasoningLevels(levels) } : {}),
       })
     }

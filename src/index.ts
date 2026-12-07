@@ -5,6 +5,7 @@ import { DockService, ROUTE_PREFIX } from './service.js'
 import { handleHttp, ROUTES } from './http.js'
 import { FileConversationStore } from './conversations.js'
 import { bridgeRestartAllowed } from './doubao/bridge.js'
+import { requiresSubscription } from './model-access.js'
 export const name='dsh-doubao-dock'
 export const inject=['llm']
 export const Config=z.object({
@@ -12,6 +13,7 @@ export const Config=z.object({
   autoRestartRunning:z.boolean().default(bridgeRestartAllowed()).description('豆包已运行但未开启调试端口时自动退出并重启（默认关闭，可能影响其他会话）'),
   projectId:z.string().default('').description('新建豆包会话归入的项目 ID（纯数字；留空表示不归档）'),
   projectName:z.string().default('').description('项目名称（项目 ID 为空时按名称查找，不存在则创建）'),
+  allowedPluginTools:z.array(z.string()).default([]).description('额外开放给豆包的工具完整名称（默认隔离其他插件；仅放行本轮 Harness 已声明的同名工具，不支持通配符）'),
 })
 const envBoolean=(key:string,fallback:boolean):boolean=>{const value=process.env[key];return value===undefined?fallback:!/^(0|false|off|no)$/i.test(value.trim())}
 const envPort=(key:string,fallback:number):number=>{const value=Number(process.env[key]);return Number.isInteger(value)&&value>0&&value<65536?value:fallback}
@@ -27,27 +29,34 @@ interface HostContext {
   emit(event:string,provider:string):unknown
   inject(services:string[],callback:(ctx:WebContext)=>void):unknown
 }
+interface HostPeer {
+  readonly principal:{readonly kind:string}
+  readonly signal:AbortSignal
+}
 interface WebContext {
   effect(callback:()=>unknown,label?:string):unknown
-  connection:{requestRejection(req:IncomingMessage):401|403|undefined}
-  webServer:{register(route:{kind:'exact';path:string;handler:(req:IncomingMessage,res:ServerResponse)=>void}):()=>void}
+  connection:{admit(req:IncomingMessage):{peer:HostPeer}|{rejection:401|403|503}}
+  webServer:{register(route:{kind:'exact';path:string;auth:'required';handler:(req:IncomingMessage,res:ServerResponse,peer?:HostPeer)=>void|Promise<void>}):()=>void}
 }
-export function apply(ctx:HostContext,config:{enabled?:boolean;autoRestartRunning?:boolean;projectId?:string;projectName?:string}={}) {
+export function apply(ctx:HostContext,config:{enabled?:boolean;autoRestartRunning?:boolean;projectId?:string;projectName?:string;allowedPluginTools?:string[]}={}) {
   if(config.enabled===false)return
   const conversations=new FileConversationStore()
-  const clientOptions={desktopIdentity:envBoolean('DOUBAO_DOCK_DESKTOP_IDENTITY',true),bridge:envBoolean('DOUBAO_DOCK_SIGNED_BRIDGE',true),bridgePort:envPort('DOUBAO_DOCK_BRIDGE_PORT',9222),autoRestartRunning:config.autoRestartRunning??bridgeRestartAllowed()}
+  const clientOptions={desktopIdentity:envBoolean('DOUBAO_DOCK_DESKTOP_IDENTITY',true),bridge:envBoolean('DOUBAO_DOCK_SIGNED_BRIDGE',true),bridgePolicy:'strict' as const,bridgePort:envPort('DOUBAO_DOCK_BRIDGE_PORT',9222),autoRestartRunning:config.autoRestartRunning??bridgeRestartAllowed()}
   const service=new DockService({clientOptions,projectId:config.projectId,projectName:config.projectName,onModelsUpdated:()=>{ctx.emit('llm/models-updated','doubao')}})
-  const adapter=createDoubaoAdapter({clientOptions,getAccount:service.getAccount,getModels:service.getModels,isAccountCurrent:service.isAccountCurrent,bindAccountPool:service.bindAccountPool,project:service.project,resolveProject:service.resolveProject,conversations,attachments:()=>ctx.get('attachments') as ReturnType<NonNullable<AdapterDeps['attachments']>>,onError:(error,account)=>{try{if(account)service.reportAccountError(account,error)}catch{/* Status persistence must not replace the original error. */}try{service.recordRequestError(error,account)}catch{/* Never replace a generation error with a logging error. */}}})
+  const adapter=createDoubaoAdapter({clientOptions,allowedPluginTools:config.allowedPluginTools,getAccount:service.getAccount,getModels:service.getModels,isAccountCurrent:service.isAccountCurrent,bindAccountPool:service.bindAccountPool,project:service.project,resolveProject:service.resolveProject,conversations,attachments:()=>ctx.get('attachments') as ReturnType<NonNullable<AdapterDeps['attachments']>>,onError:(error,account)=>{try{if(account)service.reportAccountError(account,error)}catch{/* Status persistence must not replace the original error. */}try{service.recordRequestError(error,account)}catch{/* Never replace a generation error with a logging error. */}}})
   const settingsNs=ctx.fiber?.entry?.options?.id || name
   ctx.effect(()=>ctx.llm.registerAdapter(['doubao'],adapter),'doubao: native adapter')
   ctx.effect(()=>ctx.llm.registerConfigurableProviders([{provider:'doubao',displayName:'豆包工作 · Doubao Work',settingsNs,settingsPath:[],declared:false}]),'doubao: provider directory')
-  ctx.effect(()=>ctx.llm.registerModelDiscovery(settingsNs,async()=>service.getModels().map(m=>({id:m.id,name:m.name,contextWindow:m.contextWindow,maxTokens:m.maxTokens,inputModalities:m.images?['text','image']:['text']}))),'doubao: model discovery')
+  ctx.effect(()=>ctx.llm.registerModelDiscovery(settingsNs,async()=>service.getModels().map(m=>({id:m.id,name:requiresSubscription(m)?`${m.name}（订阅专享）`:m.name,contextWindow:m.contextWindow,maxTokens:m.maxTokens,inputModalities:m.images?['text','image']:['text']}))),'doubao: model discovery')
   ctx.effect(()=>()=>service.dispose(),'doubao: login lifecycle')
   ctx.inject(['webServer','connection'],webCtx=>{
-    for(const path of ROUTES)webCtx.effect(()=>webCtx.webServer.register({kind:'exact',path:ROUTE_PREFIX+path,handler:(req,res)=>{
-      const rejection=webCtx.connection.requestRejection(req)
-      if(rejection!==undefined){res.statusCode=rejection;res.end();return}
-      void handleHttp(service,req,res)
+    for(const path of ROUTES)webCtx.effect(()=>webCtx.webServer.register({kind:'exact',path:ROUTE_PREFIX+path,auth:'required',handler:(req,res,peer)=>{
+      // New hosts pass their admitted Peer; older hosts require explicit admission.
+      const admission=peer===undefined?webCtx.connection.admit(req):{peer}
+      if('rejection' in admission){res.statusCode=admission.rejection;res.end();return}
+      if(admission.peer.signal.aborted){res.statusCode=401;res.end();return}
+      if(admission.peer.principal.kind!=='owner'){res.statusCode=403;res.end();return}
+      return handleHttp(service,req,res)
     }}),`doubao: ${path}`)
   })
 }
