@@ -152,13 +152,47 @@ test('normal model image results remain visible instead of finishing with an emp
   assert.match(textOf(rows), /fixture.invalid\/image.png/)
 })
 
+const imageParagraphCases = [
+  { label: 'no trailing newline', text: '已生成，告诉我即可。', prefix: '已生成，告诉我即可。\n\n' },
+  { label: 'one trailing newline', text: '已生成，告诉我即可。\n', prefix: '已生成，告诉我即可。\n\n' },
+  { label: 'existing paragraph break', text: '已生成，告诉我即可。\n\n', prefix: '已生成，告诉我即可。\n\n' },
+  { label: 'images only', text: '', prefix: '' },
+]
+const imageParagraphModels = [
+  { mode: 'image alias', selected: imageModel },
+  { mode: 'ordinary model with tools', selected: { ...model, tools: true } },
+]
+test.each(imageParagraphModels.flatMap(configured => imageParagraphCases.flatMap(paragraph => [1, 2].map(count => ({ ...configured, ...paragraph, count })))))
+('generated images follow all streamed text in separate paragraphs ($mode, $label, $count images)', async ({ selected, text, prefix, count }) => {
+  const images = [
+    { url: 'https://fixture.invalid/first.png' },
+    { url: 'https://fixture.invalid/second.png' },
+  ].slice(0, count)
+  const f = fixture(async function* () {
+    const split = Math.floor(text.length / 2)
+    if (split) yield { text: text.slice(0, split) }
+    yield { images }
+    if (text.slice(split)) yield { text: text.slice(split) }
+    yield { done: true }
+  }, selected)
+  const rows = await collect(f.adapter.stream({ model: selected.id, tools: [{ name: 'read_file' }] }))
+  const expected = prefix + (count === 1
+    ? '![生成图片](https://fixture.invalid/first.png)'
+    : '![生成图片](https://fixture.invalid/first.png)\n\n![生成图片](https://fixture.invalid/second.png)')
+  assert.equal(textOf(rows), expected)
+  assert.deepEqual(rows.filter(row => row.type === 'block-end' && row.block.type === 'text'), [
+    { type: 'block-end', index: 0, block: { type: 'text', text: expected } },
+  ])
+  assert.deepEqual(rows.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+})
+
 test.each([model, imageModel])('captured rich media results reach Harness once with the final original URL ($id)', async selected => {
   const frame = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
-  const client = new DoubaoClient({ session: { ...session, query: { aid: 'fixture-app', device_id: 'fixture-device' } }, bridge: false, desktopIdentity: false, fetch: async () => new Response(
+  const client = new DoubaoClient({ session: { ...session, query: { aid: 'fixture-app', device_id: 'fixture-device' } }, bridge: false, desktopIdentity: false, requestForTests: async () => new Response(
     frame('STREAM_CHUNK', { block_type: 10010, parent_id: 'thinking', content: { gen_image_block: {
       summary: '已完成图片生成', images: [{ uri: 'https://fixture.invalid/tool-image.png', full_size_url: ['https://fixture.invalid/tool-image.png'] }],
     } }, is_finish: true })
-    + frame('STREAM_CHUNK', { block_type: 10000, content: { text_block: { text: '已生成。\n\n' } } })
+    + frame('STREAM_CHUNK', { block_type: 10000, content: { text_block: { text: '已生成。' } } })
     + frame('STREAM_CHUNK', richMediaImageBlock)
     + frame('STREAM_CHUNK', richMediaImageBlock)
     + frame('SSE_REPLY_END', { end_type: 3 }),

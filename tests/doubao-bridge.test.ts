@@ -1,5 +1,6 @@
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +9,7 @@ import { candidateUserDataDirs, findDesktopIdentity, readLocalStateIdentity } fr
 import { BridgeStartupError, bridgeRestartAllowed, ensureBridge, forgetBridgeAttempts, jsonPageProgram, pickTarget, streamPageProgram, type BridgeEnsureOptions, type BridgeTransport } from '../src/doubao/bridge.js'
 import { publicError } from '../src/service.js'
 import { PATHS } from '../src/doubao/protocol.js'
+import { resetAccountScheduler, resumeAccountScheduler } from '../src/doubao/request-scheduler.js'
 import type { DoubaoSessionSecret, ModelConfig } from '../src/types.js'
 
 const session: DoubaoSessionSecret = { cookie: 'sessionid=private-session', userAgent: 'Own Browser/1', referer: 'https://www.doubao.com/chat/', secChUa: '"Chromium";v="147"', query: { aid: 'own-aid', device_id: 'own-device', fp: 'own-fp' }, capturedAt: '2026-12-06' }
@@ -16,7 +18,6 @@ const frame = (event: string, data: unknown): string => `id: 1\nevent: ${event}\
 const textBlock = (text: string, id = 'answer', parent = '', type = 10000): unknown => ({ block_type: type, block_id: id, parent_id: parent, content: { text_block: { text } } })
 const end = frame('SSE_REPLY_END', { end_type: 3 })
 const collect = async (stream: AsyncIterable<WorkStreamEvent>): Promise<WorkStreamEvent[]> => { const out: WorkStreamEvent[] = []; for await (const event of stream) out.push(event); return out }
-const riskResponse = (): Response => Response.json({ code: 710022004, msg: 'verify', decision: { type: 'verify' } }, { status: 429, headers: { 'content-type': 'application/json' } })
 const identityText = (userId: string): string => JSON.stringify({ data: { name: '测试账号', user_id_str: userId, error_code: 0 } })
 
 test('desktop identity reads only aha.device.device_id and derives the client fingerprint', () => {
@@ -77,123 +78,121 @@ test('a failed bridge launch is attempted once per port until its retry window p
   assert.equal(launches, 1)
 })
 
-test('a risk refusal is retried through the signed client bridge before it can pause the account', async () => {
-  let direct = 0
+test.each(['http-risk', 'json-risk', 'sse-risk'] as const)('a signed %s refusal stops locally without a direct probe or generation replay', async refusal => {
+  let direct = 0, streamed = 0, identities = 0
+  const bridgeTransport: BridgeTransport = {
+    available: async () => true,
+    ensure: async () => true,
+    json: async () => { identities++; return { status: 200, text: identityText('u1') } },
+    stream: async function* (_url, _body, _port, _signal, onResponse, expectedUserId) {
+      streamed++
+      assert.equal(expectedUserId, 'u1')
+      onResponse?.({ status: refusal === 'http-risk' ? 429 : 200, contentType: refusal === 'sse-risk' ? 'text/event-stream' : 'application/json' })
+      if (refusal === 'sse-risk') yield frame('STREAM_ERROR', { error_code: 710022004, decision: { type: 'verify' } })
+      else yield JSON.stringify({ code: 710022004, decision: { type: 'verify' } })
+    },
+  }
+  const client = new DoubaoClient({ session, identity: { userId: 'u1' }, bridgeTransport,
+    fetch: async () => { direct++; throw new Error('unsigned request forbidden') },
+  })
+  await assert.rejects(collect(client.streamWorkChat('hi', { model, requestMode: 'chat' })), error => error instanceof WorkRiskDiagnosticError && error.code === 'RISK_CHALLENGE')
+  await assert.rejects(client.getQuota(), error => error instanceof DoubaoError && error.code === 'RISK_CHALLENGE' && error.local)
+  assert.equal(streamed, 1)
+  assert.equal(identities, 1, 'the paused client must not probe the account again')
+  assert.equal(direct, 0)
+})
+
+test('the default transport signs the first and following generations without a direct probe', async () => {
+  let direct = 0, streamed = 0
   const bridgeTransport: BridgeTransport = {
     available: async () => true,
     ensure: async () => true,
     json: async () => ({ status: 200, text: identityText('u1') }),
-    stream: async function * () { yield frame('STREAM_CHUNK', textBlock('好')); yield end },
-  }
-  const client = new DoubaoClient({ session, identity: { userId: 'u1', nickname: '测试账号' }, bridge: true, bridgeTransport, fetch: async () => { direct++; return riskResponse() } })
-  const events = await collect(client.streamWorkChat('hi', { model, requestMode: 'chat' }))
-  assert.equal(events.map(event => event.text ?? '').join(''), '好')
-  assert.equal(direct, 1)
-})
-
-test('the bridge is used directly for the rest of the process after one signed success', async () => {
-  let direct = 0
-  let streamed = 0
-  const bridgeTransport: BridgeTransport = {
-    available: async () => true,
-    ensure: async () => true,
-    json: async () => ({ status: 200, text: identityText('u1') }),
-    stream: async function * () { streamed++; yield frame('STREAM_CHUNK', textBlock('好')); yield end },
-  }
-  const client = new DoubaoClient({ session, identity: { userId: 'u1', nickname: '测试账号' }, bridge: true, bridgeTransport, fetch: async () => { direct++; return riskResponse() } })
-  await collect(client.streamWorkChat('hi', { model, requestMode: 'chat' }))
-  await collect(client.streamWorkChat('again', { model, requestMode: 'chat' }))
-  assert.equal(direct, 1)
-  assert.equal(streamed, 2)
-})
-
-test('a client signed in to a different account never receives the request', async () => {
-  let direct = 0
-  let streamed = 0
-  const bridgeTransport: BridgeTransport = {
-    available: async () => true,
-    ensure: async () => true,
-    json: async () => ({ status: 200, text: identityText('someone-else') }),
-    stream: async function * () { streamed++; yield frame('STREAM_CHUNK', textBlock('好')); yield end },
-  }
-  const client = new DoubaoClient({ session, identity: { userId: 'u1', nickname: '测试账号' }, bridge: true, bridgeTransport, fetch: async () => { direct++; return riskResponse() } })
-  await assert.rejects(collect(client.streamWorkChat('hi', { model, requestMode: 'chat' })), (error: unknown) => error instanceof WorkRiskDiagnosticError && error.code === 'RISK_CHALLENGE')
-  assert.equal(direct, 1)
-  assert.equal(streamed, 0)
-})
-
-test('a bridge transport failure keeps the original risk refusal instead of masking it', async () => {
-  let direct = 0
-  const bridgeTransport: BridgeTransport = {
-    available: async () => true,
-    ensure: async () => true,
-    json: async () => ({ status: 200, text: identityText('u1') }),
-    stream: async function * () { throw new Error('bridge socket closed') },
-  }
-  const client = new DoubaoClient({ session, identity: { userId: 'u1', nickname: '测试账号' }, bridge: true, bridgeTransport, fetch: async () => { direct++; return riskResponse() } })
-  await assert.rejects(collect(client.streamWorkChat('hi', { model, requestMode: 'chat' })), (error: unknown) => error instanceof WorkRiskDiagnosticError && error.code === 'RISK_CHALLENGE')
-  assert.equal(direct, 1)
-})
-
-test('an SSE risk frame on HTTP 200 is retried through the signed bridge with a fresh idempotency key', async () => {
-  let direct = 0
-  let directKey = ''
-  let bridgeKey = ''
-  const bridgeTransport: BridgeTransport = {
-    available: async () => true,
-    ensure: async () => true,
-    json: async () => ({ status: 200, text: identityText('u1') }),
-    stream: async function * (_url: string, body: string) {
-      bridgeKey = String(JSON.parse(body).option.unique_key)
+    stream: async function* (_url, _body, _port, _signal, _onResponse, expectedUserId) {
+      streamed++
+      assert.equal(expectedUserId, 'u1')
       yield frame('STREAM_CHUNK', textBlock('好'))
       yield end
     },
   }
-  const client = new DoubaoClient({
-    session, identity: { userId: 'u1', nickname: '测试账号' }, bridge: true, bridgeTransport,
-    fetch: async (_url, init) => {
-      direct++
-      directKey = String(JSON.parse(String(init?.body)).option.unique_key)
-      return new Response(frame('STREAM_ERROR', { error_code: 710022004, decision: { type: 'verify' } }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
-    },
+  const client = new DoubaoClient({ session, identity: { userId: 'u1' }, bridgeTransport,
+    fetch: async () => { direct++; throw new Error('unsigned request forbidden') },
   })
-  const events = await collect(client.streamWorkChat('hi', { model, requestMode: 'chat' }))
-  assert.equal(events.map(event => event.text ?? '').join(''), '好')
-  assert.equal(direct, 1)
-  assert.notEqual(directKey, bridgeKey)
+  for (const prompt of ['hi', 'again']) {
+    const events = await collect(client.streamWorkChat(prompt, { model, requestMode: 'chat' }))
+    assert.equal(events.map(event => event.text ?? '').join(''), '好')
+  }
+  assert.equal(direct, 0)
+  assert.equal(streamed, 2)
 })
 
-test.each(['http-risk', 'sse-risk', 'json-risk'] as const)('task polling follows the bridge retry key after %s', async refusal => {
-  let directKey = ''
-  let bridgeKey = ''
-  const polledIds: string[] = []
+test('a different desktop account blocks generation even when the obsolete fallback policy is requested', async () => {
+  let direct = 0, streamed = 0
   const bridgeTransport: BridgeTransport = {
     available: async () => true,
     ensure: async () => true,
-    json: async (url, body) => {
+    json: async () => ({ status: 200, text: identityText('someone-else') }),
+    stream: async function* () { streamed++; yield frame('STREAM_CHUNK', textBlock('must not be sent')); yield end },
+  }
+  const client = new DoubaoClient({ session, identity: { userId: 'u1' }, bridgePolicy: 'fallback', bridgeTransport,
+    fetch: async () => { direct++; throw new Error('unsigned request forbidden') },
+  })
+  await assert.rejects(collect(client.streamWorkChat('hi', { model, requestMode: 'chat' })), error => error instanceof DoubaoError && error.code === 'BRIDGE_ACCOUNT_MISMATCH' && error.local)
+  assert.equal(direct, 0)
+  assert.equal(streamed, 0)
+})
+
+test('a dispatched signed generation connection failure stops after one attempt without a direct replay', async () => {
+  let direct = 0, streamed = 0
+  const bridgeTransport: BridgeTransport = {
+    available: async () => true,
+    ensure: async () => true,
+    json: async () => ({ status: 200, text: identityText('u1') }),
+    stream: async function* () { streamed++; throw new Error('private bridge socket closed after acceptance') },
+  }
+  const client = new DoubaoClient({ session, identity: { userId: 'u1' }, bridgeTransport,
+    fetch: async () => { direct++; throw new Error('unsigned request forbidden') },
+  })
+  await assert.rejects(collect(client.streamWorkChat('hi', { model, requestMode: 'chat' })), error => {
+    assert.ok(error instanceof DoubaoError)
+    assert.equal(error.code, 'BRIDGE_TRANSPORT')
+    assert.doesNotMatch(error.message, /private|socket/)
+    return true
+  })
+  assert.equal(streamed, 1)
+  assert.equal(direct, 0)
+})
+
+test('signed task ACK polling uses each original generation key without creating a replacement generation', async () => {
+  let direct = 0
+  const bridgeKeys: string[] = [], polledIds: string[] = []
+  const bridgeTransport: BridgeTransport = {
+    available: async () => true,
+    ensure: async () => true,
+    json: async (url, body, _port, _signal, _protocol, expectedUserId) => {
+      assert.equal(expectedUserId, 'u1')
       if (new URL(url).pathname === PATHS.identity) return { status: 200, text: identityText('u1') }
       assert.equal(new URL(url).pathname, PATHS.ack)
       polledIds.push(...JSON.parse(body!).msg_ids)
       return { status: 200, text: JSON.stringify({ code: 0, data: { msgs: [{ body: { agent_finished: true } }] } }) }
     },
-    stream: async function * (_url, body) {
-      bridgeKey = String(JSON.parse(body).option.unique_key)
+    stream: async function* (_url, body, _port, _signal, _onResponse, expectedUserId) {
+      assert.equal(expectedUserId, 'u1')
+      bridgeKeys.push(String(JSON.parse(body).option.unique_key))
       yield frame('STREAM_CHUNK', textBlock('好')) + end
     },
   }
-  const client = new DoubaoClient({
-    session, identity: { userId: 'u1' }, bridge: true, bridgeTransport,
-    fetch: async (_url, init) => {
-      directKey = String(JSON.parse(String(init?.body)).option.unique_key)
-      if (refusal === 'http-risk') return riskResponse()
-      if (refusal === 'json-risk') return Response.json({ code: 710022004, decision: { type: 'verify' } })
-      return new Response(frame('STREAM_ERROR', { error_code: 710022004, decision: { type: 'verify' } }), { headers: { 'content-type': 'text/event-stream' } })
-    },
+  const client = new DoubaoClient({ session, identity: { userId: 'u1' }, bridgeTransport,
+    fetch: async () => { direct++; throw new Error('unsigned task or ACK request forbidden') },
   })
-  const events = await collect(client.streamWorkChat('hi', { model, requestMode: 'task' }))
-  assert.equal(events.at(-1)?.done, true)
-  assert.notEqual(bridgeKey, directKey)
-  assert.deepEqual(polledIds, [`${bridgeKey}:own-device:own-aid:message:0`])
+  for (const prompt of ['first task', 'next task']) {
+    const events = await collect(client.streamWorkChat(prompt, { model, requestMode: 'task' }))
+    assert.equal(events.at(-1)?.done, true)
+  }
+  assert.equal(bridgeKeys.length, 2)
+  assert.notEqual(bridgeKeys[0], bridgeKeys[1])
+  assert.deepEqual(polledIds, bridgeKeys.map(key => `${key}:own-device:own-aid:message:0`))
+  assert.equal(direct, 0)
 })
 
 test('restarting the official client is opt-in', () => {
@@ -202,9 +201,10 @@ test('restarting the official client is opt-in', () => {
   assert.equal(bridgeRestartAllowed({ DOUBAO_DOCK_BRIDGE_RESTART: '1' }), true)
 })
 
-test('every generation prepares the bridge before sending and passes its explicit restart preference', async () => {
+test('every generation prepares and verifies the signer before dispatch and passes its explicit restart preference', async () => {
   for (const autoRestartRunning of [undefined, false, true]) {
     const order: string[] = []
+    let direct = 0
     const bridgeTransport: BridgeTransport = {
       available: async () => true,
       ensure: async (port, options) => {
@@ -215,30 +215,35 @@ test('every generation prepares the bridge before sending and passes its explici
         assert.ok(options?.signal instanceof AbortSignal)
         return true
       },
-      json: async () => { throw new Error('direct success needs no bridge request') },
-      stream: async function* () { throw new Error('direct success needs no bridge request') },
+      json: async (_url, _body, _port, _signal, _protocol, expectedUserId) => {
+        order.push('identity')
+        assert.equal(expectedUserId, 'u1')
+        return { status: 200, text: identityText('u1') }
+      },
+      stream: async function* () { order.push('signed-request'); yield frame('STREAM_CHUNK', textBlock('好')) + end },
     }
-    const client = new DoubaoClient({ session, bridge: true, bridgePort: 9339, bridgeTransport, autoRestartRunning,
-      fetch: async () => { order.push('request'); return new Response(frame('STREAM_CHUNK', textBlock('好')) + end) },
+    const client = new DoubaoClient({ session, identity: { userId: 'u1' }, bridgePort: 9339, bridgeTransport, autoRestartRunning,
+      fetch: async () => { direct++; throw new Error('unsigned request forbidden') },
     })
     await collect(client.streamWorkChat('first', { model, requestMode: 'chat' }))
     await collect(client.streamWorkChat('next', { model, requestMode: 'chat' }))
-    assert.deepEqual(order, ['preflight', 'request', 'preflight', 'request'])
+    assert.deepEqual(order, ['preflight', 'identity', 'signed-request', 'preflight', 'identity', 'signed-request'])
+    assert.equal(direct, 0)
   }
 })
 
-test('manual exit and failed graceful quit stop the turn before dispatch and permit a fresh retry', async () => {
+test('manual exit and failed graceful quit stop before all dispatch and allow a later signed user retry', async () => {
   for (const code of ['BRIDGE_RESTART_REQUIRED', 'BRIDGE_QUIT_FAILED'] as const) {
-    let preparations = 0, requests = 0
+    let preparations = 0, requests = 0, identities = 0, direct = 0
     const message = '请保存内容并手动退出豆包，再重新发起会话。'
     const bridgeTransport: BridgeTransport = {
       available: async () => true,
       ensure: async () => { if (++preparations === 1) throw new BridgeStartupError(message, code); return true },
-      json: async () => { throw new Error('must not send through bridge') },
-      stream: async function* () { throw new Error('must not send through bridge') },
+      json: async () => { identities++; return { status: 200, text: identityText('u1') } },
+      stream: async function* () { requests++; yield frame('STREAM_CHUNK', textBlock('好')) + end },
     }
-    const client = new DoubaoClient({ session, bridge: true, bridgeTransport,
-      fetch: async () => { requests++; return new Response(frame('STREAM_CHUNK', textBlock('好')) + end) },
+    const client = new DoubaoClient({ session, identity: { userId: 'u1' }, bridgeTransport,
+      fetch: async () => { direct++; throw new Error('unsigned request forbidden') },
     })
     await assert.rejects(collect(client.streamWorkChat('first', { model, requestMode: 'chat' })), (error: unknown) => {
       assert.ok(error instanceof DoubaoError)
@@ -247,89 +252,158 @@ test('manual exit and failed graceful quit stop the turn before dispatch and per
       return error.code === code
     })
     assert.equal(requests, 0)
+    assert.equal(identities, 0)
     await collect(client.streamWorkChat('retry after exit', { model, requestMode: 'chat' }))
     assert.equal(preparations, 2)
     assert.equal(requests, 1)
+    assert.equal(identities, 1)
+    assert.equal(direct, 0)
   }
 })
 
-test('cancelling a pending startup prevents dispatch even if preflight finishes late', async () => {
+test('a stalled preflight uses its own deadline and aborts without any signed or direct dispatch', async () => {
+  vi.useFakeTimers()
+  let direct = 0, signed = 0
+  let preflightSignal: AbortSignal | undefined
+  const bridgeTransport: BridgeTransport = {
+    available: async () => true,
+    ensure: async (_port, options) => { preflightSignal = options?.signal; return new Promise<boolean>(() => {}) },
+    json: async () => { signed++; throw new Error('must not verify an account') },
+    stream: async function* () { signed++; throw new Error('must not generate') },
+  }
+  try {
+    const client = new DoubaoClient({ session, identity: { userId: 'u1' }, bridgeTransport, timeoutMs: 100, bridgePrepareTimeoutMs: 500,
+      fetch: async () => { direct++; throw new Error('unsigned request forbidden') },
+    })
+    const failed = assert.rejects(collect(client.streamWorkChat('blocked', { model, requestMode: 'chat' })), error => {
+      assert.ok(error instanceof DoubaoError)
+      assert.equal(error.code, 'BRIDGE_RESTART_REQUIRED')
+      assert.equal(error.status, 409)
+      assert.equal(error.local, true)
+      assert.match(error.message, /签名桥准备超时/)
+      assert.match(error.message, /本轮未发送聊天请求/)
+      return true
+    })
+    await vi.advanceTimersByTimeAsync(499)
+    assert.equal(preflightSignal?.aborted, false, 'the generation deadline must not interrupt preflight')
+    await vi.advanceTimersByTimeAsync(1)
+    await failed
+    assert.equal(preflightSignal?.aborted, true)
+    assert.equal(direct, 0)
+    assert.equal(signed, 0)
+    assert.equal(vi.getTimerCount(), 0)
+  } finally { vi.useRealTimers() }
+})
+
+test('a successful preflight can outlast the generation budget without reducing the signed generation budget', async () => {
+  vi.useFakeTimers()
+  let direct = 0, streamed = 0
+  const started = Date.now()
+  const bridgeTransport: BridgeTransport = {
+    available: async () => true,
+    ensure: async () => { await new Promise<void>(resolve => setTimeout(resolve, 150)); return true },
+    json: async () => ({ status: 200, text: identityText('u1') }),
+    stream: async function* () {
+      streamed++
+      assert.equal(Date.now() - started, 150)
+      await new Promise<void>(resolve => setTimeout(resolve, 80))
+      yield frame('STREAM_CHUNK', textBlock('好')) + end
+    },
+  }
+  try {
+    const client = new DoubaoClient({ session, identity: { userId: 'u1' }, bridgeTransport, timeoutMs: 100, bridgePrepareTimeoutMs: 500,
+      fetch: async () => { direct++; throw new Error('unsigned request forbidden') },
+    })
+    const completed = collect(client.streamWorkChat('after startup', { model, requestMode: 'chat' }))
+    await vi.advanceTimersByTimeAsync(150)
+    assert.equal(streamed, 1)
+    await vi.advanceTimersByTimeAsync(80)
+    const events = await completed
+    assert.equal(events.map(event => event.text ?? '').join(''), '好')
+    assert.equal(events.at(-1)?.done, true)
+    assert.equal(direct, 0)
+    assert.equal(vi.getTimerCount(), 0)
+  } finally { vi.useRealTimers() }
+})
+
+test('cancelling a pending startup rejects immediately and prevents dispatch even if preflight finishes late', async () => {
   const controller = new AbortController()
-  let requests = 0
+  let direct = 0, signed = 0
   let finish!: () => void
   let seenOptions: BridgeEnsureOptions | undefined
   const bridgeTransport: BridgeTransport = {
     available: async () => true,
     ensure: async (_port, options) => { seenOptions = options; await new Promise<void>(resolve => { finish = resolve }); return true },
-    json: async () => { throw new Error('must not send through bridge') },
-    stream: async function* () { throw new Error('must not send through bridge') },
+    json: async () => { signed++; throw new Error('cancelled request cannot verify a page') },
+    stream: async function* () { signed++; throw new Error('cancelled request cannot generate') },
   }
-  const client = new DoubaoClient({ session, bridge: true, bridgeTransport,
-    fetch: async () => { requests++; return new Response(frame('STREAM_CHUNK', textBlock('好')) + end) },
+  const client = new DoubaoClient({ session, identity: { userId: 'u1' }, bridgeTransport,
+    fetch: async () => { direct++; throw new Error('unsigned request forbidden') },
   })
   const pending = collect(client.streamWorkChat('cancelled', { model, requestMode: 'chat', signal: controller.signal }))
   assert.ok(finish)
   controller.abort()
   assert.equal(seenOptions?.signal?.aborted, true)
-  finish()
   await assert.rejects(pending, { name: 'AbortError' })
-  assert.equal(requests, 0)
+  finish()
+  await Promise.resolve()
+  assert.equal(direct, 0)
+  assert.equal(signed, 0)
 })
 
-test('a stalled bridge confirmation fails fast without dispatching a work request', async () => {
-  let requests = 0
+test('renewing an account immediately aborts stalled preflight without any signed or direct dispatch', async () => {
+  const accountId = randomUUID()
+  let direct = 0, signed = 0
   let preflightSignal: AbortSignal | undefined
   const bridgeTransport: BridgeTransport = {
     available: async () => true,
-    ensure: async (_port, options) => {
-      preflightSignal = options?.signal
-      // Simulates a confirmation dialog that never receives an answer.
-      await new Promise<boolean>(() => {})
-      return true
-    },
-    json: async () => { throw new Error('must not send through bridge') },
-    stream: async function* () { throw new Error('must not send through bridge') },
+    ensure: async (_port, options) => { preflightSignal = options?.signal; return new Promise<boolean>(() => {}) },
+    json: async () => { signed++; throw new Error('old account cannot be verified') },
+    stream: async function* () { signed++; throw new Error('old account cannot generate') },
   }
-  const client = new DoubaoClient({ session, bridge: true, bridgeTransport, bridgePrepareTimeoutMs: 20,
-    fetch: async () => { requests++; return new Response(frame('STREAM_CHUNK', textBlock('好')) + end) },
-  })
-  await assert.rejects(collect(client.streamWorkChat('blocked', { model, requestMode: 'chat' })), (error: unknown) => {
-    assert.ok(error instanceof DoubaoError)
-    assert.equal(error.code, 'BRIDGE_RESTART_REQUIRED')
-    assert.equal(error.status, 409)
-    assert.equal(error.local, true)
-    assert.match(error.message, /签名桥准备超时/)
-    assert.match(error.message, /本轮未发送聊天请求/)
-    return true
-  })
-  assert.equal(preflightSignal?.aborted, true)
-  assert.equal(requests, 0)
+  try {
+    const client = new DoubaoClient({ session, identity: { userId: 'u1' }, accountId, bridgeTransport,
+      fetch: async () => { direct++; throw new Error('unsigned request forbidden') },
+    })
+    const failed = assert.rejects(collect(client.streamWorkChat('old login', { model, requestMode: 'chat' })), { code: 'ACCOUNT_CHANGED', status: 409, local: true })
+    assert.ok(preflightSignal)
+    resumeAccountScheduler(accountId)
+    await failed
+    assert.equal(preflightSignal.aborted, true)
+    assert.equal(direct, 0)
+    assert.equal(signed, 0)
+  } finally { resetAccountScheduler(accountId) }
 })
 
-test('an unavailable optional bridge keeps direct requests usable', async () => {
-  let requests = 0
+test('an unavailable signer stops locally even when the obsolete fallback policy is requested', async () => {
+  let direct = 0, signed = 0
   const bridgeTransport: BridgeTransport = {
     available: async () => false, ensure: async () => false,
-    json: async () => { throw new Error('unavailable') },
-    stream: async function* () { throw new Error('unavailable') },
+    json: async () => { signed++; throw new Error('unavailable') },
+    stream: async function* () { signed++; throw new Error('unavailable') },
   }
-  const client = new DoubaoClient({ session, bridge: true, bridgeTransport,
-    fetch: async () => { requests++; return new Response(frame('STREAM_CHUNK', textBlock('好')) + end) },
+  const client = new DoubaoClient({ session, identity: { userId: 'u1' }, bridgePolicy: 'fallback', bridgeTransport,
+    fetch: async () => { direct++; throw new Error('unsigned request forbidden') },
   })
-  await collect(client.streamWorkChat('hi', { model, requestMode: 'chat' }))
-  assert.equal(requests, 1)
+  await assert.rejects(collect(client.streamWorkChat('hi', { model, requestMode: 'chat' })), error => error instanceof DoubaoError && error.code === 'BRIDGE_UNAVAILABLE' && error.local)
+  assert.equal(direct, 0)
+  assert.equal(signed, 0)
 })
 
-test('background account checks never launch or ask to restart the desktop client', async () => {
-  let preparations = 0, probes = 0
+test('background account checks stop locally without launching or asking to restart the desktop client', async () => {
+  let preparations = 0, probes = 0, direct = 0, signed = 0
   const bridgeTransport: BridgeTransport = {
     available: async () => { probes++; return false },
     ensure: async () => { preparations++; throw new Error('background checks must not prepare the client') },
-    json: async () => { throw new Error('unavailable') },
-    stream: async function* () { throw new Error('unavailable') },
+    json: async () => { signed++; throw new Error('unavailable') },
+    stream: async function* () { signed++; throw new Error('unavailable') },
   }
-  const client = new DoubaoClient({ session, bridge: true, bridgeTransport, autoRestartRunning: true, fetch: async () => riskResponse() })
-  await assert.rejects(client.getIdentity(), (error: unknown) => error instanceof DoubaoError && error.code === 'RISK_CHALLENGE')
+  const client = new DoubaoClient({ session, identity: { userId: 'u1' }, bridgeTransport, autoRestartRunning: true,
+    fetch: async () => { direct++; throw new Error('unsigned request forbidden') },
+  })
+  await assert.rejects(client.getIdentity(), error => error instanceof DoubaoError && error.code === 'BRIDGE_UNAVAILABLE' && error.local)
   assert.equal(preparations, 0)
   assert.equal(probes, 1)
+  assert.equal(direct, 0)
+  assert.equal(signed, 0)
 })

@@ -88,7 +88,7 @@ https://github.com/Jensen0925/dsh-doubao-dock.git
 
 Git installations compile locally. If the host asks you to allow build scripts, allow them in the relevant profile and retry.
 
-**Offline package:** Download `dsh-doubao-dock-0.5.1.tgz` from [GitHub Releases](https://github.com/Jensen0925/dsh-doubao-dock/releases), verify it against `SHA256SUMS` from the same release, and install it through the host's local package installation entry.
+**Offline package:** Download `dsh-doubao-dock-0.6.0.tgz` from [GitHub Releases](https://github.com/Jensen0925/dsh-doubao-dock/releases), verify it against `SHA256SUMS` from the same release, and install it through the host's local package installation entry.
 
 **Custom index:** Harness versions supporting format 1 custom plugin indexes can add this project's index under **插件 → 发现 (Plugins → Discover)**:
 
@@ -118,7 +118,7 @@ For fallback across accounts, turn on **自动切换 (Automatic switching)** und
 
 ### Account pool and automatic switching
 
-Use **账号 (Accounts)** to add, rename, switch, or remove accounts, and check sign-in status, available allowance, and today's check-in status. Browser sign-in uses a separate Chrome / Edge profile without reading or modifying your existing browser or Doubao client profiles. Signing in to the same user again updates the existing session. Adding, signing in again, or successfully importing an account automatically runs one check and updates its account row.
+Use **账号 (Accounts)** to add, rename, switch, or remove accounts, and check sign-in status, available allowance, and today's check-in status. Browser sign-in uses a separate Chrome / Edge profile without reading or modifying your existing browser profiles. For account API requests, the plugin reads only the official desktop client’s device ID and requires its signing bridge with a matching account; an unavailable bridge or account mismatch stops locally; see the signing-bridge FAQ below. Signing in to the same user again updates the existing session. Adding, signing in again, or successfully importing an account automatically runs one check and updates its account row.
 
 When you open plugin settings with saved accounts and no sign-in in progress, the plugin runs a read-only check for accounts that have never been checked or whose last check was at least 24 hours ago, updating sign-in status and attempting to refresh balances. It separately queries missing check-in status for today, using Beijing time. Account rows distinguish **今日已签 (Checked in today)**, **今日未签 (Not checked in today)**, **暂无活动 (No activity)**, and **签到查询失败 (Query failed)**; unqueried status appears as **待检查 (Awaiting check)**. Results are saved locally per account, so reopening settings or restarting the plugin does not reset the interval. Switching tabs or refreshing state in the background does not repeat the check. You can choose **检查全部账号 (Check all accounts)** at any time to check manually. Authentication failures from actual model requests also update the corresponding account's status directly. Check-in queries read the official activity page in a disposable headless Chrome / Edge session, without claiming rewards or sending model conversations.
 
@@ -130,7 +130,7 @@ Automatic selection preserves your manually selected current account. Running re
 
 ### Account backups and migration
 
-Account rows show credits and check-in results; click a balance to expand its allowance details. Use **导出全部 (Export all)** in the bottom toolbar to back up accounts, or import a JSON backup created by this plugin. Imports verify identities through read-only requests, merge matching users, and report each result. Each file supports up to **2 MiB / 50 accounts**. Backups transfer accounts only, without model settings or quota data. If accounts already exist, imports preserve the current selection.
+Account rows show credits and check-in results; click a balance to expand its allowance details. Use **导出全部 (Export all)** in the bottom toolbar to back up accounts, or import a JSON backup created by this plugin. Imports restore each session in a separate temporary official browser page, verify its identity through read-only requests, merge matching users, and report each result. Each file supports up to **2 MiB / 50 accounts**. Backups transfer accounts only, without model settings or quota data. If accounts already exist, imports preserve the current selection.
 
 **Backups contain unencrypted login credentials, including cookies. Do not share or upload them.** Expired sessions require signing in again.
 
@@ -148,7 +148,13 @@ Use **模型 (Models)** to search by name or key, use the **仅显示已启用 (
 
 Changes remain drafts until you choose **保存模型配置 (Save model settings)**. Context budgets and default output lengths are plugin settings, rather than guarantees of the upstream model's actual limits.
 
+**Doubao 2.1 Pro requires a subscription.** It stays disabled on the first catalog sync; enable it after confirming the active Doubao account has a valid subscription. Existing selections are preserved. Catalog visibility and a credit balance do not establish subscription eligibility; Doubao validates access.
+
 After saving, use **测试模型 (Test model)** to check one model, or **测试启用模型 (Test enabled models)** to test enabled models in sequence and view each result and duration. Both test actions start immediately without a confirmation dialog. **Model tests send real requests and may consume Work allowance.** Account checks and credit refreshes use read-only endpoints without sending model conversations.
+
+**Tool isolation:** Doubao receives verified Harness general tools and this adapter's native image capability by default. Other plugin tool names, including WorkBuddy video, CodeBuddy agents, and unknown new tools, stay unavailable. To opt in to an additional tool, list its full name in the Harness plugin configuration `allowedPluginTools`; Harness must also declare that tool in the current request. Prefixes and wildcards do not grant access. The `run_code` tool bus stays disabled by default; enabling it can expose additional Host tools through the bus. `workbuddy_draw_image` and the adapter's private image tool name remain reserved for the native image route.
+
+Harness tool declarations do not include plugin provenance. This policy limits visibility and calls by name; it cannot authenticate the plugin registering a matching name and is not a sandbox for shell commands, subagents, or workflows. It applies only to this adapter's Doubao requests and leaves other plugins' global registrations intact.
 
 ### Images, projects, and stream recovery
 
@@ -156,7 +162,8 @@ Version `0.5.0` adds these capabilities:
 
 - **Image input:** Enable **图片输入 (Image input)** for ordinary models only when the model itself supports it. The Doubao catalog does not provide complete modality metadata, so this stays off by default. Each request accepts up to 10 images, each at most 20 MiB. When history exceeds that limit, Harness offloads the oldest images and retries; offloaded images retain text placeholders only. Upload an image again to have the model inspect it again.
 - **Projects:** Optional Harness plugin settings `projectId` (1–32 digits) and `projectName` (optional display name) bind newly created Doubao cloud conversations to a project. Leave `projectId` empty to disable this. Continuations do not move existing conversations.
-- **Seedream images:** After syncing the catalog, select **豆包 生图（Seedream）**, alias `image-gen`, to receive Markdown images. Hover over an image and click **Download** in its top-right corner to save the original to your Downloads folder. Availability and allowance depend on the upstream account. Harness context compaction returns a text summary and does not generate images.
+- **Images from ordinary models:** With model tools and the Seedream entry enabled, ordinary Doubao models can use an internal tool to generate images through Seedream on the same account, then continue file tasks. `workbuddy_draw_image` is excluded from their tool list. Failures, a disabled image entry, and unsupported reference-image edits never fall back to WorkBuddy. Each Harness step can issue at most one internal image request. The dedicated entry prefers a non-subscription carrier from the catalog.
+- **Seedream images:** After syncing the catalog, select **豆包 生图（Seedream）**, alias `image-gen`, to receive Markdown images. Hover over an image and click the download icon in its bottom-left corner to save the original to your Downloads folder; hovering over the icon shows “下载原图” (Download original). Availability and allowance depend on the upstream account. Harness context compaction returns a text summary and does not generate images.
 - **Stopping accepted turns:** After an upstream ACK, cancellation, timeout, premature EOF, or the caller closing the stream early triggers a best-effort server stop. It has an independent three-second deadline and cannot replace the original result. Completed turns and successfully handed-off tools are not stopped.
 - **Rejected continuations:** An existing continuation rejected with `710020202` can be retried once in a fresh conversation using the full history, only before any text, reasoning, image, or tool event arrives. The reconstructed prompt must also fit the byte bound. Failed retries and requests that have produced output are not replayed again.
 - **Repetitive reasoning:** A sustained-repetition guard stops forwarding reasoning while allowing upstream generation, text, and tool handoff to continue. Set `DOUBAO_DOCK_THINKING_GUARD=0` to disable it. Prefix-based cumulative-snapshot inference is not included; ordinary deltas are preserved.
@@ -232,6 +239,25 @@ Automatic title requests explicitly marked by Harness produce a short title loca
 First check sign-in status, Work permissions, and allowance on the Accounts tab. Add the account again if the session expires; complete human verification manually if the official page actually presents it. Code `710022004` alone does not distinguish request frequency, device identity problems, and security verification. Check Diagnostics and the official page before repeatedly signing in again. If allowance runs out, switch manually, or enable automatic switching and select accounts with available allowance. Automatic switching does not replay responses already in progress or handle expired sessions, risk restrictions, and network errors. If the problem persists, check Diagnostics and include redacted information in your report.
 
 Model generations for one account, including model tests in Settings, run serially. Its HTTP APIs share a capacity-one token bucket that refills once per second. Text uses SSE; only native-task local commands retain empty ACK polls with a fresh random 1–3 second delay. New 429 or security-check refusals advance a 10-second, 30-second, then 120-second cooldown and reject existing queued requests; expiry never automatically replays them. Verification pauses are shared across clients for the account. Saving a verified login lifts the pause while retaining any cooldown. Removing an account or replacing its login invalidates old requests and queued work; late errors from the old session cannot pause the new login. Lower request volume does not prove that an existing upstream restriction has been removed.
+
+</details>
+
+<details>
+<summary>Why can the official client work while the plugin receives 710022004?</summary>
+
+The official client and older plugin versions that sent direct requests use different signing environments, device identities, and login sessions. The current plugin requires the official page to sign account API requests. Code `710022004` alone does not establish why the upstream service refused a request or whether human verification is required.
+
+Strict signing is the default for chat, model tests, account checks, allowance, model discovery, projects, task handshakes, and stopping a generation. A missing client, unavailable bridge, unconfirmed identity, or account mismatch returns a local error. Background queries attach to an existing client without starting or restarting it. Before dispatch, the bridge verifies the expected account again in the actual page connection that sends the request; a changed page or mismatched account stops the operation. The plugin does not switch the desktop client's account automatically.
+
+Verifying and dispatching in the same page prevents mismatches caused by selecting another page, but the plugin cannot atomically freeze the shared official client's cookies if an external action switches accounts immediately after verification; an absolute guarantee of zero requests under the wrong account requires a separate controlled session for each account.
+
+The bridge preserves the actual HTTP status, content type, and error body for consistent classification. HTTP 429 headers immediately start account cooldown, even if the body stalls. A generation with an uncertain result is not replayed automatically, and a risk refusal does not trigger another generation through a different transport. The transport API is strict by default too: `bridge: false` returns local `BRIDGE_DISABLED`, while the deprecated `bridgePolicy: 'fallback'` input still enforces strict signing. The stream parser handles missing SSE content types, comments, multiline data, and split frames. Diagnostics retain only the normalized content type and up to 16 allowed event names.
+
+Browser sign-in verifies the account in its own official page. Cookie and backup imports restore the imported session in a separate temporary browser and verify that session, rather than trusting the desktop account's identity. Image-upload authorization is prepared through the signing bridge; object-storage uploads retain their temporary credentials and native HMAC protocol.
+
+Disable desktop device-ID reading with `DOUBAO_DOCK_DESKTOP_IDENTITY=0`. Setting `DOUBAO_DOCK_SIGNED_BRIDGE=0` blocks account APIs locally with `BRIDGE_DISABLED`; it never enables direct requests. The bridge's default debugging port is `9222`, configurable through `DOUBAO_DOCK_BRIDGE_PORT`. A running desktop client without the debugging port requires a restart; the default flow asks first, and background account or allowance checks do not prompt or quit the client.
+
+These changes close unsigned business-request paths and automatic replay after risk refusals. They cannot guarantee long-term freedom from upstream account restrictions or verification requirements. The new paths have only been tested offline; success, refusal, completion, and stream-interruption rates still require observations from actual use. Complete verification manually only when the official page presents it, then save a verified login to lift a local verification pause.
 
 </details>
 

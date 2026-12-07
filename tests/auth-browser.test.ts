@@ -46,6 +46,8 @@ let failOpen: boolean
 let navigationError: string | undefined
 let navigationFailure: 'timeout' | 'protocol' | undefined
 let holdBrowserClose: boolean
+let pageIdentityResult: Record<string, unknown>
+let pageIdentityDelayMs: number | undefined
 
 function expectTerminatedOnce() {
   if (process.platform === 'win32') {
@@ -82,6 +84,14 @@ class FakeWebSocket extends EventTarget {
       ] }
       else if (frame.method === 'Target.attachToTarget') result = { sessionId: frame.params?.targetId === 'own-page' ? ownSession : 'other-page-session' }
       else if (frame.method === 'Storage.getCookies') result = { cookies: structuredClone(cookies) }
+      else if (frame.method === 'Runtime.evaluate') {
+        if (frame.params?.awaitPromise === true && pageIdentityDelayMs === undefined) return
+        result = { result: { value: frame.params?.awaitPromise === true ? structuredClone(pageIdentityResult) : { ready: true, wrongOrigin: false } } }
+        if (frame.params?.awaitPromise === true && typeof pageIdentityDelayMs === 'number' && pageIdentityDelayMs > 0) {
+          setTimeout(() => this.server({ id: frame.id, result }), pageIdentityDelayMs)
+          return
+        }
+      }
       else if (frame.method === 'Page.navigate') {
         if (navigationFailure === 'timeout') return
         if (navigationFailure === 'protocol') { this.server({ id: frame.id, error: { code: -32601, message: 'fixture protocol error' } }); return }
@@ -104,6 +114,8 @@ beforeEach(() => {
   sockets = []; calls = []; failOpen = false
   navigationError = undefined; navigationFailure = undefined
   holdBrowserClose = false
+  pageIdentityDelayMs = 0
+  pageIdentityResult = { httpStatus: 200, code: 0, accountCode: 0, userId: 'own-stable-user', nickname: '本次页面账号' }
   native.existsSync.mockReturnValue(true)
   native.mkdtempSync.mockReturnValue(profile)
   native.readFileSync.mockReturnValue('49222\n/devtools/browser/fixture-browser\n')
@@ -131,6 +143,107 @@ test('native login launches only an isolated browser and cleans up its own proce
   expectTerminatedOnce()
   assert.equal(calls.filter(frame => frame.method === 'Browser.close').length, 1)
   assert.equal(sockets[0]?.closed, true)
+})
+
+test('owned login verifies account identity inside its exact attached official page after it is ready', async () => {
+  const controller = new AbortController()
+  const browser = await launchLoginBrowser({ directory, signal: controller.signal })
+  try {
+    assert.ok(browser.verifySession)
+    assert.equal((await browser.verifySession(controller.signal)).userId, 'own-stable-user')
+    const evaluations = calls.filter(frame => frame.method === 'Runtime.evaluate')
+    assert.equal(evaluations.length, 2)
+    assert.ok(evaluations.every(frame => frame.sessionId === ownSession))
+    assert.match(String(evaluations[0].params?.expression), /document\.readyState==='complete'/)
+    assert.match(String(evaluations[1].params?.expression), /passport\/account\/info/)
+    assert.doesNotMatch(String(evaluations[1].params?.expression), /own-session|Cookie|user-agent/)
+    assert.equal(calls.some(frame => frame.method === 'Storage.setCookies'), false, 'interactive login keeps its current page session')
+  } finally { await browser.close() }
+})
+
+test.each([6000, 9999])('page account verification accepts a successful response after %i ms without the default CDP timeout', async responseMs => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  pageIdentityDelayMs = responseMs
+  const controller = new AbortController()
+  const browser = await launchLoginBrowser({ directory, signal: controller.signal })
+  try {
+    assert.ok(browser.verifySession)
+    let settled = false
+    const pending = browser.verifySession(controller.signal)
+    void pending.then(() => { settled = true }, () => { settled = true })
+    await vi.advanceTimersByTimeAsync(5000)
+    assert.equal(settled, false, 'a valid page request can outlive the default CDP command timeout')
+    await vi.advanceTimersByTimeAsync(responseMs - 5000)
+    assert.equal((await pending).userId, 'own-stable-user')
+    assert.equal(sockets[0]?.closed, false)
+  } finally { await browser.close() }
+})
+
+test.each(['network', 'CDP'] as const)('a %s verification timeout keeps the login window open and retries the same account', async timeout => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  pageIdentityResult = { timedOut: true }
+  pageIdentityDelayMs = timeout === 'network' ? 10_000 : undefined
+  let saved = 0
+  const manager = new BrowserLoginManager({ directory, pollIntervalMs: 10, onSession(_secret, identity) {
+    assert.equal(identity.userId, 'own-stable-user')
+    saved++
+  } })
+  try {
+    manager.start()
+    await vi.waitFor(() => assert.equal(calls.filter(frame => frame.method === 'Runtime.evaluate' && frame.params?.awaitPromise === true).length, 1))
+    await vi.advanceTimersByTimeAsync(timeout === 'network' ? 10_000 : 11_000)
+    assert.equal(manager.status().state, 'waiting')
+    assert.match(manager.status().message, /自动重试/)
+    assert.equal(saved, 0)
+    assert.equal(sockets[0]?.closed, false)
+    assert.equal(calls.some(frame => frame.method === 'Browser.close'), false)
+    pageIdentityResult = { httpStatus: 200, code: 0, accountCode: 0, userId: 'own-stable-user', nickname: '本次页面账号' }
+    pageIdentityDelayMs = 0
+    await vi.advanceTimersByTimeAsync(5000)
+    await vi.waitFor(() => assert.equal(manager.status().state, 'success'))
+    assert.equal(saved, 1)
+    assert.equal(native.spawn.mock.calls.length, 1, 'retry must reuse the window the user already signed into')
+    assert.equal(calls.filter(frame => frame.method === 'Runtime.evaluate' && frame.params?.awaitPromise === true).length, 2)
+  } finally { await manager.cancel() }
+})
+
+test('import verifier restores Cookie only through CDP before navigation in its own headless profile', async () => {
+  const controller = new AbortController()
+  const initialSession = { cookie: 'sessionid=import-private; msToken=import-sdk-token', userAgent: 'Imported Browser', capturedAt: '2026-12-07' }
+  const browser = await launchLoginBrowser({ directory, signal: controller.signal, initialSession, headless: true })
+  try {
+    assert.ok(browser.verifySession)
+    await browser.verifySession(controller.signal)
+    const [, args] = native.spawn.mock.calls[0]!
+    assert.ok(args.includes('--headless=new'))
+    assert.doesNotMatch(args.join(' '), /import-private|import-sdk-token/)
+    const restore = calls.findIndex(frame => frame.method === 'Storage.setCookies')
+    const navigate = calls.findIndex(frame => frame.method === 'Page.navigate')
+    assert.ok(restore >= 0 && restore < navigate)
+    const restored = calls[restore].params?.cookies as Array<Record<string, unknown>>
+    assert.deepEqual(restored.map(cookie => [cookie.name, cookie.value]), [['sessionid', 'import-private'], ['msToken', 'import-sdk-token']])
+    assert.equal(restored[0].httpOnly, true)
+    assert.equal(restored[1].httpOnly, false, 'runtime SDK tokens must remain available to the official page')
+    assert.ok(restored.every(cookie => cookie.url === DOUBAO_LOGIN_URL))
+    assert.ok(calls.filter(frame => frame.method === 'Runtime.evaluate').every(frame => !String(frame.params?.expression).includes('import-private')))
+  } finally { await browser.close() }
+  expectTerminatedOnce()
+})
+
+test.each([
+  [{ httpStatus: 200, code: 710022004, accountCode: 0 }, 'RISK_CONTROL'],
+  [{ httpStatus: 200, code: 0, accountCode: 0, userId: '', nickname: '页面账号' }, 'IDENTITY_UNCONFIRMED'],
+  [{ httpStatus: 429 }, 'RATE_LIMITED'],
+  [{ httpStatus: 200, invalid: true }, 'INVALID_RESPONSE'],
+  [{ wrongOrigin: true }, 'BROWSER_PAGE_CHANGED'],
+] as const)('page identity rejection is sanitized and closes the owned browser (%s)', async (result, code) => {
+  const controller = new AbortController()
+  pageIdentityResult = result
+  const browser = await launchLoginBrowser({ directory, signal: controller.signal })
+  try {
+    assert.ok(browser.verifySession)
+    await assert.rejects(browser.verifySession(controller.signal), (error: unknown) => error instanceof AuthError && error.code === code)
+  } finally { await browser.close() }
 })
 
 test('a valid sessionid and identity observed in the login window suffice without optional cookies', async () => {

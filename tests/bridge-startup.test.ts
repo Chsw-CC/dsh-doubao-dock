@@ -43,6 +43,69 @@ afterEach(() => vi.unstubAllGlobals())
 
 function commands() { return native.execFile.mock.calls.map(([file, args]) => `${file} ${args.join(' ')}`) }
 
+const nativeDialogs = [
+  { platform: 'darwin', command: 'osascript', marker: 'display dialog' },
+  { platform: 'win32', command: 'powershell.exe', marker: 'ShowDialog' },
+  { platform: 'linux', command: 'zenity', marker: '--question' },
+  { platform: 'linux', command: 'kdialog', marker: '--yesno' },
+] as const
+
+test.each(nativeDialogs.flatMap(dialog => [
+  { ...dialog, kind: 'killed', fields: { killed: true, signal: 'SIGTERM' } },
+  { ...dialog, kind: 'ETIMEDOUT', fields: { code: 'ETIMEDOUT' } },
+]))('$command confirmation timeout ($kind) stops before quitting or starting the client', async ({ platform, command, marker, fields }) => {
+  running = true
+  const original = native.execFile.getMockImplementation()!
+  let prompted = false
+  native.execFile.mockImplementation((file, args, options, callback) => {
+    if (file === command && args.some((arg: string) => arg.includes(marker))) {
+      prompted = true
+      assert.equal(options.timeout, 30_000)
+      return callback(Object.assign(new Error('confirmation timed out'), fields))
+    }
+    return original(file, args, options, callback)
+  })
+  await assert.rejects(launchClient(9444, platform, env), error => {
+    assert.ok(error instanceof BridgeStartupError)
+    assert.equal(error.code, 'BRIDGE_RESTART_REQUIRED')
+    assert.match(error.message, /30 秒内确认重启豆包/)
+    assert.match(error.message, /本轮未发送聊天请求/)
+    assert.match(error.message, /完全退出豆包后重试/)
+    return true
+  })
+  assert.equal(prompted, true)
+  assert.equal(running, true)
+  assert.equal(quits, 0)
+  expect(native.spawn).not.toHaveBeenCalled()
+  expect(native.existsSync).not.toHaveBeenCalled()
+})
+
+test.each(nativeDialogs)('cancelling a pending $command confirmation preserves AbortError and leaves the client running', async ({ platform, command, marker }) => {
+  running = true
+  const controller = new AbortController()
+  const original = native.execFile.getMockImplementation()!
+  let cancelPrompt!: () => void
+  native.execFile.mockImplementation((file, args, options, callback) => {
+    if (file === command && args.some((arg: string) => arg.includes(marker))) {
+      assert.equal(options.timeout, 30_000)
+      cancelPrompt = () => {
+        controller.abort()
+        callback(Object.assign(new Error('confirmation cancelled'), { name: 'AbortError', killed: true }))
+      }
+      return
+    }
+    return original(file, args, options, callback)
+  })
+  const pending = launchClient(9444, platform, env, { signal: controller.signal })
+  await vi.waitUntil(() => Boolean(cancelPrompt))
+  cancelPrompt()
+  await assert.rejects(pending, { name: 'AbortError' })
+  assert.equal(running, true)
+  assert.equal(quits, 0)
+  expect(native.spawn).not.toHaveBeenCalled()
+  expect(native.existsSync).not.toHaveBeenCalled()
+})
+
 test('an open debugging port is reused before executable discovery or process probes', async () => {
   portOpen = true; targetWaits = 2
   native.existsSync.mockReturnValue(false)

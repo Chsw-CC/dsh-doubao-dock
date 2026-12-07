@@ -20,19 +20,30 @@ export class AuthError extends Error {
 interface BrowserSnapshot { cookie: string; userAgent: string; referer?: string; secChUa?: string; query?: Record<string, string>; capturedAt: string }
 export interface LoginBrowser {
   snapshot(signal: AbortSignal): Promise<BrowserSnapshot | undefined>
+  /** Verify using the owned official page, so its SDK supplies request signatures. */
+  verifySession?(signal: AbortSignal): Promise<DoubaoIdentity>
   close(): Promise<void>
   progress?(): string
+}
+export interface LoginBrowserLaunchOptions {
+  directory: string
+  signal: AbortSignal
+  /** Restored only into the temporary profile created by this launch. */
+  initialSession?: DoubaoSessionSecret
+  headless?: boolean
 }
 export interface BrowserLoginOptions {
   directory: string
   onSession: (secret: DoubaoSessionSecret, identity: DoubaoIdentity) => void | Promise<void>
   timeoutMs?: number
   pollIntervalMs?: number
+  /** @internal Explicit transport injection for offline tests; production uses the official page. */
   fetch?: typeof fetch
-  launch?: (options: { directory: string; signal: AbortSignal }) => Promise<LoginBrowser>
+  launch?: (options: LoginBrowserLaunchOptions) => Promise<LoginBrowser>
 }
 const ACTIVE = new Set<LoginState>(['starting', 'waiting'])
-const RETRYABLE_VERIFICATION = new Set(['SESSION_EXPIRED', 'NETWORK', 'TIMEOUT', 'RATE_LIMITED', 'UPSTREAM_ERROR', 'INVALID_RESPONSE'])
+const RETRYABLE_VERIFICATION = new Set(['SESSION_EXPIRED', 'NETWORK', 'TIMEOUT', 'BROWSER_TIMEOUT', 'RATE_LIMITED', 'UPSTREAM_ERROR', 'INVALID_RESPONSE'])
+const IDENTITY_REQUEST_TIMEOUT_MS = 10_000
 const MAX_IDENTITY_RESPONSE_BYTES = 1_048_576
 
 const VOLATILE_QUERY = new Set(['mstoken', 'ms_token', 'a_bogus', 'x-bogus', '_signature', 'web_tab_id', 'local_conversation_id', 'conversation_id', 'request_id'])
@@ -78,10 +89,11 @@ function sessionSecret(raw: BrowserSnapshot): DoubaoSessionSecret {
 
 /** A successful JSON account response, rather than the presence of a cookie, proves sign-in. */
 export async function verifySession(secret: DoubaoSessionSecret, options: { fetch?: typeof fetch; signal?: AbortSignal } = {}): Promise<DoubaoIdentity> {
-  const signal = AbortSignal.any([AbortSignal.timeout(10_000), ...(options.signal ? [options.signal] : [])])
+  if (!options.fetch) throw new AuthError('账号核验需要本次独立官方页面，请重新使用浏览器登录。', 'BROWSER_VERIFICATION_REQUIRED', 409)
+  const signal = AbortSignal.any([AbortSignal.timeout(IDENTITY_REQUEST_TIMEOUT_MS), ...(options.signal ? [options.signal] : [])])
   let response: Response
   try {
-    response = await (options.fetch ?? fetch)(DOUBAO_ACCOUNT_URL, {
+    response = await options.fetch(DOUBAO_ACCOUNT_URL, {
       headers: { cookie: secret.cookie, 'user-agent': secret.userAgent, referer: DOUBAO_LOGIN_URL, accept: 'application/json', ...(secret.secChUa ? { 'sec-ch-ua': secret.secChUa } : {}) },
       signal, redirect: 'error',
     })
@@ -106,6 +118,77 @@ export async function verifySession(secret: DoubaoSessionSecret, options: { fetc
   const userId = parseUserId(data.user_id_str ?? data.user_id ?? data.uid)
   const avatar = data.avatar_url ?? data.avatar
   return { nickname: data.name.slice(0, 100), ...(userId ? { userId } : {}), ...(typeof avatar === 'string' && /^https:\/\//.test(avatar) ? { avatarUrl: avatar.slice(0, 2048) } : {}) }
+}
+
+async function abortableIdentity<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const abort = (): void => { signal.removeEventListener('abort', abort); reject(signal.reason) }
+    signal.addEventListener('abort', abort, { once: true })
+    operation.then(value => { signal.removeEventListener('abort', abort); resolve(value) }, error => { signal.removeEventListener('abort', abort); reject(error) })
+    if (signal.aborted) abort()
+  })
+}
+
+/** Verify an imported secret in its own official page, never through another account's desktop signer. */
+export async function verifySessionInBrowser(secret: DoubaoSessionSecret, options: { directory: string; signal?: AbortSignal; timeoutMs?: number; launch?: (options: LoginBrowserLaunchOptions) => Promise<LoginBrowser> }): Promise<DoubaoIdentity> {
+  const signal = AbortSignal.any([AbortSignal.timeout(options.timeoutMs ?? 30_000), ...(options.signal ? [options.signal] : [])])
+  let browser: LoginBrowser | undefined
+  const cookie = parseCookieHeader(secret.cookie)
+  try {
+    signal.throwIfAborted()
+    const launching = (options.launch ?? launchLoginBrowser)({ directory: options.directory, signal, initialSession: { ...secret, cookie }, headless: true })
+    try { browser = await abortableIdentity(launching, signal) }
+    catch (error) { void launching.then(late => late.close()).catch(() => {}); throw error }
+    signal.throwIfAborted()
+    if (!browser.verifySession) throw new AuthError('独立浏览器不支持页面账号核验，已停止导入。', 'BROWSER_VERIFICATION_REQUIRED', 409)
+    const identity = await abortableIdentity(browser.verifySession(signal), signal)
+    signal.throwIfAborted()
+    return identity
+  } catch (error) {
+    if (signal.aborted) throw new AuthError('账号页面核验已取消或超时，未保存会话。', options.signal?.aborted ? 'ABORTED' : 'TIMEOUT', 504)
+    if (error instanceof AuthError) throw error
+    throw new AuthError('无法通过独立官方页面核验账号，请重新浏览器登录。', 'BROWSER_PROTOCOL', 502)
+  } finally { await browser?.close() }
+}
+
+/** Only bounded identity fields cross CDP; no response text or private error details leave the page. */
+export function loginIdentityPageProgram(): string {
+  return `(async()=>{
+    if(location.origin!=='https://www.doubao.com')return {wrongOrigin:true};
+    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),${IDENTITY_REQUEST_TIMEOUT_MS});
+    let reader;
+    try{
+      const response=await fetch(${JSON.stringify(DOUBAO_ACCOUNT_URL)},{credentials:'include',redirect:'error',signal:controller.signal});
+      if(!response.body)return {httpStatus:response.status};
+      reader=response.body.getReader();const decoder=new TextDecoder(),parts=[];let size=0;
+      for(;;){const {value,done}=await reader.read();if(done)break;size+=value.byteLength;if(size>${MAX_IDENTITY_RESPONSE_BYTES})return {invalid:true,httpStatus:response.status};parts.push(decoder.decode(value,{stream:true}))}
+      parts.push(decoder.decode());let payload;try{payload=JSON.parse(parts.join(''))}catch{return {invalid:true,httpStatus:response.status}}
+      const data=payload&&typeof payload==='object'&&!Array.isArray(payload)?payload.data:undefined;
+      const safeId=value=>typeof value==='string'?value.slice(0,201):typeof value==='number'&&Number.isSafeInteger(value)?value:undefined;
+      const code=Number(payload?.code??payload?.error_code??0),accountCode=Number(data?.error_code??0);
+      return {httpStatus:response.status,code:Number.isSafeInteger(code)?code:-1,accountCode:Number.isSafeInteger(accountCode)?accountCode:-1,
+        nickname:typeof data?.name==='string'?data.name.slice(0,100):undefined,userId:safeId(data?.user_id_str??data?.user_id??data?.uid),
+        avatarUrl:typeof (data?.avatar_url??data?.avatar)==='string'?(data.avatar_url??data.avatar).slice(0,2048):undefined};
+    }catch{return controller.signal.aborted?{timedOut:true}:{networkError:true}}
+    finally{clearTimeout(timer);if(reader){void reader.cancel().catch(()=>{});reader.releaseLock()}}
+  })()`
+}
+
+function pageIdentity(value: unknown): DoubaoIdentity {
+  const result = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+  if (result?.wrongOrigin) throw new AuthError('账号核验页面已离开豆包官方来源，已停止请求。', 'BROWSER_PAGE_CHANGED', 409)
+  if (result?.timedOut) throw new AuthError('账号页面核验超时，请检查网络后重试。', 'TIMEOUT', 504)
+  if (result?.networkError) throw new AuthError('账号页面核验连接失败，请检查网络后重试。', 'NETWORK', 502)
+  const httpStatus = result?.httpStatus, code = result?.code
+  if (code === 710022004 || result?.accountCode === 710022004) throw new AuthError('豆包未接受账号页面的安全校验，请在官方页面核对状态；出现验证时手动完成。', 'RISK_CONTROL', 429)
+  if (httpStatus === 401 || httpStatus === 403 || code === 710012001 || (typeof result?.accountCode === 'number' && result.accountCode !== 0)) throw new AuthError('豆包登录未完成或已失效，请在浏览器中重新登录。', 'SESSION_EXPIRED', 401)
+  if (httpStatus === 429) throw new AuthError('豆包暂时限制了账号页面核验，请稍后重试。', 'RATE_LIMITED', 429)
+  if (typeof httpStatus === 'number' && httpStatus >= 500) throw new AuthError('豆包账号服务暂时不可用，请稍后重试。', 'UPSTREAM_ERROR', 502)
+  if (!result || result.invalid || httpStatus !== 200 || (code !== 0 && code !== 200)) throw new AuthError('官方页面未返回有效账号信息，请重新登录。', 'INVALID_RESPONSE', 502)
+  const userId = parseUserId(result.userId)
+  if (!userId || typeof result.nickname !== 'string' || !result.nickname.trim()) throw new AuthError('官方页面尚未确认稳定账号身份，请重新登录。', 'IDENTITY_UNCONFIRMED', 409)
+  const avatar = result.avatarUrl
+  return { userId, nickname: result.nickname.slice(0, 100), ...(typeof avatar === 'string' && /^https:\/\//.test(avatar) ? { avatarUrl: avatar.slice(0, 2048) } : {}) }
 }
 
 /** Start is user-triggered; public state contains no credential or browser-debug address. */
@@ -149,7 +232,9 @@ export class BrowserLoginManager {
     this.controller = controller
     this.current = { state: 'waiting', message: '正在验证手动导入的豆包会话…', startedAt: new Date().toISOString() }
     try {
-      const account = await verifySession(secret, { fetch: this.options.fetch, signal: controller.signal })
+      const account = this.options.fetch
+        ? await verifySession(secret, { fetch: this.options.fetch, signal: controller.signal })
+        : await verifySessionInBrowser(secret, { directory: this.options.directory, signal: controller.signal, launch: this.options.launch })
       controller.signal.throwIfAborted()
       if (generation !== this.generation) return this.status()
       await this.options.onSession(secret, account)
@@ -182,9 +267,21 @@ export class BrowserLoginManager {
           if (snapshot.cookie !== lastAttemptedCookie) verificationFailures = 0
           lastAttemptedCookie = snapshot.cookie
           let account: DoubaoIdentity
-          const secret = sessionSecret(snapshot)
+          let secret = sessionSecret(snapshot)
           this.current = { ...this.current, state: 'waiting', message: '已检测到会话，正在验证账号…' }
-          try { account = await verifySession(secret, { fetch: this.options.fetch, signal }) }
+          try {
+            if (this.options.fetch) account = await verifySession(secret, { fetch: this.options.fetch, signal })
+            else {
+              if (!browser.verifySession) throw new AuthError('独立登录浏览器不支持页面核验，请更新插件后重试。', 'BROWSER_VERIFICATION_REQUIRED', 409)
+              account = await abortableIdentity(browser.verifySession(signal), signal)
+              const confirmed = await abortableIdentity(browser.snapshot(signal), signal)
+              const sessionId = (cookie: string): string | undefined => cookie.split(';').map(pair => pair.trim()).find(pair => pair.startsWith('sessionid='))
+              // A login can change while the official page verifies. Never save
+              // an earlier Cookie under the later page account's identity.
+              if (!confirmed || sessionId(confirmed.cookie) !== sessionId(secret.cookie)) continue
+              secret = sessionSecret(confirmed)
+            }
+          }
           catch (error) {
             signal.throwIfAborted()
             if (generation !== this.generation) return
@@ -350,10 +447,10 @@ export class CdpConnection {
     })
     return connection
   }
-  call(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<Record<string, unknown>> {
+  call(method: string, params: Record<string, unknown> = {}, sessionId?: string, timeoutMs = 5000): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
       const id = ++this.next
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new AuthError('读取登录浏览器超时。', 'BROWSER_TIMEOUT', 504)) }, 5000)
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new AuthError('读取登录浏览器超时。', 'BROWSER_TIMEOUT', 504)) }, timeoutMs)
       this.pending.set(id, { resolve, reject, timer })
       try { this.socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) })) }
       catch { this.pending.delete(id); clearTimeout(timer); reject(new AuthError('登录浏览器已经关闭。', 'BROWSER_CLOSED')) }
@@ -367,13 +464,14 @@ export class CdpConnection {
 }
 
 /** Native launcher is called only by an explicit login action, never at module load. */
-export async function launchLoginBrowser(options: { directory: string; signal: AbortSignal }): Promise<LoginBrowser> {
+export async function launchLoginBrowser(options: LoginBrowserLaunchOptions): Promise<LoginBrowser> {
+  const restoredCookie = options.initialSession ? parseCookieHeader(options.initialSession.cookie) : undefined
   const executable = browserCandidates().find(path => existsSync(path))
   if (!executable) throw new AuthError('未找到 Chrome、Edge 或 Chromium。请安装其中一个浏览器，或通过 DOUBAO_BROWSER_PATH 指定浏览器。', 'BROWSER_NOT_FOUND')
   options.signal.throwIfAborted()
   mkdirSync(options.directory, { recursive: true, mode: 0o700 })
   const profile = mkdtempSync(join(options.directory, 'login-browser-'))
-  const child = spawn(executable, ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--new-window', 'about:blank'], { stdio: 'ignore', windowsHide: false, detached: false, shell: false })
+  const child = spawn(executable, [...(options.headless ? ['--headless=new', '--window-size=1280,900'] : []), '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--new-window', 'about:blank'], { stdio: 'ignore', windowsHide: options.headless === true, detached: false, shell: false })
   let exited = false
   child.once('exit', () => { exited = true })
   child.once('error', () => { exited = true })
@@ -449,6 +547,14 @@ export async function launchLoginBrowser(options: { directory: string; signal: A
       await cdp!.call('Network.enable', {}, attached.sessionId)
       options.signal.throwIfAborted()
       loginSessionId = attached.sessionId
+      if (restoredCookie) {
+        await cdp!.call('Storage.setCookies', { cookies: restoredCookie.split(';').map(pair => {
+          const at = pair.indexOf('=')
+          const name = pair.slice(0, at).trim()
+          return { name, value: pair.slice(at + 1).trim(), url: DOUBAO_LOGIN_URL, secure: true, httpOnly: !/(?:csrf|xsrf)/i.test(name) && /^(?:session|sid(?:_|$)|uid(?:_|$)|passport)/i.test(name) }
+        }) })
+        options.signal.throwIfAborted()
+      }
       // Listen before the first real navigation so no reload can invalidate a
       // QR code or interrupt a login that the user has already completed.
       try {
@@ -462,6 +568,36 @@ export async function launchLoginBrowser(options: { directory: string; signal: A
       }
     }
     return {
+      async verifySession(signal) {
+        signal.throwIfAborted()
+        if (exited) throw new AuthError('登录浏览器已关闭，账号核验未完成。', 'BROWSER_CLOSED')
+        await abortableIdentity(attachPages(), signal)
+        if (!loginSessionId) throw new AuthError('无法定位本次独立登录页面，已停止核验。', 'BROWSER_PROTOCOL', 502)
+        const pageDeadline = Date.now() + 10_000
+        for (;;) {
+          signal.throwIfAborted()
+          let ready = false
+          try {
+            const state = await abortableIdentity(cdp!.call('Runtime.evaluate', {
+              expression: `({ready:document.readyState==='complete'&&location.origin==='https://www.doubao.com',wrongOrigin:location.href!=='about:blank'&&location.origin!=='https://www.doubao.com'})`, returnByValue: true,
+            }, loginSessionId), signal)
+            const page = (state.result as { value?: { ready?: unknown; wrongOrigin?: unknown } } | undefined)?.value
+            if (page?.wrongOrigin) throw new AuthError('账号核验页面已离开豆包官方来源，已停止请求。', 'BROWSER_PAGE_CHANGED', 409)
+            ready = page?.ready === true
+          } catch (error) {
+            signal.throwIfAborted()
+            if (!(error instanceof AuthError) || !['BROWSER_PROTOCOL', 'BROWSER_TIMEOUT'].includes(error.code) || Date.now() >= pageDeadline) throw error
+          }
+          if (ready) break
+          if (Date.now() >= pageDeadline) throw new AuthError('豆包官方页面尚未就绪，请在登录窗口检查网络后重试。', 'BROWSER_NAVIGATION_FAILED', 502)
+          await delay(100, undefined, { signal })
+        }
+        // Let the page enforce its network deadline, with time to return its result over CDP.
+        const evaluated = await abortableIdentity(cdp!.call('Runtime.evaluate', { expression: loginIdentityPageProgram(), awaitPromise: true, returnByValue: true }, loginSessionId, IDENTITY_REQUEST_TIMEOUT_MS + 1000), signal)
+        signal.throwIfAborted()
+        if (evaluated.exceptionDetails) throw new AuthError('官方页面账号核验未完成，请重新登录。', 'BROWSER_PROTOCOL', 502)
+        return pageIdentity((evaluated.result as { value?: unknown } | undefined)?.value)
+      },
       async snapshot(signal) {
         signal.throwIfAborted()
         if (exited) throw new AuthError('登录浏览器已关闭，登录未完成。', 'BROWSER_CLOSED')

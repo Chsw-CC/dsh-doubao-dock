@@ -41,7 +41,7 @@ test('late frames cannot replace the section or local cursor of a newer message'
 
 test.each([false, true])('work continuation projects the bound cursor and clearContext=%s to the upstream body', async clearContext => {
   let requests = 0
-  const client = new DoubaoClient({ session, fetch: async (url, init) => {
+  const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
     if (new URL(String(url)).pathname !== PATHS.chat) return finished()
     requests++
     const body = JSON.parse(String(init?.body))
@@ -71,7 +71,7 @@ test('ACKs and unsupported frames before the first content produce bounded numer
     const streamText = frame('SSE_HEARTBEAT', {}) + frame('SSE_ACK', { ack_client_meta: { conversation_id: '123' } }) + frame('UNSUPPORTED_EVENT', { text: 'private response must never enter diagnostics' })
     let streaming: () => void = () => {}
     const started = new Promise<void>(resolve => { streaming = resolve })
-    const client = new DoubaoClient({ session, timeoutMs: 100, fetch: async (url, init) => {
+    const client = new DoubaoClient({ session, timeoutMs: 100, requestForTests: async (url, init) => {
       if (new URL(String(url)).pathname !== PATHS.chat) return finished()
       return new Response(new ReadableStream<Uint8Array>({ start(controller) {
         controller.enqueue(new TextEncoder().encode(streamText))
@@ -114,7 +114,7 @@ test('empty ACK polling waits a fresh one-to-three-second jitter and cancellatio
     let polling: () => void = () => {}
     const started = new Promise<void>(resolve => { polling = resolve })
     const samples = [0, 0.5, 1]
-    const client = new DoubaoClient({ session, random: () => samples.shift() ?? 1, fetch: async (url, init) => {
+    const client = new DoubaoClient({ session, random: () => samples.shift() ?? 1, requestForTests: async (url, init) => {
       if (new URL(String(url)).pathname === PATHS.ack) { times.push(Date.now() - start); polling(); return Response.json({ code: 710010702 }) }
       return new Response(new ReadableStream<Uint8Array>({ start(stream) { init?.signal?.addEventListener('abort', () => stream.error(new DOMException('aborted', 'AbortError')), { once: true }) } }))
     } })
@@ -135,7 +135,7 @@ test('risk during jittered ACK polling stops all requests and blocks later calls
     let polls = 0, requests = 0, sseAborted = false
     let polling: () => void = () => {}
     const started = new Promise<void>(resolve => { polling = resolve })
-    const client = new DoubaoClient({ session, random: () => 0, fetch: async (url, init) => {
+    const client = new DoubaoClient({ session, random: () => 0, requestForTests: async (url, init) => {
       requests++
       if (new URL(String(url)).pathname === PATHS.ack) { polling(); return Response.json(++polls === 3 ? { code: 710022004 } : { code: 710010702 }) }
       return new Response(new ReadableStream<Uint8Array>({ start(stream) { init?.signal?.addEventListener('abort', () => { sseAborted = true; stream.error(new DOMException('aborted', 'AbortError')) }, { once: true }) } }))
@@ -165,7 +165,7 @@ test('ACK jitter stays within its bounds even for invalid injected random sample
 
 test('an unavailable native operation is rejected once and never starts another ACK cycle', async () => {
   const paths: string[] = []
-  const client = new DoubaoClient({ session, fetch: async (url, init) => {
+  const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
     const path = new URL(String(url)).pathname; paths.push(path)
     if (path === PATHS.ack) return Response.json({ code: 0, data: { msgs: [{ body: { cmd_call: { id: 'unknown-command', input: '{}' } } }] } })
     if (path === PATHS.upload || path === PATHS.complete) return Response.json({ code: 0 })
