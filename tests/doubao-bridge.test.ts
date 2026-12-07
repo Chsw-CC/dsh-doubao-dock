@@ -1,5 +1,6 @@
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +9,7 @@ import { candidateUserDataDirs, findDesktopIdentity, readLocalStateIdentity } fr
 import { BridgeStartupError, bridgeRestartAllowed, ensureBridge, forgetBridgeAttempts, jsonPageProgram, pickTarget, streamPageProgram, type BridgeEnsureOptions, type BridgeTransport } from '../src/doubao/bridge.js'
 import { publicError } from '../src/service.js'
 import { PATHS } from '../src/doubao/protocol.js'
+import { resetAccountScheduler, resumeAccountScheduler } from '../src/doubao/request-scheduler.js'
 import type { DoubaoSessionSecret, ModelConfig } from '../src/types.js'
 
 const session: DoubaoSessionSecret = { cookie: 'sessionid=private-session', userAgent: 'Own Browser/1', referer: 'https://www.doubao.com/chat/', secChUa: '"Chromium";v="147"', query: { aid: 'own-aid', device_id: 'own-device', fp: 'own-fp' }, capturedAt: '2026-12-06' }
@@ -259,7 +261,72 @@ test('manual exit and failed graceful quit stop before all dispatch and allow a 
   }
 })
 
-test('cancelling a pending startup prevents all dispatch even if preflight finishes late', async () => {
+test('a stalled preflight uses its own deadline and aborts without any signed or direct dispatch', async () => {
+  vi.useFakeTimers()
+  let direct = 0, signed = 0
+  let preflightSignal: AbortSignal | undefined
+  const bridgeTransport: BridgeTransport = {
+    available: async () => true,
+    ensure: async (_port, options) => { preflightSignal = options?.signal; return new Promise<boolean>(() => {}) },
+    json: async () => { signed++; throw new Error('must not verify an account') },
+    stream: async function* () { signed++; throw new Error('must not generate') },
+  }
+  try {
+    const client = new DoubaoClient({ session, identity: { userId: 'u1' }, bridgeTransport, timeoutMs: 100, bridgePrepareTimeoutMs: 500,
+      fetch: async () => { direct++; throw new Error('unsigned request forbidden') },
+    })
+    const failed = assert.rejects(collect(client.streamWorkChat('blocked', { model, requestMode: 'chat' })), error => {
+      assert.ok(error instanceof DoubaoError)
+      assert.equal(error.code, 'BRIDGE_RESTART_REQUIRED')
+      assert.equal(error.status, 409)
+      assert.equal(error.local, true)
+      assert.match(error.message, /签名桥准备超时/)
+      assert.match(error.message, /本轮未发送聊天请求/)
+      return true
+    })
+    await vi.advanceTimersByTimeAsync(499)
+    assert.equal(preflightSignal?.aborted, false, 'the generation deadline must not interrupt preflight')
+    await vi.advanceTimersByTimeAsync(1)
+    await failed
+    assert.equal(preflightSignal?.aborted, true)
+    assert.equal(direct, 0)
+    assert.equal(signed, 0)
+    assert.equal(vi.getTimerCount(), 0)
+  } finally { vi.useRealTimers() }
+})
+
+test('a successful preflight can outlast the generation budget without reducing the signed generation budget', async () => {
+  vi.useFakeTimers()
+  let direct = 0, streamed = 0
+  const started = Date.now()
+  const bridgeTransport: BridgeTransport = {
+    available: async () => true,
+    ensure: async () => { await new Promise<void>(resolve => setTimeout(resolve, 150)); return true },
+    json: async () => ({ status: 200, text: identityText('u1') }),
+    stream: async function* () {
+      streamed++
+      assert.equal(Date.now() - started, 150)
+      await new Promise<void>(resolve => setTimeout(resolve, 80))
+      yield frame('STREAM_CHUNK', textBlock('好')) + end
+    },
+  }
+  try {
+    const client = new DoubaoClient({ session, identity: { userId: 'u1' }, bridgeTransport, timeoutMs: 100, bridgePrepareTimeoutMs: 500,
+      fetch: async () => { direct++; throw new Error('unsigned request forbidden') },
+    })
+    const completed = collect(client.streamWorkChat('after startup', { model, requestMode: 'chat' }))
+    await vi.advanceTimersByTimeAsync(150)
+    assert.equal(streamed, 1)
+    await vi.advanceTimersByTimeAsync(80)
+    const events = await completed
+    assert.equal(events.map(event => event.text ?? '').join(''), '好')
+    assert.equal(events.at(-1)?.done, true)
+    assert.equal(direct, 0)
+    assert.equal(vi.getTimerCount(), 0)
+  } finally { vi.useRealTimers() }
+})
+
+test('cancelling a pending startup rejects immediately and prevents dispatch even if preflight finishes late', async () => {
   const controller = new AbortController()
   let direct = 0, signed = 0
   let finish!: () => void
@@ -277,10 +344,35 @@ test('cancelling a pending startup prevents all dispatch even if preflight finis
   assert.ok(finish)
   controller.abort()
   assert.equal(seenOptions?.signal?.aborted, true)
-  finish()
   await assert.rejects(pending, { name: 'AbortError' })
+  finish()
+  await Promise.resolve()
   assert.equal(direct, 0)
   assert.equal(signed, 0)
+})
+
+test('renewing an account immediately aborts stalled preflight without any signed or direct dispatch', async () => {
+  const accountId = randomUUID()
+  let direct = 0, signed = 0
+  let preflightSignal: AbortSignal | undefined
+  const bridgeTransport: BridgeTransport = {
+    available: async () => true,
+    ensure: async (_port, options) => { preflightSignal = options?.signal; return new Promise<boolean>(() => {}) },
+    json: async () => { signed++; throw new Error('old account cannot be verified') },
+    stream: async function* () { signed++; throw new Error('old account cannot generate') },
+  }
+  try {
+    const client = new DoubaoClient({ session, identity: { userId: 'u1' }, accountId, bridgeTransport,
+      fetch: async () => { direct++; throw new Error('unsigned request forbidden') },
+    })
+    const failed = assert.rejects(collect(client.streamWorkChat('old login', { model, requestMode: 'chat' })), { code: 'ACCOUNT_CHANGED', status: 409, local: true })
+    assert.ok(preflightSignal)
+    resumeAccountScheduler(accountId)
+    await failed
+    assert.equal(preflightSignal.aborted, true)
+    assert.equal(direct, 0)
+    assert.equal(signed, 0)
+  } finally { resetAccountScheduler(accountId) }
 })
 
 test('an unavailable signer stops locally even when the obsolete fallback policy is requested', async () => {

@@ -180,6 +180,8 @@ export interface DoubaoClientOptions {
   bridgePort?: number
   /** Restart an already-running desktop client without asking only when explicitly enabled. */
   autoRestartRunning?: boolean
+  /** Upper bound for interactive bridge preparation, separate from generation. */
+  bridgePrepareTimeoutMs?: number
   bridgeTransport?: BridgeTransport
   desktopIdentityReader?: () => DesktopIdentity | undefined
 }
@@ -188,6 +190,8 @@ interface Lifecycle { signal: AbortSignal; timeout: () => boolean; stop: () => v
 interface Handoff { calls: EmulatedToolCall[]; rejected?: string }
 const PUBLIC_QUERY = { aid: '497858', device_platform: 'web', web_platform: 'browser', samantha_web: '1' }
 const WORK_ACK_DRAIN_MS = 4500
+const BRIDGE_PREPARE_TIMEOUT_MS = 90_000
+const BRIDGE_PREPARE_TIMEOUT_MESSAGE = '签名桥准备超时。本轮未发送聊天请求。请检查豆包客户端；若客户端正在运行但未开启调试端口，请先保存内容，再完全退出豆包后重试；或在确认框中点击「退出并重启（带调试端口）」。'
 /** Empty control polls wait 1–3 seconds; no fixed-frequency retry loop. */
 export function workAckPollDelay(random: () => number = Math.random): number {
   const value = random()
@@ -219,6 +223,7 @@ export class DoubaoClient {
   private readonly requestForTests?: typeof globalThis.fetch
   private readonly bridgePort: number
   private readonly autoRestartRunning?: boolean
+  private readonly bridgePrepareTimeoutMs: number
   private readonly bridgeTransport?: BridgeTransport
   private readonly bridgeChatKeys = new WeakMap<Response, string>()
   private readonly responseCooldowns = new WeakMap<Response, RequestCooldownError>()
@@ -236,10 +241,12 @@ export class DoubaoClient {
     this.bridgeEnabled = options.bridge !== false
     this.bridgePort = options.bridgePort ?? DEFAULT_BRIDGE_PORT
     this.autoRestartRunning = options.autoRestartRunning
+    this.bridgePrepareTimeoutMs = options.bridgePrepareTimeoutMs ?? BRIDGE_PREPARE_TIMEOUT_MS
     this.bridgeTransport = this.bridgeEnabled ? options.bridgeTransport ?? liveBridge : undefined
     if (!this.session.cookie?.trim() || !this.session.userAgent?.trim()) throw new DoubaoError('缺少豆包登录会话，请先完成浏览器登录。', 'MISSING_CREDENTIAL', 401)
     if (/[\r\n]/.test(this.session.cookie + this.session.userAgent + (this.session.secChUa ?? '') + (this.session.referer ?? ''))) throw new DoubaoError('会话请求头格式无效。', 'INVALID_CONFIG', 400)
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new DoubaoError('超时时间无效。', 'INVALID_CONFIG', 400)
+    if (!Number.isFinite(this.bridgePrepareTimeoutMs) || this.bridgePrepareTimeoutMs <= 0) throw new DoubaoError('签名桥准备超时时间无效。', 'INVALID_CONFIG', 400)
     if (this.session.referer && this.session.referer !== 'chrome://doubao-chat/') {
       let referer: URL
       try { referer = new URL(this.session.referer) } catch { throw new DoubaoError('会话来源地址无效。', 'INVALID_CONFIG', 400) }
@@ -547,21 +554,35 @@ export class DoubaoClient {
   }
 
   /** Only foreground generation may start or ask to restart the official client. */
-  private async prepareBridge(signal: AbortSignal): Promise<void> {
+  private async prepareBridge(parent?: AbortSignal): Promise<void> {
     if (this.requestForTests) return
     this.assertSignerEnabled()
-    signal.throwIfAborted()
     this.assertCurrent()
+    const life = this.lifecycle(parent, this.bridgePrepareTimeoutMs)
+    const { signal } = life
+    let onAbort: (() => void) | undefined
     let ready: boolean
     try {
-      ready = await this.bridgeTransport!.ensure(this.bridgePort, { autoRestartRunning: this.autoRestartRunning, interactive: true, signal })
+      signal.throwIfAborted()
+      // Reject even when an injected or stalled transport ignores cancellation.
+      ready = await new Promise<boolean>((resolve, reject) => {
+        onAbort = (): void => reject(signal.reason)
+        signal.addEventListener('abort', onAbort, { once: true })
+        this.bridgeTransport!.ensure(this.bridgePort, { autoRestartRunning: this.autoRestartRunning, interactive: true, signal }).then(resolve, reject)
+      })
+      signal.throwIfAborted()
+      this.assertCurrent()
     } catch (error) {
+      this.assertCurrent()
+      if (parent?.aborted) throw new DOMException('请求已取消。', 'AbortError')
+      if (life.timeout()) throw new DoubaoError(BRIDGE_PREPARE_TIMEOUT_MESSAGE, 'BRIDGE_RESTART_REQUIRED', 409, undefined, true)
       signal.throwIfAborted()
       if (error instanceof BridgeStartupError) throw new DoubaoError(error.message, error.code, 409, undefined, true)
       throw new DoubaoError('豆包签名桥准备失败，请检查官方客户端后重试。本轮未发送直连请求。', 'BRIDGE_UNAVAILABLE', 503, undefined, true)
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort)
+      life.stop()
     }
-    signal.throwIfAborted()
-    this.assertCurrent()
     if (!ready) throw new DoubaoError('豆包签名桥不可用，请先打开启用调试端口的官方客户端。本轮未发送直连请求。', 'BRIDGE_UNAVAILABLE', 503, undefined, true)
   }
 
@@ -1032,6 +1053,8 @@ export class DoubaoClient {
     if (requestMode !== 'chat' && requestMode !== 'task') throw new DoubaoError('工作请求协议无效。', 'INVALID_CONFIG', 422)
     if (options.images?.length && !options.model.images) throw new DoubaoError('当前模型不支持图片输入，请选择支持图片的模型。', 'UNSUPPORTED_IMAGE', 400)
     try { validateWorkImages(options.images ?? []) } catch (error) { if (error instanceof ImageInputError) throw new DoubaoError(error.message, error.code, error.status); throw error }
+    // Human interaction and client startup must not consume the generation budget.
+    await this.prepareBridge(options.signal)
     const life = this.lifecycle(options.signal)
     const idleStop = new AbortController()
     let drainTimer: ReturnType<typeof setTimeout> | undefined
@@ -1088,7 +1111,6 @@ export class DoubaoClient {
     }
     life.signal.addEventListener('abort', stopUpstreamTurn, { once: true })
     try {
-      await this.prepareBridge(life.signal)
       let inputImages
       try {
         inputImages = await uploadWorkImages(options.images ?? [], {
