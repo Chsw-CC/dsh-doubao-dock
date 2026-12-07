@@ -85,6 +85,8 @@ export interface ServiceOptions {
   projectId?:string
   /** Used when projectId is empty: lookup by exact name, creating it on first use. */
   projectName?:string
+  /** Settings panel palette: auto follows host/system, light/dark explicitly override host aliases. */
+  theme?:'auto'|'light'|'dark'
 }
 export class DockService {
   readonly store:DockStore
@@ -240,7 +242,7 @@ export class DockService {
   }
   private assertLoginIdle(){if(this.disposed)throw new HttpError(409,'插件已停用，请重新启用后登录。','DISPOSED');if(this.accountImportPending)throw new HttpError(409,'账号导入进行中，请稍后再试。','IMPORT_BUSY');if(['starting','waiting'].includes(this.login.status().state))throw new HttpError(409,'请先完成或取消当前登录。','LOGIN_BUSY')}
   private notify(){if(this.disposed)return;try{this.options.onModelsUpdated?.()}catch{/* The persisted catalog remains authoritative. */}}
-  state(){const s=this.store.snapshot('activeAccountId','autoSwitch','accountPoolIds','models','activities','quota','autoCheckin'),recovery=this.store.credentialRecovery();return{ok:true,version:VERSION,provider:'doubao',accounts:this.store.publicAccounts(),accountCheckingIds:[...this.accountCheckPending.keys()],activeAccountId:s.activeAccountId,autoSwitch:s.autoSwitch,accountPoolIds:s.accountPoolIds,lastAccountSwitch:this.accountPool.lastSwitch,models:s.models,activities:s.activities,quotas:s.quota,checkinEnabled:this.checkinEnabled,autoCheckin:s.autoCheckin,checkinTimezone:CHECKIN_TIMEZONE,configDir:this.store.directory,login:this.login.status(),...(recovery?{credentialRecovery:recovery}:{}),...(this.options.preview?{preview:true}:{})}}
+  state(){const s=this.store.snapshot('activeAccountId','autoSwitch','accountPoolIds','models','activities','quota','autoCheckin'),recovery=this.store.credentialRecovery();return{ok:true,version:VERSION,provider:'doubao',theme:this.options.theme??'auto',accounts:this.store.publicAccounts(),accountCheckingIds:[...this.accountCheckPending.keys()],activeAccountId:s.activeAccountId,autoSwitch:s.autoSwitch,accountPoolIds:s.accountPoolIds,lastAccountSwitch:this.accountPool.lastSwitch,models:s.models,activities:s.activities,quotas:s.quota,checkinEnabled:this.checkinEnabled,autoCheckin:s.autoCheckin,checkinTimezone:CHECKIN_TIMEZONE,configDir:this.store.directory,login:this.login.status(),...(recovery?{credentialRecovery:recovery}:{}),...(this.options.preview?{preview:true}:{})}}
   diagnostics(){const s=this.store.snapshot(),recovery=this.store.credentialRecovery();return{ok:true,report:{plugin:'dsh-doubao-dock',version:VERSION,provider:'doubao',connection:'doubao-work-session',runtime:process.version,platform:process.platform,accountCount:s.accounts.length,autoSwitch:s.autoSwitch,accountPoolCount:s.accountPoolIds.length,credentialSource:this.getAccount()?'local-session':'none',modelCount:s.models.length,enabledModelCount:s.models.filter(m=>m.enabled).length,catalogSource:[...new Set(s.models.map(m=>m.source))],loginState:this.login.status().state,storage:process.platform==='win32'?'local-owner-only-file-dpapi':'local-owner-only-file-aes-gcm',...(recovery?{credentialRecovery:recovery}:{}),toolExecution:'harness-declared-tools-only',preview:Boolean(this.options.preview)}}}
   private exportAccounts(id:unknown):{ok:true;backup:AccountBackup}{
     if(this.disposed)throw new HttpError(409,'插件已停用。','DISPOSED')

@@ -2885,3 +2885,17 @@ test('activity error-only empty state can switch back, and clearing with confirm
   assert.equal(app.button('清空记录').props.disabled, true)
   assert.equal(app.requests.filter((call) => call.path === '/activities/clear').length, 1)
 })
+
+test('explicit plugin theme reaches settings, chip and portal roots, and replaces host palette aliases', async () => {
+  const css = load().exported.__test.CSS
+  assert.match(css, /:root \.dbd\[data-dbd-theme="light"\],:root \.dbd-chip\[data-dbd-theme="light"\],:root \.dbd-credit-pop\[data-dbd-theme="light"\]\{[^}]*color-scheme:light/)
+  assert.match(css, /:root \.dbd\[data-dbd-theme="dark"\],:root \.dbd-chip\[data-dbd-theme="dark"\],:root \.dbd-credit-pop\[data-dbd-theme="dark"\]\{[^}]*color-scheme:dark/)
+  const explicitLight = css.match(/:root \.dbd\[data-dbd-theme="light"\][^{]*\{([^}]*)\}/)?.[1] || ''
+  assert.doesNotMatch(explicitLight, /--dsw-alias-/, 'explicit light must not read host aliases')
+  assert.match(source, /data-dbd-theme': themeMode\(snapshot\)/)
+  const app = modelPageHarness({ ...workState(), theme: 'dark' })
+  onTestFinished(() => app.unmount()); await app.flush()
+  const main = app.find((node) => node.type === 'main' && node.props?.className === 'dbd')
+  assert.ok(main)
+  assert.equal(main.props['data-dbd-theme'], 'dark')
+})
