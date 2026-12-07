@@ -32,6 +32,8 @@ export interface ModelConfig {
   mode: 'work'
   source: 'remote' | 'fallback' | 'manual'
   badge?: string
+  /** Product requirement, not a claim that the active account has a subscription. */
+  subscriptionRequired?: boolean
   reasoningLevels?: Array<{id: string; name: string; level: number}>
   defaultReasoningEffort?: string
   enabled: boolean

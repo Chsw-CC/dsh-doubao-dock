@@ -72,8 +72,8 @@ function terminalFixture(ack: 'command' | 'stalled-request' | 'stalled-body', ti
     assert.ok(path === PATHS.upload || path === PATHS.complete)
     return Response.json({ code: 0 })
   }
-  const client = new DoubaoClient({ session, accountId: f.accountId, fetch: fetcher, timeoutMs })
-  observer = new DoubaoClient({ session, accountId: f.accountId, fetch: fetcher })
+  const client = new DoubaoClient({ session, accountId: f.accountId, requestForTests: fetcher, timeoutMs })
+  observer = new DoubaoClient({ session, accountId: f.accountId, requestForTests: fetcher })
   return { ...f, ...f.observe(track(collect(client.streamWorkChat('offline', { model, declaredTools: tools, signal: f.controller.signal })))), ackSignal: () => ackSignal }
 }
 
@@ -140,8 +140,8 @@ function runtimeFixture(complete: 'success' | 'stalled' | 'auth', timeoutMs = 30
     if (complete === 'stalled') return pendingUntilAbort(init?.signal)
     return complete === 'auth' ? new Response(null, { status: 401 }) : Response.json({ code: 0 })
   }
-  const client = new DoubaoClient({ session, accountId: f.accountId, fetch: fetcher, timeoutMs })
-  observer = new DoubaoClient({ session, accountId: f.accountId, fetch: fetcher })
+  const client = new DoubaoClient({ session, accountId: f.accountId, requestForTests: fetcher, timeoutMs })
+  observer = new DoubaoClient({ session, accountId: f.accountId, requestForTests: fetcher })
   return { ...f, ...f.observe(track(collect(client.streamWorkChat('offline', { model, declaredTools: tools, signal: f.controller.signal })))) }
 }
 
@@ -175,8 +175,8 @@ test('710010702 without an accepted command still fails within the short grace w
     assert.equal(path, PATHS.identity)
     return identity()
   }
-  const client = new DoubaoClient({ session, accountId: f.accountId, fetch: fetcher })
-  observer = new DoubaoClient({ session, accountId: f.accountId, fetch: fetcher })
+  const client = new DoubaoClient({ session, accountId: f.accountId, requestForTests: fetcher })
+  observer = new DoubaoClient({ session, accountId: f.accountId, requestForTests: fetcher })
   const run = f.observe(track(collect(client.streamWorkChat('offline', { model, signal: f.controller.signal }))))
   const failed = assert.rejects(run.completed, error => error instanceof DoubaoError && error.code === 'TASK_RUNTIME_UNAVAILABLE')
   await f.started

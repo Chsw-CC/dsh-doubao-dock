@@ -98,7 +98,7 @@ test('cancellation releases a stalled body even when the source ignores the fetc
 test('identity reads reject oversized JSON and time out stalled bodies that ignore fetch abort', async () => {
   const session = { cookie: 'sessionid=test-private-session', userAgent: 'test browser', capturedAt: '2026-12-04' }
   let cancelled = false
-  const large = new DoubaoClient({ session, fetch: async () => new Response(new ReadableStream<Uint8Array>({
+  const large = new DoubaoClient({ session, requestForTests: async () => new Response(new ReadableStream<Uint8Array>({
     pull(controller) { controller.enqueue(new Uint8Array(8_388_609)) }, cancel() { cancelled = true },
   })) })
   await assert.rejects(large.getIdentity(), { code: 'INVALID_RESPONSE' })
@@ -106,7 +106,7 @@ test('identity reads reject oversized JSON and time out stalled bodies that igno
   vi.useFakeTimers()
   try {
     cancelled = false
-    const stalled = new DoubaoClient({ session, timeoutMs: 10, fetch: async () => new Response(new ReadableStream<Uint8Array>({
+    const stalled = new DoubaoClient({ session, timeoutMs: 10, requestForTests: async () => new Response(new ReadableStream<Uint8Array>({
       cancel() { cancelled = true; return new Promise(() => {}) },
     })) })
     const failure = assert.rejects(stalled.getIdentity(), { code: 'TIMEOUT' })
@@ -121,7 +121,7 @@ test('HTTP error-envelope timeout does not wait for an uncooperative cancellatio
   try {
     let cancelled = false
     const session = { cookie: 'sessionid=test-private-session', userAgent: 'test browser', capturedAt: '2026-12-04' }
-    const client = new DoubaoClient({ session, fetch: async () => new Response(new ReadableStream<Uint8Array>({
+    const client = new DoubaoClient({ session, requestForTests: async () => new Response(new ReadableStream<Uint8Array>({
       cancel() { cancelled = true; return new Promise(() => {}) },
     }), { status: 429, headers: { 'content-type': 'application/json' } }) })
     const failure = assert.rejects(client.getIdentity(), { code: 'RATE_LIMITED' })
@@ -134,7 +134,7 @@ test('HTTP error-envelope timeout does not wait for an uncooperative cancellatio
 test('HTTP failure bodies cancel without blocking while SSE waits for its cleanup to complete', async () => {
   const session = { cookie: 'sessionid=test-private-session', userAgent: 'test browser', query: { aid: 'test', device_id: 'device' }, capturedAt: '2026-12-04' }
   let cancelled = 0
-  const client = new DoubaoClient({ session, fetch: async () => new Response(new ReadableStream<Uint8Array>({
+  const client = new DoubaoClient({ session, requestForTests: async () => new Response(new ReadableStream<Uint8Array>({
     cancel() { cancelled++; return new Promise(() => {}) },
   }), { status: 500 }) })
   await assert.rejects(client.getIdentity(), { code: 'SERVER' })
@@ -144,7 +144,7 @@ test('HTTP failure bodies cancel without blocking while SSE waits for its cleanu
   let finishCleanup!: () => void, cleanupStarted!: () => void
   const cleanup = new Promise<void>(resolve => { finishCleanup = resolve })
   const cleaning = new Promise<void>(resolve => { cleanupStarted = resolve })
-  const streamClient = new DoubaoClient({ session, fetch: async () => response = new Response(new ReadableStream<Uint8Array>({
+  const streamClient = new DoubaoClient({ session, requestForTests: async () => response = new Response(new ReadableStream<Uint8Array>({
     start(controller) { controller.enqueue(new TextEncoder().encode('event: CHUNK_DELTA\ndata: {"text":"answer"}\n\nevent: SSE_REPLY_END\ndata: {"end_type":3}\n\n')) },
     cancel() { cancelled++; cleanupStarted(); return cleanup },
   })) })

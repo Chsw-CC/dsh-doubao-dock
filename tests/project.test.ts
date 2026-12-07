@@ -25,7 +25,7 @@ test('finds an existing project by exact name without creating another', async (
   const calls: Array<{ url: string; init: RequestInit }> = []
   const client = new DoubaoClient({
     session, bridge: false, desktopIdentity: false,
-    fetch: async (input, init) => {
+    requestForTests: async (input, init) => {
       calls.push({ url: String(input), init: init ?? {} })
       return Response.json({ status_code: 0, downlink_body: { list_projects_downlink_body: { projects: [{ project_id: 'p1', name: 'Alpha', status: 1 }] } } })
     },
@@ -41,7 +41,7 @@ test('creates a missing project on first use', async () => {
   const cmds: number[] = []
   const client = new DoubaoClient({
     session, bridge: false, desktopIdentity: false,
-    fetch: async (_input, init) => {
+    requestForTests: async (_input, init) => {
       const body = JSON.parse(String(init?.body))
       cmds.push(body.cmd)
       if (body.cmd === 4605) return Response.json({ status_code: 0, downlink_body: { list_projects_downlink_body: { projects: [] } } })
@@ -57,7 +57,7 @@ test('creates a missing project on first use', async () => {
 test('surfaces a project service refusal without leaking the response body', async () => {
   const client = new DoubaoClient({
     session, bridge: false, desktopIdentity: false,
-    fetch: async () => Response.json({ status_code: 710010702, status_desc: 'private upstream text' }),
+    requestForTests: async () => Response.json({ status_code: 710010702, status_desc: 'private upstream text' }),
   })
   await assert.rejects(client.resolveProjectByName('Alpha', new AbortController().signal), (error: unknown) => {
     assert.ok(error instanceof DoubaoError)
@@ -76,7 +76,7 @@ test('searches later project pages before deciding whether to create', async () 
   const cursors: unknown[] = []
   const client = new DoubaoClient({
     session, bridge: false, desktopIdentity: false,
-    fetch: async (_input, init) => {
+    requestForTests: async (_input, init) => {
       const body = JSON.parse(String(init?.body))
       commands.push(body.cmd)
       const cursor = body.uplink_body.list_projects_uplink_body.cursor
@@ -96,7 +96,7 @@ test('creates a missing project only after the last page', async () => {
   const cursors: unknown[] = []
   const client = new DoubaoClient({
     session, bridge: false, desktopIdentity: false,
-    fetch: async (_input, init) => {
+    requestForTests: async (_input, init) => {
       const body = JSON.parse(String(init?.body))
       commands.push(body.cmd)
       if (body.cmd === 4600) return Response.json({ status_code: 0, downlink_body: { create_project_downlink_body: { project: { project_id: 'new', name: 'Alpha' } } } })
@@ -120,7 +120,7 @@ test.each([
   const commands: number[] = []
   const client = new DoubaoClient({
     session, bridge: false, desktopIdentity: false,
-    fetch: async (_input, init) => { commands.push(JSON.parse(String(init?.body)).cmd); return Response.json({ status_code: 0, ...payload }) },
+    requestForTests: async (_input, init) => { commands.push(JSON.parse(String(init?.body)).cmd); return Response.json({ status_code: 0, ...payload }) },
   })
   await assert.rejects(client.resolveProjectByName('Alpha', new AbortController().signal), { code: 'PROJECT_INVALID_RESPONSE' })
   assert.deepEqual(commands, [4605])
@@ -130,7 +130,7 @@ test('rejects repeated pagination cursors without creating or looping', async ()
   const commands: number[] = []
   const client = new DoubaoClient({
     session, bridge: false, desktopIdentity: false,
-    fetch: async (_input, init) => { commands.push(JSON.parse(String(init?.body)).cmd); return listResponse([], { has_more: true, next_cursor: 'same-page' }) },
+    requestForTests: async (_input, init) => { commands.push(JSON.parse(String(init?.body)).cmd); return listResponse([], { has_more: true, next_cursor: 'same-page' }) },
   })
   await assert.rejects(client.resolveProjectByName('Alpha', new AbortController().signal), { code: 'PROJECT_INVALID_RESPONSE' })
   assert.deepEqual(commands, [4605, 4605])
@@ -138,7 +138,7 @@ test('rejects repeated pagination cursors without creating or looping', async ()
 
 test.each(['list', 'create', 'resolve'] as const)('an already cancelled %s operation sends no project command', async action => {
   let calls = 0
-  const client = new DoubaoClient({ session, bridge: false, desktopIdentity: false, fetch: async () => { calls++; return listResponse([]) } })
+  const client = new DoubaoClient({ session, bridge: false, desktopIdentity: false, requestForTests: async () => { calls++; return listResponse([]) } })
   const reason = new DOMException('Caller stopped', 'AbortError')
   const signal = AbortSignal.abort(reason)
   const operation = action === 'list' ? client.listProjects(signal) : action === 'create' ? client.createProject('Alpha', signal) : client.resolveProjectByName('Alpha', signal)
@@ -152,7 +152,7 @@ test.each(['list', 'create', 'resolve'] as const)('cancellation reaches the acti
   let transportSignal: AbortSignal | undefined
   const client = new DoubaoClient({
     session, bridge: false, desktopIdentity: false,
-    fetch: async (_input, init) => {
+    requestForTests: async (_input, init) => {
       transportSignal = init?.signal as AbortSignal
       return new Promise<Response>((_resolve, reject) => transportSignal!.addEventListener('abort', () => reject(transportSignal!.reason), { once: true }))
     },
@@ -171,7 +171,7 @@ test('cancellation while reading the list body never dispatches a create command
   let bodyCancelled = false
   const client = new DoubaoClient({
     session, bridge: false, desktopIdentity: false,
-    fetch: async (_input, init) => {
+    requestForTests: async (_input, init) => {
       commands.push(JSON.parse(String(init?.body)).cmd)
       return new Response(new ReadableStream({ cancel() { bodyCancelled = true } }))
     },
@@ -188,7 +188,7 @@ test('cancellation after enumeration still prevents a create command', async () 
   const controller = new AbortController()
   const reason = new DOMException('Caller stopped', 'AbortError')
   let calls = 0
-  const client = new DoubaoClient({ session, bridge: false, desktopIdentity: false, fetch: async () => { calls++; return listResponse([]) } })
+  const client = new DoubaoClient({ session, bridge: false, desktopIdentity: false, requestForTests: async () => { calls++; return listResponse([]) } })
   client.listProjects = async () => { controller.abort(reason); return [] }
   await assert.rejects(client.resolveProjectByName('Alpha', controller.signal), error => error === reason)
   assert.equal(calls, 0)
@@ -200,7 +200,7 @@ test('one eight-second deadline covers all project pages', async () => {
     const commands: number[] = []
     const client = new DoubaoClient({
       session, bridge: false, desktopIdentity: false,
-      fetch: async (_input, init) => {
+      requestForTests: async (_input, init) => {
         commands.push(JSON.parse(String(init?.body)).cmd)
         const signal = init?.signal as AbortSignal
         return new Promise<Response>((resolve, reject) => {
@@ -222,7 +222,7 @@ test('a stalled project response body shares the project timeout', async () => {
     let bodyCancelled = false
     const client = new DoubaoClient({
       session, bridge: false, desktopIdentity: false,
-      fetch: async () => new Response(new ReadableStream({ cancel() { bodyCancelled = true } })),
+      requestForTests: async () => new Response(new ReadableStream({ cancel() { bodyCancelled = true } })),
     })
     const rejected = assert.rejects(client.resolveProjectByName('Alpha', new AbortController().signal), { code: 'PROJECT_TIMEOUT', status: 504 })
     await vi.advanceTimersByTimeAsync(8_000)
@@ -237,7 +237,7 @@ test('project creation uses the time remaining after enumeration', async () => {
     const commands: number[] = []
     const client = new DoubaoClient({
       session, bridge: false, desktopIdentity: false,
-      fetch: async (_input, init) => {
+      requestForTests: async (_input, init) => {
         const cmd = JSON.parse(String(init?.body)).cmd
         commands.push(cmd)
         if (cmd === 4605) { await new Promise(resolve => setTimeout(resolve, 6_000)); return listResponse([]) }

@@ -781,7 +781,12 @@ window.__ModuleLoader__.load({
       return `${Number((count / unit).toFixed(1))}${unit === 1_000_000 ? 'M' : unit === 1_000 ? 'K' : ''}`
     }
     function modelBadges(model) {
-      return [...new Set(String(model?.badge || '').split(' · ').map((text) => text.trim()).filter(Boolean))].map((text) => ({ text, promo: /新上线|限时优惠|小额免费/.test(text) }))
+      const tags = String(model?.badge || '').split(' · ').map((text) => text.trim()).filter(Boolean)
+      if (requiresSubscription(model)) tags.push('订阅专享')
+      return [...new Set(tags)].map((text) => ({ text, promo: /新上线|限时优惠|小额免费/.test(text) }))
+    }
+    function requiresSubscription(model) {
+      return model?.subscriptionRequired === true || /^(?:豆包|doubao)\s*2[.．]1\s*pro$/iu.test(String(model?.name || '').trim())
     }
     function modelCreditCost(model) {
       const match = String(model?.badge || '').match(/(\d+(?:\.\d+)?)\s*(?:x|×)/i)
@@ -1272,6 +1277,7 @@ window.__ModuleLoader__.load({
                 h('span', null, `上下文预算 ${formatModelTokens(model.contextWindow)}`),
                 h('span', null, `默认输出 ${formatModelTokens(model.maxTokens)}`),
                 model.reasoning && levels.length ? h('label', { className: 'dbd-model-option' }, h('span', null, '默认推理强度'), h('select', { className: 'dbd-model-select', 'aria-label': `默认推理强度 — ${model.name}`, value: model.defaultReasoningEffort || '', disabled: !!busy || !model.enabled || model.thinking === 'disabled', onChange: (e) => editModel(model.id, 'defaultReasoningEffort', e.target.value || undefined) }, h('option', { value: '' }, `默认（${levels.at(-1).name}）`), levels.map((level) => h('option', { key: level.id, value: level.id }, level.name)))) : null),
+              requiresSubscription(model) ? h('p', { className: 'dbd-description', 'aria-label': `订阅要求 — ${model.name}` }, '仅订阅用户可用。请确认当前豆包账号具备有效订阅后再启用；目录可见或有积分余额不代表已取得订阅资格，实际权限由豆包校验。') : null,
               h('div', { className: 'dbd-model-tools' },
                 h('label', { className: 'dbd-model-option' }, h('span', null, '上下文长度'), h('select', { className: 'dbd-model-select', 'aria-label': `上下文长度 — ${model.name}`, value: model.contextWindow, disabled: !!busy, onChange: (e) => editModel(model.id, 'contextWindow', Number(e.target.value)) }, contexts.map((value) => h('option', { key: value, value }, value === 128000 ? `默认（${formatModelTokens(value)}）` : formatModelTokens(value))))),
                 h(Button, { className: 'dbd-model-test-button', 'aria-label': `测试模型 — ${model.name}`, 'aria-busy': testResult?.state === 'testing', disabled: !!busy || changed || !hasAccount, busy: testResult?.state === 'testing', title: changed ? '请先保存该模型配置再测试' : !hasAccount ? '请先登录并选择账号' : `测试「${model.name}」，可能消耗工作额度`, onClick: () => testModels([model]) }, testResult?.state === 'testing' ? '测试中…' : '测试模型')),
@@ -1405,10 +1411,16 @@ window.__ModuleLoader__.load({
         modal?.type === 'account' ? h(AccountForm, { account: modal.account, onSave: saveAccount, onClose: closeModal, busy: !!busy }) : null)
     }
     const IMAGE_DOWNLOAD_CSS = `
-.dbd-image-download{display:flex;flex-direction:column;align-items:flex-end;gap:6px;max-width:230px;pointer-events:none}
-.dbd-image-download button{display:inline-flex;align-items:center;gap:6px;min-height:34px;padding:7px 12px;border:1px solid #ffffff50;border-radius:8px;background:#1c2028dc;color:#fff;box-shadow:0 2px 8px #0002;font:13px/18px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;cursor:pointer;pointer-events:auto;backdrop-filter:blur(8px)}
-.dbd-image-download button:hover{background:#1c2028}.dbd-image-download button:focus-visible{outline:3px solid #74bca8;outline-offset:3px}.dbd-image-download button:disabled{cursor:wait;opacity:.8}
-.dbd-image-download-status{padding:5px 8px;border-radius:6px;background:#1c2028ed;color:#fff;font:12px/18px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif}
+.dbd-image-download{pointer-events:none;z-index:30}
+.dbd-image-download-mask{position:absolute;inset:0;border-radius:inherit;background:linear-gradient(transparent 60.14%,rgba(0,0,0,.4) 99.9%);pointer-events:none}
+.dbd-image-download button{position:absolute;box-sizing:border-box;display:flex;align-items:center;justify-content:center;width:28px;height:28px;min-height:0;padding:0;border:0;border-radius:8px;background:transparent;color:#fff;box-shadow:none;cursor:pointer;pointer-events:auto;appearance:none}
+.dbd-image-download button:hover{background:rgba(0,0,0,.25)}.dbd-image-download button:focus-visible{outline:2px solid #fff;outline-offset:2px}.dbd-image-download button:disabled{cursor:wait}
+.dbd-image-download button svg{display:block;width:18px;height:18px;pointer-events:none}
+.dbd-image-download-tooltip{position:absolute;bottom:38px;left:14px;transform:translateX(-50%);box-sizing:border-box;width:max-content;padding:3px 6px;border-radius:6px;background:#000;color:#fff;font:400 12px/18px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;white-space:nowrap;pointer-events:none;opacity:0;visibility:hidden;transition:opacity .1s ease-out,visibility .1s}
+.dbd-image-download button:hover .dbd-image-download-tooltip,.dbd-image-download button:focus-visible .dbd-image-download-tooltip{opacity:1;visibility:visible}
+.dbd-image-download-toast{position:fixed;top:32px;left:50%;transform:translateX(-50%);z-index:1000;box-sizing:border-box;display:flex;align-items:center;gap:12px;width:max-content;max-width:calc(100vw - 32px);padding:15.5px 19.5px;border:.5px solid rgba(0,0,0,.1);border-radius:12px;background:var(--dsw-alias-bg-overlay,#fff);color:var(--dsw-alias-label-primary,#000);box-shadow:0 2px 4px #00000005,0 4px 16px #0000000a,0 8px 32px #00000014;font:500 14px/24px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;pointer-events:none}
+.dbd-image-download-toast svg{display:block;flex-shrink:0;width:16px;height:16px}
+@media(hover:none){.dbd-image-download-tooltip{display:none}}
 `
     function generatedImageSource(image) {
       if (image?.tagName !== 'IMG' || image.getAttribute('alt') !== '生成图片') return null
@@ -1423,57 +1435,91 @@ window.__ModuleLoader__.load({
       const [target, setTarget] = useState(null)
       const [busy, setBusy] = useState(false)
       const [status, setStatus] = useState('')
-      const active = useRef(null), button = useRef(null), pending = useRef(false), mounted = useRef(false)
+      const active = useRef(null), button = useRef(null), pending = useRef(false), mounted = useRef(false), toastTimer = useRef(null)
       useEffect(() => {
         const doc = globalThis.document, win = globalThis.window
         if (!doc?.addEventListener || !win?.addEventListener) return undefined
         mounted.current = true
-        let timer
-        const hide = () => { clearTimeout(timer); active.current = null; setTarget(null); setStatus('') }
-        const inside = (node) => node && (node === active.current?.image || button.current?.contains(node))
-        const over = (event) => {
-          if (inside(event.target)) { clearTimeout(timer); return }
-          const source = generatedImageSource(event.target)
-          if (!source) return
-          const image = event.target, rect = image.getBoundingClientRect()
-          if (rect.width < 40 || rect.height < 40 || image.isConnected === false) return
+        let timer, pointerInside = false
+        const hide = () => { clearTimeout(timer); pointerInside = false; active.current = null; setTarget(null) }
+        const inside = (node) => node && (node === active.current?.image || button.current?.contains(node) || active.current?.trigger?.contains?.(node))
+        const hideLater = () => { clearTimeout(timer); timer = setTimeout(() => { if (!pointerInside && !inside(doc.activeElement)) hide() }, 120) }
+        const show = (image, trigger) => {
+          const source = generatedImageSource(image)
+          if (!source || image.isConnected === false) return
+          const rect = image.getBoundingClientRect()
+          const viewportWidth = doc.documentElement?.clientWidth || win.innerWidth, viewportHeight = doc.documentElement?.clientHeight || win.innerHeight
+          const left = Math.max(0, rect.left ?? rect.right - rect.width), right = Math.min(viewportWidth, rect.right)
+          const top = Math.max(0, rect.top), bottom = Math.min(viewportHeight, rect.bottom ?? rect.top + rect.height)
+          const width = right - left, height = bottom - top
+          if (width < 40 || height < 40) return
           clearTimeout(timer)
-          const next = { image, source, top: Math.max(8, rect.top + 10), right: Math.max(8, win.innerWidth - rect.right + 10) }
-          active.current = next; setStatus(''); setTarget(next)
+          if (active.current?.image === image) { if (trigger) active.current.trigger = trigger; return }
+          const inset = Math.min(8, (rect.width - 28) / 2, (rect.height - 28) / 2)
+          const next = { image, source, trigger, top: rect.top, left: rect.left ?? rect.right - rect.width, width: rect.width, height: rect.height, inset, borderRadius: win.getComputedStyle?.(image).borderRadius || '0px' }
+          active.current = next; setTarget(next)
+        }
+        const over = (event) => {
+          if (event.pointerType === 'touch') return
+          if (inside(event.target)) { pointerInside = true; clearTimeout(timer); return }
+          if (!generatedImageSource(event.target)) return
+          show(event.target); pointerInside = active.current?.image === event.target
         }
         const out = (event) => {
+          if (event.pointerType === 'touch') return
           if (!inside(event.target) || inside(event.relatedTarget)) return
-          clearTimeout(timer); timer = setTimeout(hide, 120)
+          pointerInside = false; hideLater()
         }
+        const focus = (event) => {
+          if (inside(event.target)) { clearTimeout(timer); return }
+          const trigger = event.target
+          const image = generatedImageSource(trigger) ? trigger : trigger?.matches?.('a,button,[tabindex]:not([tabindex="-1"])') ? trigger.querySelector('img[alt="生成图片"]') : null
+          show(image, trigger)
+        }
+        const unfocus = (event) => { if (inside(event.target) && !inside(event.relatedTarget)) hideLater() }
         const key = (event) => { if (event.key === 'Escape') hide() }
         doc.addEventListener('pointerover', over)
+        doc.addEventListener('pointermove', over)
         doc.addEventListener('pointerout', out)
+        doc.addEventListener('focusin', focus)
+        doc.addEventListener('focusout', unfocus)
         doc.addEventListener('keydown', key)
         win.addEventListener('scroll', hide, true)
         win.addEventListener('resize', hide)
         win.addEventListener('blur', hide)
         return () => {
-          mounted.current = false; active.current = null; clearTimeout(timer)
-          doc.removeEventListener('pointerover', over); doc.removeEventListener('pointerout', out); doc.removeEventListener('keydown', key)
+          mounted.current = false; active.current = null; clearTimeout(timer); clearTimeout(toastTimer.current)
+          doc.removeEventListener('pointerover', over); doc.removeEventListener('pointermove', over); doc.removeEventListener('pointerout', out)
+          doc.removeEventListener('focusin', focus); doc.removeEventListener('focusout', unfocus); doc.removeEventListener('keydown', key)
           win.removeEventListener('scroll', hide, true); win.removeEventListener('resize', hide); win.removeEventListener('blur', hide)
         }
       }, [])
+      const notifyDownload = (text, duration = 3000) => {
+        clearTimeout(toastTimer.current); setStatus(text)
+        if (text && duration > 0) toastTimer.current = setTimeout(() => { if (mounted.current) setStatus('') }, duration)
+      }
       const download = async (event) => {
         event.preventDefault(); event.stopPropagation()
         const current = active.current, source = generatedImageSource(current?.image)
         if (!source || current.image.isConnected === false || pending.current) return
-        pending.current = true; setBusy(true); setStatus('')
+        pending.current = true; setBusy(true); notifyDownload('正在下载...', 0)
         try {
           const result = await saveImage(source)
-          if (mounted.current && active.current === current && result?.status !== 'cancelled') setStatus(result?.status === 'saved' ? '已保存到下载文件夹' : '已开始下载')
+          if (mounted.current) notifyDownload(result?.status === 'cancelled' ? '' : result?.status === 'saved' ? '下载完成，已保存到下载文件夹' : '已开始下载')
         } catch {
-          if (mounted.current && active.current === current) setStatus('下载失败，请重试')
+          if (mounted.current) notifyDownload('下载失败，请重试')
         } finally { pending.current = false; if (mounted.current) setBusy(false) }
       }
-      if (!target) return null
-      return h('div', { className: 'dbd-image-download', style: { position: 'fixed', top: target.top, right: target.right } },
-        h('button', { type: 'button', ref: button, disabled: busy, 'aria-label': '下载生成图片', 'aria-busy': busy, title: '下载原图', onClick: download }, h(Icon, { name: 'download', size: 16 }), busy ? '下载中…' : '下载'),
-        status ? h('span', { className: 'dbd-image-download-status', role: 'status' }, status) : null)
+      if (!target && !status) return null
+      const saved = status === '下载完成，已保存到下载文件夹'
+      return h(React.Fragment, null,
+        target ? h('div', { className: 'dbd-image-download', style: { position: 'fixed', top: target.top, left: target.left, width: target.width, height: target.height, borderRadius: target.borderRadius } },
+          h('div', { className: 'dbd-image-download-mask', 'aria-hidden': true }),
+          h('button', { type: 'button', ref: button, style: { left: target.inset, bottom: target.inset }, disabled: busy, 'aria-label': '下载生成图片', 'aria-busy': busy, 'aria-describedby': 'dbd-image-download-tooltip', onClick: download },
+            h('svg', { width: 18, height: 18, viewBox: '0 0 24 24', fill: 'currentColor', 'aria-hidden': true }, h('path', { d: 'M20.375 14.8535C20.9273 14.8535 21.375 15.3012 21.375 15.8535V18.5059C21.375 20.1627 20.0319 21.5059 18.375 21.5059H5.625C3.96815 21.5059 2.625 20.1627 2.625 18.5059V15.8535C2.625 15.3012 3.07272 14.8535 3.625 14.8535C4.17728 14.8535 4.625 15.3012 4.625 15.8535V18.5059C4.625 19.0581 5.07272 19.5059 5.625 19.5059H18.375C18.9273 19.5059 19.375 19.0581 19.375 18.5059V15.8535C19.375 15.3012 19.8227 14.8535 20.375 14.8535ZM12.001 1.99219C12.5529 1.99264 13.001 2.44018 13.001 2.99219V13.5146L17.8027 8.71289C18.1932 8.32272 18.8263 8.32274 19.2168 8.71289C19.607 9.10335 19.607 9.73649 19.2168 10.127L12.708 16.6367C12.5207 16.8241 12.2659 16.9295 12.001 16.9297C11.736 16.9297 11.4814 16.824 11.2939 16.6367L4.78418 10.127C4.3938 9.73642 4.3937 9.10336 4.78418 8.71289C5.17469 8.32281 5.80784 8.32265 6.19824 8.71289L11.001 13.5156V2.99219C11.001 2.4399 11.4487 1.99219 12.001 1.99219Z' })),
+            h('span', { id: 'dbd-image-download-tooltip', className: 'dbd-image-download-tooltip', role: 'tooltip' }, '下载原图'))) : null,
+        status ? h('div', { className: 'dbd-image-download-toast', role: 'status' },
+          h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', 'aria-hidden': true }, h('circle', { cx: 12, cy: 12, r: 11.5, fill: saved ? '#24a950' : status === '下载失败，请重试' ? '#e5484d' : '#0065FD' }), h('path', saved ? { d: 'M7 12l3 3 7-7', fill: 'none', stroke: '#fff', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' } : { d: 'M12 9.2998C12.6627 9.2998 13.2002 9.83726 13.2002 10.5V15.7998H14C14.6627 15.7998 15.2002 16.3373 15.2002 17C15.2002 17.6627 14.6627 18.2002 14 18.2002H10C9.33726 18.2002 8.7998 17.6627 8.7998 17C8.7998 16.3373 9.33726 15.7998 10 15.7998H10.7998V11.7002H10.5C9.83726 11.7002 9.2998 11.1627 9.2998 10.5C9.2998 9.83726 9.83726 9.2998 10.5 9.2998H12ZM12 5.41797C12.8284 5.41797 13.5 6.08954 13.5 6.91797C13.5 7.7464 12.8284 8.41797 12 8.41797C11.1716 8.41797 10.5 7.7464 10.5 6.91797C10.5 6.08954 11.1716 5.41797 12 5.41797Z', fill: '#fff' })), status) : null)
     }
     function apply(ctx) {
       ctx.effect(() => { const id = 'dsh-doubao-dock-styles'; let tag = document.getElementById(id); if (!tag) { tag = document.createElement('style'); tag.id = id; document.head.appendChild(tag) }; tag.textContent = CSS + IMAGE_DOWNLOAD_CSS; return () => tag.remove() }, 'doubao: settings stylesheet')

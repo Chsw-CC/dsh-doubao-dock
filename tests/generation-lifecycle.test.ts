@@ -33,7 +33,7 @@ function fixture(t: TestContext) {
   const runs: Promise<unknown>[] = []
   let persist!: BrowserLoginOptions['onSession']
   const createClient = (account: ReturnType<DockStore['account']> & {}) => {
-    const client = new DoubaoClient({ session: account.session, accountId: account.id, fetch: async (url, init) => {
+    const client = new DoubaoClient({ session: account.session, accountId: account.id, requestForTests: async (url, init) => {
       assert.equal(new URL(String(url)).pathname, PATHS.chat, 'generation fixtures must never use another upstream endpoint')
       const body = JSON.parse(String(init?.body))
       const name = body.option.model_config.model_item_key === model.modelItemKey

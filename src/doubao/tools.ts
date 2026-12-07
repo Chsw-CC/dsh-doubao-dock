@@ -49,13 +49,32 @@ export interface EmulatedToolCall {
 /** The fence the model is told to use, and that we parse back. */
 export const TOOL_FENCE_LANGUAGE = 'doubao-tool'
 
-const FENCE_RE = new RegExp(
-  `^\\s*\`\`\`\\s*${TOOL_FENCE_LANGUAGE}\\s*\\r?\\n([\\s\\S]*?)\\r?\\n\\s*\`\`\`\\s*`,
-  'm',
-)
-const UNFINISHED_FENCE_RE = new RegExp(`^\\s*\`\`\`\\s*${TOOL_FENCE_LANGUAGE}(?=\\s|$)[\\s\\S]*$`, 'm')
+interface CodeFence { start: number; end: number; marker: string; language: string; body: string; closed: boolean }
 
-const JSON_FENCE_RE = /(?:^|\r?\n)\s*```\s*json\s*\r?\n([\s\S]*?)\r?\n\s*```\s*/gi
+/** Read complete Markdown fences without interpreting examples inside ordinary code. */
+function codeFences(text: string): CodeFence[] {
+  const fences: CodeFence[] = []
+  let open: { start: number; bodyStart: number; marker: string; language: string } | undefined
+  for (const match of text.matchAll(/[^\r\n]*(?:\r\n|\n|\r|$)/g)) {
+    if (!match[0]) break
+    const line = match[0].replace(/[\r\n]+$/, '')
+    if (open) {
+      const closing = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)
+      if (closing && closing[1]?.[0] === open.marker[0] && closing[1].length >= open.marker.length) {
+        // Leave the closing line's newline outside the removed fence so prose
+        // on either side keeps its original paragraph and indentation boundaries.
+        fences.push({ ...open, end: match.index + line.length, body: text.slice(open.bodyStart, match.index), closed: true })
+        open = undefined
+      }
+      continue
+    }
+    const opening = /^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)$/.exec(line)
+    if (!opening || (opening[1]?.[0] === '`' && opening[2]?.includes('`'))) continue
+    open = { start: match.index, bodyStart: match.index + match[0].length, marker: opening[1]!, language: opening[2]!.trim() }
+  }
+  if (open) fences.push({ ...open, end: text.length, body: text.slice(open.bodyStart), closed: false })
+  return fences
+}
 
 /**
  * Render the tool contract appended to the prompt.
@@ -200,36 +219,47 @@ export function parseToolCalls(
 ): { calls: EmulatedToolCall[]; text: string; rejectedCalls: boolean } {
   const calls: EmulatedToolCall[] = []
   let rejectedCalls = false
-  let rest = text
-  for (;;) {
-    const match = FENCE_RE.exec(rest)
-    if (match === null) break
-    const raw = (match[1] ?? '').trim()
-    rest = (rest.slice(0, match.index) + rest.slice(match.index + match[0].length)).trim()
-    const parsed = parseCallJsonList(raw, false, declaredTools)
+  const fences = codeFences(text), removed = new Set<CodeFence>()
+  for (const fence of fences) {
+    if (fence.marker !== '```' || fence.language !== TOOL_FENCE_LANGUAGE) continue
+    removed.add(fence)
+    if (!fence.closed) { rejectedCalls = true; continue }
+    const parsed = parseCallJsonList(fence.body.trim(), false, declaredTools)
     rejectedCalls ||= parsed.rejected
     for (const call of parsed.calls) calls.push({ id: makeId(calls.length), ...call })
   }
-  const unfinished = UNFINISHED_FENCE_RE.exec(rest)
-  if (unfinished) {
-    rest = rest.slice(0, unfinished.index).trim()
-    rejectedCalls = true
-  }
   // Fallback only for JSON objects that look like tool calls. Ordinary JSON code
   // fences stay visible and do not get mistaken for a function invocation.
-  if (calls.length === 0 && rest.includes('```')) {
-    rest = rest.replace(JSON_FENCE_RE, (fullMatch, body: string) => {
-      const parsed = parseCallJsonList((body ?? '').trim(), true, declaredTools)
-      if (parsed.calls.length === 0 && !parsed.rejected) return fullMatch
+  if (calls.length === 0) {
+    for (const fence of fences) {
+      if (fence.marker !== '```' || fence.language.toLowerCase() !== 'json' || !fence.closed) continue
+      const parsed = parseCallJsonList(fence.body.trim(), true, declaredTools)
+      if (parsed.calls.length === 0 && !parsed.rejected) continue
+      removed.add(fence)
       rejectedCalls ||= parsed.rejected
       for (const call of parsed.calls) calls.push({ id: makeId(calls.length), ...call })
-      return ''
-    }).trim()
+    }
   }
+  let rest = '', cursor = 0
+  for (const fence of fences) if (removed.has(fence)) { rest += text.slice(cursor, fence.start); cursor = fence.end }
+  rest += text.slice(cursor)
   const cleanText = rejectedCalls
     ? [rest, '工具调用未执行：调用未在本次 DSH 工具列表中，或参数不符合声明。'].filter(Boolean).join('\n\n')
     : rest
   return { calls: dedupeCalls(calls), text: cleanText, rejectedCalls }
+}
+
+/** Native handoffs must obey the same final allow-list and schema as text calls. */
+export function validateDeclaredToolCalls(calls: readonly EmulatedToolCall[], declaredTools: readonly InboundTool[]): { calls: EmulatedToolCall[]; rejected: boolean } {
+  const accepted: EmulatedToolCall[] = []
+  for (const call of calls) {
+    let args: unknown
+    try { args = JSON.parse(call.arguments) } catch { return { calls: [], rejected: true } }
+    const parsed = parseCallJsonList(JSON.stringify({ name: call.name, arguments: args }), false, declaredTools)
+    if (parsed.rejected || parsed.calls.length !== 1) return { calls: [], rejected: true }
+    accepted.push({ ...parsed.calls[0]!, id: call.id })
+  }
+  return { calls: dedupeCalls(accepted), rejected: false }
 }
 
 /** Parse one fence body and enforce the current request's tool allow-list. */

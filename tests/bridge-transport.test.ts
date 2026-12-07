@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createContext, runInContext } from 'node:vm'
 import { afterEach, test, vi } from 'vitest'
-import { bridgeJson, bridgeStream } from '../src/doubao/bridge.js'
+import { bridgeJson, bridgeStream, liveBridge, type BridgeJsonProtocol, type BridgeResponseMetadata } from '../src/doubao/bridge.js'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -49,6 +49,111 @@ function fixture(pageFetch: typeof fetch, autoOpen = true) {
 const request = (kind: 'stream' | 'json', signal: AbortSignal) => kind === 'stream'
   ? bridgeStream({ url: 'https://www.doubao.com/request', body: '{}', signal })[Symbol.asyncIterator]().next()
   : bridgeJson({ url: 'https://www.doubao.com/request', signal })
+
+test.each(['/im/project/list', '/im/project/create', '/im/message/break_stream_msg'])('signed IM JSON %s retains its protocol headers and the page-owned session', async path => {
+  let dispatched = 0
+  const body = JSON.stringify({ cmd: 4605, uplink_body: {} })
+  const responseText = JSON.stringify({ status_code: 710022004 })
+  const f = fixture(async (url, init) => {
+    dispatched++
+    assert.equal(String(url), `https://www.doubao.com${path}`)
+    assert.equal(init?.method, 'POST')
+    assert.equal(init?.body, body)
+    assert.deepEqual(Object.fromEntries(new Headers(init?.headers)), {
+      'agw-js-conv': 'str', 'content-type': 'application/json; encoding=utf-8',
+    })
+    assert.equal(init?.credentials, undefined, 'the official page retains its own session defaults')
+    return new Response(responseText, { status: 403 })
+  })
+  const result = await liveBridge.json(`https://www.doubao.com${path}`, body, 9222, undefined, 'im')
+  assert.deepEqual(result, { status: 403, text: responseText })
+  assert.equal(dispatched, 1)
+  assert.equal(f.sockets[0]?.closed, true)
+  assert.deepEqual(Object.keys(f.pageWindow), [])
+})
+
+test.each([
+  ['https://www.doubao.com/request', '{}', undefined, 'application/json', null],
+  ['https://www.doubao.com/im/project/list', '{}', undefined, 'application/json', null],
+  ['https://www.doubao.com/request', '{}', 'im', 'application/json', null],
+  ['https://www.doubao.com.attacker.invalid/im/project/list', '{}', 'im', 'application/json', null],
+  ['https://www.doubao.com/im/project/list', undefined, 'im', null, null],
+] as const)('the JSON header profile stays scoped to IM POST requests (%s, %s, %s)', async (url, body, protocol, contentType, encoding) => {
+  const f = fixture(async (_url, init) => {
+    const headers = new Headers(init?.headers)
+    assert.equal(headers.get('content-type'), contentType)
+    assert.equal(headers.get('is_use_enc'), encoding)
+    assert.equal(init?.method, body === undefined ? 'GET' : 'POST')
+    assert.equal(headers.get('cookie'), null)
+    assert.equal(headers.get('authorization'), null)
+    assert.equal(headers.get('origin'), null)
+    return Response.json({ code: 0 })
+  })
+  assert.deepEqual(await bridgeJson({ url, body, protocol }), { status: 200, text: '{"code":0}' })
+  assert.equal(f.sockets[0]?.closed, true)
+})
+
+test('an untyped JSON protocol cannot inject session or arbitrary headers into the page', async () => {
+  const privateHeaders = { cookie: 'private-session-cookie', authorization: 'private-authorization', origin: 'https://private.invalid', 'content-type': 'application/private' }
+  const f = fixture(async (_url, init) => {
+    assert.deepEqual(Object.fromEntries(new Headers(init?.headers)), { 'agw-js-conv': 'str', 'content-type': 'application/json' })
+    return Response.json({ code: 0 })
+  })
+  await liveBridge.json('https://www.doubao.com/im/project/list', '{}', 9222, undefined, privateHeaders as unknown as BridgeJsonProtocol)
+  assert.doesNotMatch(JSON.stringify(f.commands), /private-session|private-authorization|private\.invalid|application\/private/)
+})
+
+test.each([200, 403, 429])('stream preserves HTTP %s JSON response metadata and the original body', async status => {
+  const body = JSON.stringify({ code: 710022004, decision: { type: 'verify' }, message: '安全校验' })
+  const f = fixture(async () => new Response(body, { status, headers: { 'content-type': 'application/json; charset=utf-8' } }))
+  const metadata: BridgeResponseMetadata[] = []
+  const chunks: string[] = []
+  for await (const chunk of liveBridge.stream('https://www.doubao.com/request', '{}', 9222, undefined, response => metadata.push(response))) {
+    assert.equal(metadata.length, 1, 'headers must arrive before the first body chunk')
+    chunks.push(chunk)
+  }
+  assert.deepEqual(metadata, [{ status, contentType: 'application/json; charset=utf-8' }])
+  assert.equal(chunks.join(''), body)
+  assert.equal(f.sockets[0]?.closed, true)
+  assert.deepEqual(Object.keys(f.pageWindow), [])
+  assert.equal(f.commands.filter(command => command.method === 'Runtime.removeBinding').length, 1)
+})
+
+test('stream reports HTTP 429 headers while the response body is still stalled', async () => {
+  const headers = deferred<BridgeResponseMetadata>()
+  const started = deferred<AbortSignal>()
+  const f = fixture(async (_url, init) => {
+    const signal = init!.signal!
+    started.resolve(signal)
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) { signal.addEventListener('abort', () => controller.error(signal.reason), { once: true }) },
+    }), { status: 429, headers: { 'content-type': 'application/json' } })
+  })
+  const controller = new AbortController()
+  const iterator = bridgeStream({ url: 'https://www.doubao.com/request', body: '{}', signal: controller.signal, onResponse: response => headers.resolve(response) })[Symbol.asyncIterator]()
+  let settled = false
+  const pending = iterator.next().finally(() => { settled = true })
+  const rejected = assert.rejects(pending, { name: 'AbortError' })
+  try {
+    assert.deepEqual(await headers.promise, { status: 429, contentType: 'application/json' })
+    assert.equal(settled, false, 'response metadata must not wait for a body chunk')
+  } finally { controller.abort() }
+  await rejected
+  assert.equal((await started.promise).aborted, true)
+  assert.equal(f.sockets[0]?.closed, true)
+  assert.deepEqual(Object.keys(f.pageWindow), [])
+})
+
+test('a response without a body completes with its metadata and releases page state', async () => {
+  const f = fixture(async () => new Response(null, { status: 204 }))
+  const metadata: BridgeResponseMetadata[] = []
+  const chunks: string[] = []
+  for await (const chunk of bridgeStream({ url: 'https://www.doubao.com/request', body: '{}', onResponse: response => metadata.push(response) })) chunks.push(chunk)
+  assert.deepEqual(metadata, [{ status: 204, contentType: '' }])
+  assert.deepEqual(chunks, [])
+  assert.equal(f.sockets[0]?.closed, true)
+  assert.deepEqual(Object.keys(f.pageWindow), [])
+})
 
 test.each(['stream', 'json'] as const)('%s cancelled during target discovery never opens a connection or sends a request', async kind => {
   const f = fixture(async () => { throw new Error('must not reach the page') })

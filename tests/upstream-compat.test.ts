@@ -23,7 +23,7 @@ const collect = async (stream: AsyncIterable<WorkStreamEvent>): Promise<WorkStre
 
 test.each([undefined, { conversationId: 'existing-chat', sectionId: 'section-one', messageIndex: 2 }])('ordinary work chat keeps the selected model, effort and own web identity without a task runtime (%j)', async conversation => {
   const paths: string[] = []
-  const client = new DoubaoClient({ session, fetch: async (url, init) => {
+  const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
     const target = new URL(String(url)); paths.push(target.pathname)
     assert.equal(target.pathname, PATHS.chat, 'ordinary chat must never poll local commands')
     for (const [key, value] of Object.entries(session.query)) assert.equal(target.searchParams.get(key), value)
@@ -68,7 +68,7 @@ test.each([
   const query: Record<string, string> = { aid: 'own-app', device_id: '123456789' }
   if (saved) query.fp = saved
   const ownSession = { ...session, query, cookie: 'sessionid=private-cookie' + (cookie ? `; s_v_web_id=${cookie}` : '') }
-  const client = new DoubaoClient({ session: ownSession, fetch: async url => {
+  const client = new DoubaoClient({ session: ownSession, requestForTests: async url => {
     assert.equal(new URL(String(url)).searchParams.get('fp'), expected)
     return new Response(text('OK', 'answer') + end)
   } })
@@ -79,7 +79,7 @@ test.each([
 test('ordinary mode carries adapter text tools without starting a native task runtime', async () => {
   const paths: string[] = []
   const toolReply = '```doubao-tool\n{"name":"read_file","arguments":{"path":"/Users/example/project/file.ts"}}\n```'
-  const client = new DoubaoClient({ session, fetch: async (url, init) => {
+  const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
     paths.push(new URL(String(url)).pathname)
     assert.equal(paths.at(-1), PATHS.chat)
     const body = JSON.parse(String(init?.body))
@@ -95,7 +95,7 @@ test('ordinary mode carries adapter text tools without starting a native task ru
 
 test('the billed model probe sends exactly one ordinary chat request', async () => {
   let requests = 0
-  const client = new DoubaoClient({ session, fetch: async (url, init) => {
+  const client = new DoubaoClient({ session, requestForTests: async (url, init) => {
     requests++
     assert.equal(new URL(String(url)).pathname, PATHS.chat)
     const body = JSON.parse(String(init?.body))
@@ -107,7 +107,7 @@ test('the billed model probe sends exactly one ordinary chat request', async () 
 })
 
 test('intermediate reply boundaries never truncate the rest of the response', async () => {
-  const client = new DoubaoClient({ session, fetch: async () => new Response(
+  const client = new DoubaoClient({ session, requestForTests: async () => new Response(
     text('first ', 'first') + frame('SSE_REPLY_END', { end_type: 1 })
     + text('second ', 'second') + frame('SSE_REPLY_END', { end_type: '2' })
     + text('last', 'last') + end + text('must not be consumed', 'after-final'),
@@ -119,14 +119,14 @@ test('intermediate reply boundaries never truncate the rest of the response', as
 
 test.each([{}, { end_type: 1 }, { end_type: 2 }, { end_type: 'invalid' }])('EOF after a non-final boundary is not success (%j)', async boundary => {
   const events: WorkStreamEvent[] = []
-  const client = new DoubaoClient({ session, fetch: async () => new Response(text('partial', 'answer') + frame('SSE_REPLY_END', boundary)) })
+  const client = new DoubaoClient({ session, requestForTests: async () => new Response(text('partial', 'answer') + frame('SSE_REPLY_END', boundary)) })
   await assert.rejects((async () => { for await (const event of client.streamWorkChat('reply', { model, requestMode: 'chat' })) events.push(event) })(), { code: 'STREAM_CLOSED' })
   assert.ok(!events.some(event => event.done || event.handoff))
 })
 
 test('ordinary chat forwards text before the upstream response completes', async () => {
   let push: ReadableStreamDefaultController<Uint8Array> | undefined
-  const client = new DoubaoClient({ session, fetch: async () => new Response(new ReadableStream<Uint8Array>({ start(controller) { push = controller; controller.enqueue(new TextEncoder().encode(text('live', 'answer'))) } })) })
+  const client = new DoubaoClient({ session, requestForTests: async () => new Response(new ReadableStream<Uint8Array>({ start(controller) { push = controller; controller.enqueue(new TextEncoder().encode(text('live', 'answer'))) } })) })
   const iterator = client.streamWorkChat('reply', { model, requestMode: 'chat' })
   assert.deepEqual((await iterator.next()).value, { text: 'live', reasoning: '' })
   push!.enqueue(new TextEncoder().encode(end))
@@ -141,7 +141,7 @@ test.each(['sse', 'json-200', 'json-403', 'json-429'] as const)('risk classifica
   ] as const) {
     let requests = 0
     const payload = { error_detail: { error_code: 710022004, error_msg: session.cookie, extra: { decision: decision ? JSON.stringify({ ...decision, challenge: 'private-challenge' }) : undefined } } }
-    const client = new DoubaoClient({ session, fetch: async () => {
+    const client = new DoubaoClient({ session, requestForTests: async () => {
       requests++
       return transport === 'sse' ? new Response(frame('STREAM_ERROR', payload)) : Response.json(payload, { status: Number(transport.slice(5)) })
     } })
@@ -168,7 +168,7 @@ test.each(['REQUEST_RESTRICTED', 'REQUEST_RATE_LIMITED'] as const)('public error
 })
 
 test('unknown JSON business errors never expose the raw upstream explanation', async () => {
-  const client = new DoubaoClient({ session, fetch: async () => Response.json({ code: 999999, msg: 'private prompt device_id=own-device https://private.example/secret' }) })
+  const client = new DoubaoClient({ session, requestForTests: async () => Response.json({ code: 999999, msg: 'private prompt device_id=own-device https://private.example/secret' }) })
   await assert.rejects(collect(client.streamWorkChat('private prompt', { model, requestMode: 'chat' })), error => {
     assert.ok(error instanceof DoubaoError)
     assert.equal(error.code, 'UPSTREAM_ERROR')
@@ -180,7 +180,7 @@ test('unknown JSON business errors never expose the raw upstream explanation', a
 
 test.each([400, 401, 413])('HTTP %i fails immediately even if its JSON error body never ends', async status => {
   let cancelled = false
-  const client = new DoubaoClient({ session, fetch: async () => new Response(new ReadableStream<Uint8Array>({ cancel() { cancelled = true } }), { status, headers: { 'content-type': 'application/json' } }) })
+  const client = new DoubaoClient({ session, requestForTests: async () => new Response(new ReadableStream<Uint8Array>({ cancel() { cancelled = true } }), { status, headers: { 'content-type': 'application/json' } }) })
   await assert.rejects(collect(client.streamWorkChat('OK', { model, requestMode: 'chat' })), error => error instanceof DoubaoError && error.status === status)
   assert.equal(cancelled, true)
 })
@@ -190,7 +190,7 @@ test('a stalled 429 JSON error body is bounded separately from the work request 
   try {
     let cancelled = false, started: () => void = () => {}
     const ready = new Promise<void>(resolve => { started = resolve })
-    const client = new DoubaoClient({ session, fetch: async () => { started(); return new Response(new ReadableStream<Uint8Array>({ cancel() { cancelled = true } }), { status: 429, headers: { 'content-type': 'application/json' } }) } })
+    const client = new DoubaoClient({ session, requestForTests: async () => { started(); return new Response(new ReadableStream<Uint8Array>({ cancel() { cancelled = true } }), { status: 429, headers: { 'content-type': 'application/json' } }) } })
     const failed = assert.rejects(collect(client.streamWorkChat('OK', { model, requestMode: 'chat' })), { code: 'RATE_LIMITED', status: 429 })
     await ready
     await vi.advanceTimersByTimeAsync(2000)

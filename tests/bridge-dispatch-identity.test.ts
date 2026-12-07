@@ -1,0 +1,295 @@
+import assert from 'node:assert/strict'
+import { createContext, runInContext } from 'node:vm'
+import { afterEach, test, vi } from 'vitest'
+import { BridgeIdentityError, bridgeJson, bridgeStream, liveBridge } from '../src/doubao/bridge.js'
+import { PATHS } from '../src/doubao/protocol.js'
+
+afterEach(() => vi.unstubAllGlobals())
+
+const expectedUserId = 'private-selected-account'
+const identity = (userId: unknown = expectedUserId, fields: Record<string, unknown> = {}) => ({ code: 0, data: { user_id_str: userId, name: '页面账号', error_code: 0 }, ...fields })
+const businessUrl = `https://www.doubao.com${PATHS.quota}?aid=fixture-app`
+
+/** The real page program runs in the target associated with this CDP socket. */
+function fixture(pageFetch: typeof fetch, pageUrl = 'doubao://doubao-chat') {
+  const sockets: Socket[] = []
+  let discoveries = 0
+  const context = createContext({ window: { location: new URL(pageUrl) }, URL, fetch: pageFetch, AbortController, TextDecoder, setTimeout, clearTimeout })
+  class Socket extends EventTarget {
+    closed = false
+    constructor(_url: string) {
+      super()
+      sockets.push(this)
+      queueMicrotask(() => this.dispatchEvent(new Event('open')))
+    }
+    close() { this.closed = true; this.dispatchEvent(new Event('close')) }
+    emit(data: unknown) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(data) })) }
+    send(raw: string) {
+      const request = JSON.parse(raw)
+      const reply = (result: unknown) => this.emit({ id: request.id, result })
+      if (request.method === 'Runtime.addBinding') {
+        context.window[request.params.name] = (payload: string) => this.emit({ method: 'Runtime.bindingCalled', params: { name: request.params.name, payload } })
+        queueMicrotask(() => reply({}))
+      } else if (request.method === 'Runtime.evaluate') {
+        const value = runInContext(request.params.expression, context)
+        if (request.params.awaitPromise) void Promise.resolve(value).then(value => reply({ result: { value } }))
+        else queueMicrotask(() => reply({ result: { value } }))
+      } else queueMicrotask(() => reply({}))
+    }
+  }
+  vi.stubGlobal('WebSocket', Socket)
+  vi.stubGlobal('fetch', async () => {
+    discoveries++
+    return Response.json([{ type: 'page', url: 'doubao://doubao-chat', webSocketDebuggerUrl: 'ws://fixture/actual-dispatch-page' }])
+  })
+  return { sockets, context, discoveries: () => discoveries }
+}
+
+async function request(kind: 'json' | 'stream', signal?: AbortSignal, selectedUserId = expectedUserId, url = businessUrl): Promise<unknown> {
+  if (kind === 'json') return liveBridge.json(url, '{}', 9222, signal, 'json', selectedUserId)
+  const chunks: string[] = []
+  for await (const chunk of liveBridge.stream(url, '{}', 9222, signal, undefined, selectedUserId)) chunks.push(chunk)
+  return chunks.join('')
+}
+
+test.each(['json', 'stream'] as const)('%s checks the actual dispatch page and sends once on the same connection', async kind => {
+  const paths: string[] = []
+  const f = fixture(async (url, init) => {
+    const target = new URL(String(url))
+    paths.push(target.pathname)
+    assert.equal(init?.redirect, 'error')
+    assert.equal(new Headers(init?.headers).get('cookie'), null)
+    if (target.pathname === PATHS.identity) {
+      assert.equal(init?.method, 'GET')
+      assert.equal(target.searchParams.get('aid'), 'fixture-app')
+      return Response.json(identity())
+    }
+    assert.equal(init?.method, 'POST')
+    return new Response('business-result')
+  })
+  const result = await request(kind)
+  assert.deepEqual(result, kind === 'json' ? { status: 200, text: 'business-result' } : 'business-result')
+  assert.deepEqual(paths, [PATHS.identity, PATHS.quota])
+  assert.equal(f.discoveries(), 1, 'verification must not reconnect or select a different target')
+  assert.equal(f.sockets.length, 1)
+  assert.equal(f.sockets[0].closed, true)
+})
+
+const invalidIdentities = [
+  { label: 'different account on the selected target', response: () => Response.json(identity('private-other-account')), code: 'BRIDGE_ACCOUNT_MISMATCH' },
+  { label: 'not logged in', response: () => Response.json(identity(), { status: 401 }) },
+  { label: 'top-level refusal', response: () => Response.json(identity(expectedUserId, { code: 710022004 })) },
+  { label: 'alternate top-level refusal', response: () => Response.json(identity(expectedUserId, { status_code: 710022004 })) },
+  { label: 'nested refusal', response: () => Response.json({ data: { user_id_str: expectedUserId, name: '页面账号', error_code: 42 } }) },
+  { label: 'nested status refusal', response: () => Response.json({ data: { user_id_str: expectedUserId, name: '页面账号', status_code: 42 } }) },
+  { label: 'invalid business code', response: () => Response.json(identity(expectedUserId, { code: null })) },
+  { label: 'missing identity', response: () => Response.json({ code: 0 }) },
+  { label: 'invalid JSON', response: () => new Response('private-identity-body') },
+  { label: 'unsafe numeric identity', response: () => Response.json(identity(Number.MAX_SAFE_INTEGER + 1)) },
+  { label: 'invalid identity characters', response: () => Response.json(identity('private\naccount')) },
+  { label: 'empty identity', response: () => Response.json(identity('')) },
+  { label: 'empty name', response: () => Response.json({ data: { user_id_str: expectedUserId, name: '' } }) },
+  { label: 'redirected identity', response: () => { const response = Response.json(identity()); Object.defineProperty(response, 'redirected', { value: true }); return response } },
+  { label: 'identity transport failure', response: () => { throw new Error('private network diagnostics') } },
+]
+
+test.each(invalidIdentities.flatMap(value => (['json', 'stream'] as const).map(kind => ({ ...value, kind }))))(
+  '$kind refuses $label before the business fetch', async ({ kind, response, code }) => {
+    let business = 0
+    const f = fixture(async url => {
+      if (new URL(String(url)).pathname === PATHS.identity) return response()
+      business++
+      return new Response('must not be sent')
+    })
+    await assert.rejects(request(kind), error => {
+      assert.ok(error instanceof BridgeIdentityError)
+      assert.equal(error.code, code ?? 'BRIDGE_IDENTITY_UNCONFIRMED')
+      assert.doesNotMatch(error.message, /private|710022004|42|https:/)
+      return true
+    })
+    assert.equal(business, 0)
+    assert.equal(f.sockets.length, 1)
+    assert.equal(f.sockets[0].closed, true)
+  },
+)
+
+test('a verified identity GET reuses its actual-page verification response', async () => {
+  let requests = 0
+  fixture(async (_url, init) => {
+    requests++
+    assert.equal(init?.method, 'GET')
+    return Response.json(identity())
+  })
+  const result = await bridgeJson({ url: `https://www.doubao.com${PATHS.identity}`, expectedUserId })
+  assert.deepEqual(JSON.parse(result.text), identity())
+  assert.equal(requests, 1)
+})
+
+const identityRefusals = [
+  { label: 'HTTP 429', status: 429, payload: { code: 710022004, decision: { type: 'verify' } } },
+  { label: 'HTTP 403', status: 403, payload: { code: 710022004, decision: { type: 'verify' } } },
+  { label: 'HTTP 429 without JSON', status: 429, payload: undefined },
+  { label: 'top-level code', status: 200, payload: { code: 710022004, decision: { type: 'verify' } } },
+  { label: 'top-level error_code', status: 200, payload: { error_code: 710022004, decision: { type: 'verify' } } },
+  { label: 'top-level status_code', status: 200, payload: { status_code: 710022004, decision: { type: 'verify' } } },
+  { label: 'nested error_code', status: 200, payload: { data: { error_code: 710022004, decision: { type: 'verify' } } } },
+  { label: 'nested status_code', status: 200, payload: { data: { status_code: '710022004', decision: { type: 'verify' } } } },
+]
+
+test.each(identityRefusals)('the identity GET preserves its $label refusal for account-wide classification', async ({ status, payload }) => {
+  const text = payload ? JSON.stringify(payload) : 'private upstream rate-limit page'
+  let requests = 0
+  const f = fixture(async (url, init) => {
+    requests++
+    assert.equal(new URL(String(url)).pathname, PATHS.identity)
+    assert.equal(init?.method, 'GET')
+    assert.equal(init?.redirect, 'error')
+    return new Response(text, { status })
+  })
+  assert.deepEqual(await bridgeJson({ url: `https://www.doubao.com${PATHS.identity}`, expectedUserId }), { status, text })
+  assert.equal(requests, 1, 'a rejected identity preflight must never dispatch another request')
+  assert.equal(f.sockets[0].closed, true)
+})
+
+test.each(identityRefusals.flatMap(value => (['json', 'stream'] as const).map(kind => ({ ...value, kind }))))(
+  'a $kind business guard stops on an identity $label refusal without returning it as the business result', async ({ kind, status, payload }) => {
+    let identities = 0, business = 0
+    const f = fixture(async url => {
+      if (new URL(String(url)).pathname === PATHS.identity) {
+        identities++
+        return new Response(payload ? JSON.stringify(payload) : 'private upstream rate-limit page', { status })
+      }
+      business++
+      return new Response('must not dispatch')
+    })
+    await assert.rejects(request(kind), error => error instanceof BridgeIdentityError && error.code === 'BRIDGE_IDENTITY_UNCONFIRMED')
+    assert.equal(identities, 1)
+    assert.equal(business, 0)
+    assert.equal(f.sockets[0].closed, true)
+  },
+)
+
+test.each(invalidIdentities.filter(value => [
+  'different account on the selected target', 'invalid business code', 'missing identity', 'invalid JSON',
+  'unsafe numeric identity', 'invalid identity characters', 'empty identity', 'empty name', 'redirected identity', 'identity transport failure',
+].includes(value.label)))('the identity GET still rejects $label instead of treating it as an upstream refusal', async ({ response, code }) => {
+  fixture(async () => response())
+  await assert.rejects(bridgeJson({ url: `https://www.doubao.com${PATHS.identity}`, expectedUserId }), error =>
+    error instanceof BridgeIdentityError && error.code === (code ?? 'BRIDGE_IDENTITY_UNCONFIRMED'))
+})
+
+test('an identity POST cannot enable refusal preservation for its internal identity check', async () => {
+  const methods: Array<string | undefined> = []
+  fixture(async (_url, init) => {
+    methods.push(init?.method)
+    return Response.json({ code: 710022004 }, { status: 429 })
+  })
+  await assert.rejects(bridgeJson({ url: `https://www.doubao.com${PATHS.identity}`, body: '{}', expectedUserId }), { code: 'BRIDGE_IDENTITY_UNCONFIRMED' })
+  assert.deepEqual(methods, ['GET'])
+})
+
+test('the identity GET does not preserve a refusal after the selected page navigates', async () => {
+  const f = fixture(async () => {
+    f.context.window.location = new URL('https://www.doubao.com/login')
+    return Response.json({ code: 710022004 }, { status: 429 })
+  })
+  await assert.rejects(bridgeJson({ url: `https://www.doubao.com${PATHS.identity}`, expectedUserId }), { code: 'BRIDGE_IDENTITY_UNCONFIRMED' })
+})
+
+test('cancelling an identity GET discards its late refusal response', async () => {
+  let started!: () => void, release!: () => void
+  const entered = new Promise<void>(resolve => { started = resolve })
+  const paused = new Promise<void>(resolve => { release = resolve })
+  let pageSignal: AbortSignal | undefined
+  const f = fixture(async (_url, init) => {
+    pageSignal = init?.signal ?? undefined
+    started()
+    await paused
+    return Response.json({ code: 710022004 }, { status: 429 })
+  })
+  const controller = new AbortController()
+  const pending = bridgeJson({ url: `https://www.doubao.com${PATHS.identity}`, expectedUserId, signal: controller.signal })
+  const rejected = assert.rejects(pending, { name: 'AbortError' })
+  await entered
+  controller.abort()
+  release()
+  await rejected
+  assert.equal(pageSignal?.aborted, true)
+  assert.equal(f.sockets[0].closed, true)
+})
+
+test.each(['json', 'stream'] as const)('%s refuses a target that navigated to a nonofficial page without any fetch', async kind => {
+  let requests = 0
+  fixture(async () => { requests++; return Response.json(identity()) }, 'https://private.invalid/chat')
+  await assert.rejects(request(kind), { code: 'BRIDGE_IDENTITY_UNCONFIRMED' })
+  assert.equal(requests, 0)
+})
+
+test.each(['json', 'stream'] as const)('%s refuses invalid expected identities before any page fetch', async kind => {
+  let requests = 0
+  fixture(async () => { requests++; return Response.json(identity()) })
+  await assert.rejects(request(kind, undefined, ''), { code: 'BRIDGE_IDENTITY_UNCONFIRMED' })
+  assert.equal(requests, 0)
+})
+
+test.each(['json', 'stream'] as const)('%s refuses a page that navigated while its identity response was pending', async kind => {
+  let business = 0
+  const f = fixture(async url => {
+    if (new URL(String(url)).pathname === PATHS.identity) {
+      f.context.window.location = new URL('https://www.doubao.com/login')
+      return Response.json(identity())
+    }
+    business++
+    return new Response('must not be sent')
+  })
+  await assert.rejects(request(kind), { code: 'BRIDGE_IDENTITY_UNCONFIRMED' })
+  assert.equal(business, 0)
+})
+
+test.each(['json', 'stream'] as const)('%s refuses a nonofficial business URL before any page fetch', async kind => {
+  let requests = 0
+  fixture(async () => { requests++; return Response.json(identity()) })
+  await assert.rejects(request(kind, undefined, expectedUserId, 'https://private.invalid/request'), { code: 'BRIDGE_IDENTITY_UNCONFIRMED' })
+  assert.equal(requests, 0)
+})
+
+test.each(['json', 'stream'] as const)('%s cancellation during same-page verification never sends business requests', async kind => {
+  let started!: () => void, release!: () => void
+  const entered = new Promise<void>(resolve => { started = resolve })
+  const paused = new Promise<void>(resolve => { release = resolve })
+  let business = 0
+  let pageSignal: AbortSignal | undefined
+  const f = fixture(async (url, init) => {
+    if (new URL(String(url)).pathname === PATHS.identity) {
+      pageSignal = init?.signal ?? undefined
+      started()
+      await paused
+      return Response.json(identity())
+    }
+    business++
+    return new Response('must not be sent')
+  })
+  const controller = new AbortController()
+  const pending = request(kind, controller.signal)
+  const rejected = assert.rejects(pending, { name: 'AbortError' })
+  await entered
+  controller.abort()
+  release()
+  await rejected
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(pageSignal?.aborted, true)
+  assert.equal(business, 0)
+  assert.equal(f.sockets[0].closed, true)
+})
+
+test('safe numeric identities keep their exact decimal identity', async () => {
+  fixture(async url => new URL(String(url)).pathname === PATHS.identity ? Response.json(identity(1234)) : Response.json({ code: 0 }))
+  assert.equal((await bridgeJson({ url: businessUrl, expectedUserId: '1234' })).status, 200)
+})
+
+test('stream identity failures preserve their typed fixed diagnostics through the bridge API', async () => {
+  fixture(async () => Response.json(identity('private-other-account')))
+  await assert.rejects(async () => {
+    for await (const _chunk of bridgeStream({ url: businessUrl, body: '{}', expectedUserId })) { /* Drain. */ }
+  }, error => error instanceof BridgeIdentityError && error.code === 'BRIDGE_ACCOUNT_MISMATCH')
+})
