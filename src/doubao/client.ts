@@ -163,6 +163,8 @@ export interface DoubaoClientOptions {
   bridgePort?: number
   /** Restart an already-running desktop client without asking only when explicitly enabled. */
   autoRestartRunning?: boolean
+  /** Upper bound for the interactive bridge preflight before a work request. */
+  bridgePrepareTimeoutMs?: number
   bridgeTransport?: BridgeTransport
   desktopIdentityReader?: () => DesktopIdentity | undefined
 }
@@ -171,6 +173,9 @@ interface Lifecycle { signal: AbortSignal; timeout: () => boolean; stop: () => v
 interface Handoff { calls: EmulatedToolCall[]; rejected?: string }
 const PUBLIC_QUERY = { aid: '497858', device_platform: 'web', web_platform: 'browser', samantha_web: '1' }
 const WORK_ACK_DRAIN_MS = 4500
+/** Interactive bridge preparation gets its own budget; the model request keeps the full lifecycle. */
+const BRIDGE_PREPARE_TIMEOUT_MS = 90_000
+const BRIDGE_PREPARE_TIMEOUT_MESSAGE = '签名桥准备超时：豆包客户端正在运行但未开启调试端口，且未在限定时间内完成重启确认。本轮未发送聊天请求。请先保存内容，再完全退出豆包后重试；或在确认框中点击「退出并重启（带调试端口）」。'
 /** How long one risk refusal keeps routing turns through the signed client page. */
 const BRIDGE_TTL_MS = 30 * 60_000
 /** Empty control polls wait 1–3 seconds; no fixed-frequency retry loop. */
@@ -203,6 +208,7 @@ export class DoubaoClient {
   private readonly bridgeEnabled: boolean
   private readonly bridgePort: number
   private readonly autoRestartRunning?: boolean
+  private readonly bridgePrepareTimeoutMs: number
   private readonly bridgeTransport?: BridgeTransport
   private readonly bridgeChatKeys = new WeakMap<Response, string>()
   private bridgeUntil = 0
@@ -219,10 +225,12 @@ export class DoubaoClient {
     this.bridgeEnabled = options.bridge === true
     this.bridgePort = options.bridgePort ?? DEFAULT_BRIDGE_PORT
     this.autoRestartRunning = options.autoRestartRunning
+    this.bridgePrepareTimeoutMs = options.bridgePrepareTimeoutMs ?? BRIDGE_PREPARE_TIMEOUT_MS
     this.bridgeTransport = this.bridgeEnabled ? options.bridgeTransport ?? liveBridge : undefined
     if (!this.session.cookie?.trim() || !this.session.userAgent?.trim()) throw new DoubaoError('缺少豆包登录会话，请先完成浏览器登录。', 'MISSING_CREDENTIAL', 401)
     if (/[\r\n]/.test(this.session.cookie + this.session.userAgent + (this.session.secChUa ?? '') + (this.session.referer ?? ''))) throw new DoubaoError('会话请求头格式无效。', 'INVALID_CONFIG', 400)
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new DoubaoError('超时时间无效。', 'INVALID_CONFIG', 400)
+    if (!Number.isFinite(this.bridgePrepareTimeoutMs) || this.bridgePrepareTimeoutMs <= 0) throw new DoubaoError('签名桥准备超时时间无效。', 'INVALID_CONFIG', 400)
     if (this.session.referer && this.session.referer !== 'chrome://doubao-chat/') {
       let referer: URL
       try { referer = new URL(this.session.referer) } catch { throw new DoubaoError('会话来源地址无效。', 'INVALID_CONFIG', 400) }
@@ -532,12 +540,34 @@ export class DoubaoClient {
     if (!this.bridgeTransport) return
     signal.throwIfAborted()
     this.assertCurrent()
+    const deadline = new AbortController()
+    const timer = setTimeout(() => deadline.abort(), this.bridgePrepareTimeoutMs)
+    timer.unref?.()
+    const bridgeSignal = AbortSignal.any([signal, deadline.signal])
+    let expired = false
+    let onExpire: (() => void) | undefined
+    const timeout = new Promise<never>((_, reject) => {
+      onExpire = (): void => {
+        if (expired) return
+        expired = true
+        reject(new BridgeStartupError(BRIDGE_PREPARE_TIMEOUT_MESSAGE, 'BRIDGE_RESTART_REQUIRED'))
+      }
+      if (bridgeSignal.aborted) onExpire()
+      else bridgeSignal.addEventListener('abort', onExpire, { once: true })
+    })
     try {
-      await this.bridgeTransport.ensure(this.bridgePort, { autoRestartRunning: this.autoRestartRunning, interactive: true, signal })
+      await Promise.race([
+        this.bridgeTransport.ensure(this.bridgePort, { autoRestartRunning: this.autoRestartRunning, interactive: true, signal: bridgeSignal }),
+        timeout,
+      ])
     } catch (error) {
       signal.throwIfAborted()
       if (error instanceof BridgeStartupError) throw new DoubaoError(error.message, error.code, 409, undefined, true)
+      if (deadline.signal.aborted) throw new DoubaoError(BRIDGE_PREPARE_TIMEOUT_MESSAGE, 'BRIDGE_RESTART_REQUIRED', 409, undefined, true)
       // An absent or unreachable client keeps direct requests available.
+    } finally {
+      clearTimeout(timer)
+      if (onExpire) bridgeSignal.removeEventListener('abort', onExpire)
     }
     signal.throwIfAborted()
     this.assertCurrent()

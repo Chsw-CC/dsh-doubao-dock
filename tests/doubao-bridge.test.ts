@@ -276,6 +276,36 @@ test('cancelling a pending startup prevents dispatch even if preflight finishes 
   assert.equal(requests, 0)
 })
 
+test('a stalled bridge confirmation fails fast without dispatching a work request', async () => {
+  let requests = 0
+  let preflightSignal: AbortSignal | undefined
+  const bridgeTransport: BridgeTransport = {
+    available: async () => true,
+    ensure: async (_port, options) => {
+      preflightSignal = options?.signal
+      // Simulates a confirmation dialog that never receives an answer.
+      await new Promise<boolean>(() => {})
+      return true
+    },
+    json: async () => { throw new Error('must not send through bridge') },
+    stream: async function* () { throw new Error('must not send through bridge') },
+  }
+  const client = new DoubaoClient({ session, bridge: true, bridgeTransport, bridgePrepareTimeoutMs: 20,
+    fetch: async () => { requests++; return new Response(frame('STREAM_CHUNK', textBlock('好')) + end) },
+  })
+  await assert.rejects(collect(client.streamWorkChat('blocked', { model, requestMode: 'chat' })), (error: unknown) => {
+    assert.ok(error instanceof DoubaoError)
+    assert.equal(error.code, 'BRIDGE_RESTART_REQUIRED')
+    assert.equal(error.status, 409)
+    assert.equal(error.local, true)
+    assert.match(error.message, /签名桥准备超时/)
+    assert.match(error.message, /本轮未发送聊天请求/)
+    return true
+  })
+  assert.equal(preflightSignal?.aborted, true)
+  assert.equal(requests, 0)
+})
+
 test('an unavailable optional bridge keeps direct requests usable', async () => {
   let requests = 0
   const bridgeTransport: BridgeTransport = {
