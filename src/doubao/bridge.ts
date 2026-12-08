@@ -124,10 +124,15 @@ function run(file: string, args: string[], timeout: number, signal?: AbortSignal
   return new Promise((resolve, reject) => execFile(file, args, { timeout, signal, windowsHide: true }, (error, stdout, stderr) => error ? reject(error) : resolve({ stdout: String(stdout), stderr: String(stderr) })))
 }
 
+/** Windows PowerShell otherwise writes paths in the console's legacy code page. */
+function runWindowsDiscovery(script: string, signal?: AbortSignal): Promise<{ stdout: string; stderr: string }> {
+  return run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); ${script}`], 6000, signal)
+}
+
 /** A running process is the best source; install records and known paths follow. */
 async function windowsRunningClient(signal?: AbortSignal): Promise<string | undefined> {
   try {
-    const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "Get-Process -Name Doubao -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path"], 6000, signal)
+    const { stdout } = await runWindowsDiscovery('Get-Process -Name Doubao -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path', signal)
     const executable = stdout.split(/\r?\n/).map(value => value.trim()).find(Boolean)
     if (executable && /(?:^|[\\/])Doubao\.exe$/i.test(executable) && existsSync(executable)) return executable
   } catch { signal?.throwIfAborted() }
@@ -144,7 +149,7 @@ function registryPath(value: string): string {
 async function windowsInstalledClient(signal?: AbortSignal): Promise<string | undefined> {
   try {
     const script = "$keys=@('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Doubao','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Doubao','HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Doubao'); foreach($k in $keys){$p=Get-ItemProperty -LiteralPath $k -ErrorAction SilentlyContinue; if($p){if($p.DisplayIcon){$p.DisplayIcon};if($p.UninstallString){$p.UninstallString};break}}"
-    const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 6000, signal)
+    const { stdout } = await runWindowsDiscovery(script, signal)
     for (const line of stdout.split(/\r?\n/)) {
       const raw = registryPath(line)
       if (!raw) continue

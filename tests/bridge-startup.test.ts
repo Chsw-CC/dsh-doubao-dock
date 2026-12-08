@@ -155,6 +155,37 @@ test('Windows follows the uninstall record when the client is closed on a custom
   assert.equal(await discoverClientExe('win32', {}), executable)
 })
 
+// Run the production discovery scripts in Windows PowerShell 5.1. Only the
+// process/registry data is replaced; stdout encoding and Node decoding are real.
+test.skipIf(process.platform !== 'win32').each(['running', 'display-icon', 'uninstall'] as const)(
+  'Windows PowerShell preserves a Chinese custom path from %s under code page 936', async source => {
+    const { execFile: realExecFile } = await vi.importActual<typeof import('node:child_process')>('node:child_process')
+    const root = 'D:\\应用程序\\豆包 客户端'
+    const executable = `${root}\\app\\Doubao.exe`
+    const legacyEncoding = '[Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding(936); '
+    const baseline = await new Promise<Buffer>((resolve, reject) => {
+      realExecFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `${legacyEncoding}Write-Output '${executable}'`],
+        { encoding: 'buffer', timeout: 6000, windowsHide: true }, (error, stdout) => error ? reject(error) : resolve(stdout))
+    })
+    assert.equal(new TextDecoder('gbk').decode(baseline).trim(), executable, 'fixture must really produce legacy encoded bytes')
+    assert.notEqual(baseline.toString('utf8').trim(), executable, 'Node default decoding must reproduce the original failure')
+    const processData = source === 'running' ? `[PSCustomObject]@{Path='${executable}'}` : ''
+    const registryData = source === 'display-icon'
+      ? `[PSCustomObject]@{DisplayIcon='"${root}\\icon.ico",0'}`
+      : `[PSCustomObject]@{UninstallString='"${root}\\uninstall.exe" /S'}`
+    const fixture = `${legacyEncoding}
+      function Get-Process { [CmdletBinding()] param([string]$Name) ${processData} }
+      function Get-ItemProperty { [CmdletBinding()] param([string]$LiteralPath) ${registryData} }
+    `
+    native.existsSync.mockImplementation((value: string) => value === executable)
+    native.execFile.mockImplementation((file: string, args: string[], options, callback) => {
+      assert.equal(file, 'powershell.exe')
+      return realExecFile(file, [...args.slice(0, -1), fixture + args.at(-1)], options, callback)
+    })
+    assert.equal(await discoverClientExe('win32', {}), executable)
+  }, 20_000,
+)
+
 test('a running client without debugging asks with two explicit choices and manual exit never quits', async () => {
   running = true
   await assert.rejects(launchClient(9444, 'darwin', env), error => error instanceof BridgeStartupError && error.code === 'BRIDGE_RESTART_REQUIRED' && error.message.includes('手动退出'))
