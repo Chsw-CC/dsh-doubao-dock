@@ -419,8 +419,8 @@ export function collectImages(node: unknown, out: DoubaoImage[] = [], depth = 0)
   return out
 }
 
-export interface BlockState { thinkingIds: Set<string>; active?: 'text' | 'reasoning'; titles: Set<string>; textByBlock: Map<string, string> }
-export function blockState(): BlockState { return { thinkingIds: new Set(), titles: new Set(), textByBlock: new Map() } }
+export interface BlockState { thinkingIds: Set<string>; active?: 'text' | 'reasoning'; titles: Set<string>; titlesByBlock: Map<string, string>; suppressedSummary: Map<string, string>; summaryEmitted: Set<string>; textByBlock: Map<string, string> }
+export function blockState(): BlockState { return { thinkingIds: new Set(), titles: new Set(), titlesByBlock: new Map(), suppressedSummary: new Map(), summaryEmitted: new Set(), textByBlock: new Map() } }
 export type TextPayloadKind = 'delta' | 'snapshot'
 function blockText(value: string, state: BlockState, kind: TextPayloadKind, id: string | undefined, channel: 'text' | 'reasoning', field: 'text' | 'summary'): string {
   if (!id) return value
@@ -461,14 +461,34 @@ export function collectText(node: unknown, state: BlockState, kind: TextPayloadK
       if (thinking) reasoning += output; else text += output
     }
     else if (thinking && summary && !PLACEHOLDER.test(summary.trim())) {
-      reasoning += blockText(summary, state, kind, id, 'reasoning', 'summary')
-      // Preserve title presentation deduplication without suppressing summary deltas.
+      const output = blockText(summary, state, kind, id, 'reasoning', 'summary')
+      const title = id ? (state.titlesByBlock.get(id) ?? (parent ? state.titlesByBlock.get(parent) : undefined))?.trim() : undefined
+      const normalized = summary.trim()
+      const suppressed = id ? state.suppressedSummary.get(id) : undefined
+      const emitted = id ? state.summaryEmitted.has(id) : false
+      // A real SSE sequence emits a display title and then repeats that exact
+      // text as the first summary, sometimes again on the finish frame. Suppress
+      // only that same-block title echo; a finish echo may occur after a
+      // different first summary. Do not infer cumulative snapshots from text
+      // prefixes and keep ordinary repeated deltas.
+      if (id && title === normalized && (!emitted || item.is_finish === true)) {
+        state.suppressedSummary.set(id, normalized)
+      } else if (id && !emitted && suppressed === normalized) {
+        // Repeated echo of the suppressed first summary (e.g. finish frame).
+      } else {
+        reasoning += output
+        if (id) state.summaryEmitted.add(id)
+      }
+      // Preserve the existing title presentation deduplication.
       state.titles.add(summary)
     }
     if (thinking && thinkingBlock && thinkingBlock.empty_disable_click !== true) {
       const title = [thinkingBlock.finish_title, thinkingBlock.unfold_streaming_title, thinkingBlock.streaming_title]
         .find(candidate => typeof candidate === 'string' && candidate.trim() && !PLACEHOLDER.test(candidate.trim()))
-      if (typeof title === 'string' && !state.titles.has(title)) { state.titles.add(title); reasoning += `${reasoning ? '\n\n' : ''}${title}\n\n` }
+      if (typeof title === 'string') {
+        if (id) state.titlesByBlock.set(id, title)
+        if (!state.titles.has(title)) { state.titles.add(title); reasoning += `${reasoning ? '\n\n' : ''}${title}\n\n` }
+      }
     }
     if (!thinking && textBlock) state.active = 'text'
     else if (thinking && item.is_finish !== true && (value || item.block_type !== 10040 || state.active === undefined)) state.active = 'reasoning'
