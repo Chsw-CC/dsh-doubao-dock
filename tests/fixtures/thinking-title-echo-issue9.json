@@ -1,0 +1,30 @@
+[
+  {
+    "block_type": 10040,
+    "block_id": "thinking",
+    "content": {
+      "thinking_block": {
+        "finish_title": "明确回复要求"
+      }
+    }
+  },
+  {
+    "block_type": 10040,
+    "block_id": "thinking",
+    "content": {
+      "text_block": {
+        "summary": "明确回复要求"
+      }
+    }
+  },
+  {
+    "block_type": 10040,
+    "block_id": "thinking",
+    "is_finish": true,
+    "content": {
+      "text_block": {
+        "summary": "明确回复要求"
+      }
+    }
+  }
+]
