@@ -46,7 +46,9 @@ https://raw.githubusercontent.com/Jensen0925/dsh-doubao-dock/main/market-index.j
 
 ## 给维护者
 
-`dsh-doubao-dock@0.6.0` 准备发布，包含严格签名传输、同页账号核验、工具隔离、原生 Seedream 生图路由与 Pro 订阅提示，以及生图续接解析和登录核验超时修复。npm、GitHub Release 与插件索引状态待发布流程确认；本轮验证使用离线与模拟数据，未新增真实账号端到端测试。
+`dsh-doubao-dock@0.7.0` 准备发布，包含同账号验证恢复、请求结果持久屏障、模型配置并发保护、游标与文件容量边界、签到不确定结果保护，以及桥接流背压和取消清理。另含 Windows 自定义路径、Chrome 内部页身份及标题回显修复。npm、GitHub Release 与插件索引状态待发布流程确认；验证使用离线与模拟数据，未新增真实账号端到端测试。
+
+`dsh-doubao-dock@0.6.0` 已于 2026-12-07 发布到 npm 与 GitHub Releases，插件索引按 npm 的真实发布时间同步指向 0.6.0。正式发布工作流已通过 Node.js 22/24、Chrome 界面和 Harness 插件安装检查。
 
 `dsh-doubao-dock@0.5.1` 已于 2026-12-06 发布到 npm 与 GitHub Releases，包含 Harness 本地工具交接、生图显示与原图下载，以及本轮审查确认的签名桥页面来源、未闭合工具围栏和跨帧图片去重修复。本地 1,111 项测试、模拟界面及安装包检查通过；正式发布工作流的 Node.js 22/24、Chrome 界面和 Harness 插件安装检查全部通过。GitHub Release 提供安装包与 `SHA256SUMS`，npm `latest` 和插件索引均指向 0.5.1，索引采用 registry 的真实发布时间。本轮没有新增真实账号端到端验证。
 
