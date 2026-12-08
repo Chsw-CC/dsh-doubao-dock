@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { BridgeStartupError, ensureBridge, forgetBridgeAttempts, launchClient } from '../src/doubao/bridge.js'
+import { BridgeStartupError, discoverClientExe, ensureBridge, forgetBridgeAttempts, launchClient } from '../src/doubao/bridge.js'
 
 const native = vi.hoisted(() => ({ execFile: vi.fn(), spawn: vi.fn(), existsSync: vi.fn(), delay: vi.fn() }))
 vi.mock('node:child_process', () => ({ execFile: native.execFile, spawn: native.spawn }))
@@ -124,6 +124,67 @@ test('a stopped client launches on loopback with the configured debugging port',
   assert.equal(quits, 0)
   assert.equal(commands().some(command => command.includes('display dialog')), false)
 })
+
+test('Windows discovers a running client installed on a non-system drive', async () => {
+  const executable = 'D:\\Program Files (x86)\\Doubao\\app\\Doubao.exe'
+  native.existsSync.mockImplementation((value: string) => value === executable)
+  native.execFile.mockImplementation((file: string, args: string[], _options, callback) => {
+    if (file === 'powershell.exe' && args.at(-1)?.includes('Get-Process -Name Doubao')) return callback(null, `${executable}\r\n`)
+    return callback(Object.assign(new Error('missing command'), { code: 'ENOENT' }), '')
+  })
+  assert.equal(await discoverClientExe('win32', {}), executable)
+})
+
+test('Windows falls back to Program Files roots when no running client is available', async () => {
+  const executable = 'C:\\Program Files\\Doubao\\app\\Doubao.exe'
+  native.existsSync.mockImplementation((value: string) => value === executable)
+  native.execFile.mockImplementation((_file, _args, _options, callback) => callback(Object.assign(new Error('missing command'), { code: 'ENOENT' }), ''))
+  assert.equal(await discoverClientExe('win32', { ProgramFiles: 'C:\\Program Files' }), executable)
+})
+
+test('Windows follows the uninstall record when the client is closed on a custom drive', async () => {
+  const executable = 'D:\\Program Files (x86)\\Doubao\\app\\Doubao.exe'
+  native.existsSync.mockImplementation((value: string) => value === executable)
+  native.execFile.mockImplementation((file: string, args: string[], _options, callback) => {
+    if (file !== 'powershell.exe') return callback(Object.assign(new Error('missing command'), { code: 'ENOENT' }), '')
+    const command = args.at(-1) ?? ''
+    if (command.includes('Get-Process -Name Doubao')) return callback(Object.assign(new Error('no process'), { code: 'ENOENT' }), '')
+    if (command.includes('Get-ItemProperty')) return callback(null, '"D:\\Program Files (x86)\\Doubao\\icon.ico"\r\n"D:\\Program Files (x86)\\Doubao\\uninstall.exe"\r\n')
+    return callback(Object.assign(new Error('missing command'), { code: 'ENOENT' }), '')
+  })
+  assert.equal(await discoverClientExe('win32', {}), executable)
+})
+
+// Run the production discovery scripts in Windows PowerShell 5.1. Only the
+// process/registry data is replaced; stdout encoding and Node decoding are real.
+test.skipIf(process.platform !== 'win32').each(['running', 'display-icon', 'uninstall'] as const)(
+  'Windows PowerShell preserves a Chinese custom path from %s under code page 936', async source => {
+    const { execFile: realExecFile } = await vi.importActual<typeof import('node:child_process')>('node:child_process')
+    const root = 'D:\\应用程序\\豆包 客户端'
+    const executable = `${root}\\app\\Doubao.exe`
+    const legacyEncoding = '[Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding(936); '
+    const baseline = await new Promise<Buffer>((resolve, reject) => {
+      realExecFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `${legacyEncoding}Write-Output '${executable}'`],
+        { encoding: 'buffer', timeout: 6000, windowsHide: true }, (error, stdout) => error ? reject(error) : resolve(stdout))
+    })
+    assert.equal(new TextDecoder('gbk').decode(baseline).trim(), executable, 'fixture must really produce legacy encoded bytes')
+    assert.notEqual(baseline.toString('utf8').trim(), executable, 'Node default decoding must reproduce the original failure')
+    const processData = source === 'running' ? `[PSCustomObject]@{Path='${executable}'}` : ''
+    const registryData = source === 'display-icon'
+      ? `[PSCustomObject]@{DisplayIcon='"${root}\\icon.ico",0'}`
+      : `[PSCustomObject]@{UninstallString='"${root}\\uninstall.exe" /S'}`
+    const fixture = `${legacyEncoding}
+      function Get-Process { [CmdletBinding()] param([string]$Name) ${processData} }
+      function Get-ItemProperty { [CmdletBinding()] param([string]$LiteralPath) ${registryData} }
+    `
+    native.existsSync.mockImplementation((value: string) => value === executable)
+    native.execFile.mockImplementation((file: string, args: string[], options, callback) => {
+      assert.equal(file, 'powershell.exe')
+      return realExecFile(file, [...args.slice(0, -1), fixture + args.at(-1)], options, callback)
+    })
+    assert.equal(await discoverClientExe('win32', {}), executable)
+  }, 20_000,
+)
 
 test('a running client without debugging asks with two explicit choices and manual exit never quits', async () => {
   running = true
