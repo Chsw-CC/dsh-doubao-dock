@@ -3,7 +3,8 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { onTestFinished, test, type TestContext } from 'vitest'
-import { FileConversationStore, MemoryConversationStore, type WorkConversation } from '../src/conversations.js'
+import { FileConversationStore, MemoryConversationStore, MAX_CONTEXT_CACHE_BYTES, type WorkConversation } from '../src/conversations.js'
+import { filledCursorRows, serializeCursorRows } from './fixtures/conversation-capacity.js'
 import type { Account } from '../src/types.js'
 
 const account: Account = {
@@ -159,24 +160,18 @@ test('capacity errors preserve every mapping and still permit updating an existi
   assert.equal(restored.get('session-4095', account)?.conversationId, 'upstream-4095')
 })
 
-test('hash metadata is bounded by the complete file budget without evicting earlier mappings', t => {
+test('hash metadata has a separate bounded budget and never evicts cloud cursors', t => {
   const store = new FileConversationStore(scratch(t))
   const large: WorkConversation = { conversationId: 'large', context: { ...context, messageHashes: Array(4096).fill('d'.repeat(64)) } }
-  let count = 0
-  for (;;) {
-    const before = count ? readFileSync(store.file, 'utf8') : undefined
-    try { store.set(`session-${count}`, account, large) }
-    catch (error) {
-      assert.match((error as Error).message, /已有绑定已保留/)
-      assert.equal(readFileSync(store.file, 'utf8'), before)
-      assert.equal(store.get(`session-${count}`, account), undefined)
-      break
-    }
-    count++
-    assert.ok(count < 20)
-  }
-  assert.ok(count > 0)
-  assert.deepEqual(new FileConversationStore(store.directory).get('session-0', account), large)
+  for (let index = 0; index < 20; index++) store.set(`session-${index}`, account, large)
+  const restored = new FileConversationStore(store.directory)
+  for (let index = 0; index < 20; index++) assert.equal(restored.get(`session-${index}`, account)?.conversationId, 'large')
+  assert.equal(restored.get('session-0', account)?.context, undefined)
+  assert.deepEqual(restored.get('session-19', account), large)
+  const records = JSON.parse(readFileSync(store.file, 'utf8')).bindings
+  const without = records.map((row: {conversation: WorkConversation}) => { const {context: _context, ...cursor} = row.conversation; return {...row, conversation: cursor} })
+  const cacheBytes = Buffer.byteLength(JSON.stringify(records, null, 2)) - Buffer.byteLength(JSON.stringify(without, null, 2))
+  assert.ok(cacheBytes <= MAX_CONTEXT_CACHE_BYTES)
 })
 
 test('a failed atomic replacement keeps the last in-memory conversation intact and removes its temporary file', t => {
@@ -204,40 +199,25 @@ test('identical cursor updates do not replace a persisted file while changed con
   assert.deepEqual(new FileConversationStore(directory).get('session-one', account), changed)
 })
 
-test.each(['memory', 'file'] as const)('%s capacity accounting matches exact UTF-8 file bytes through replacements and failed writes', kind => {
+test.each(['memory', 'file'] as const)('%s necessary cursor accounting matches exact UTF-8 file bytes through replacements and failed writes', kind => {
   const directory = scratch(), unicodeAccount = { ...account, id: '账号', identity: { userId: '用户' } }
-  const rows: Array<{ sessionId: string; accountId: string; userId: string; conversation: WorkConversation }> = []
-  const row = (sessionId: string, conversation: WorkConversation) => ({ sessionId, accountId: unicodeAccount.id, userId: unicodeAccount.identity.userId, conversation })
-  const large: WorkConversation = { conversationId: 'large', context: { ...context, messageHashes: Array(4096).fill('d'.repeat(64)) } }
-  for (let index = 0; index < 12; index++) rows.push(row(`会话-${index}`, large))
-  const serialize = () => JSON.stringify({ version: 1, bindings: rows }, null, 2) + '\n'
-  const tail = row('最后会话', { conversationId: 'tail', context: { ...context, messageHashes: [] } })
-  rows.push(tail)
-  let low = 0, high = 4096
-  while (low < high) {
-    const count = Math.ceil((low + high) / 2)
-    tail.conversation.context!.messageHashes = Array(count).fill('e'.repeat(64))
-    if (Buffer.byteLength(serialize(), 'utf8') <= 4_000_000) low = count
-    else high = count - 1
-  }
-  tail.conversation.context!.messageHashes = Array(low).fill('e'.repeat(64))
-  const padding = 4_000_000 - Buffer.byteLength(serialize(), 'utf8')
-  assert.ok(padding >= 0 && padding < 80)
-  tail.conversation.conversationId += 'x'.repeat(padding)
-  assert.equal(Buffer.byteLength(serialize(), 'utf8'), 4_000_000)
-  if (kind === 'file') writeFileSync(join(directory, 'conversation-bindings.json'), serialize())
+  const rows = filledCursorRows(unicodeAccount, 4_000_000)
+  if (kind === 'file') writeFileSync(join(directory, 'conversation-bindings.json'), serializeCursorRows(rows))
   const store = kind === 'file' ? new FileConversationStore(directory) : new MemoryConversationStore()
   if (kind === 'memory') for (const entry of rows) store.set(entry.sessionId, unicodeAccount, entry.conversation)
-  const oversized = { ...tail.conversation, conversationId: tail.conversation.conversationId + 'x' }
-  assert.throws(() => store.set(tail.sessionId, unicodeAccount, oversized), /已有绑定已保留/)
-  assert.deepEqual(store.get(tail.sessionId, unicodeAccount), tail.conversation)
-  // Shrinking and restoring must release and reclaim exactly the same number of bytes.
-  store.set(tail.sessionId, unicodeAccount, { ...tail.conversation, conversationId: 'small' })
-  store.set(tail.sessionId, unicodeAccount, tail.conversation)
+  const first = rows[0]!
+  const oversized = { ...first.conversation, conversationId: first.conversation.conversationId + 'x' }
+  assert.throws(() => store.set(first.sessionId, unicodeAccount, oversized), /已有绑定已保留/)
+  assert.deepEqual(store.get(first.sessionId, unicodeAccount), first.conversation)
+  store.set(first.sessionId, unicodeAccount, { ...first.conversation, conversationId: 'small' })
+  store.set(first.sessionId, unicodeAccount, first.conversation)
   assert.throws(() => store.set('extra', unicodeAccount, { conversationId: 'extra' }), /已有绑定已保留/)
   assert.equal(store.get('extra', unicodeAccount), undefined)
-  assert.deepEqual(store.get('会话-0', unicodeAccount), large)
-  if (kind === 'file') assert.equal(readFileSync(join(directory, 'conversation-bindings.json'), 'utf8'), serialize())
+  for (const entry of rows) assert.equal(store.get(entry.sessionId, unicodeAccount)?.conversationId, entry.conversation.conversationId)
+  if (kind === 'file') {
+    assert.equal(statSync(join(directory, 'conversation-bindings.json')).size, 4_000_000)
+    assert.deepEqual(new FileConversationStore(directory).get(first.sessionId, unicodeAccount), first.conversation)
+  }
 })
 
 

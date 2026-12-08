@@ -17,7 +17,7 @@ import type { DoubaoSessionSecret, ModelConfig, QuotaSummary, SessionIdentity } 
 import { blockState, buildWorkBody, collectImages, collectText, DAILY_CHECKIN_GROUP, DEFAULT_BOT_ID, DOUBAO_ORIGIN, DoubaoFrameParser, FrameSizeError, number, parseCheckinResult, parseDailyCheckin, parseModels, parseQuota, PATHS, record, string, type CheckinResult, type DailyCheckinTask, type DoubaoFrame, type DoubaoImage, type WorkRequestMode } from './protocol.js'
 import { taskWorkspaceOperationsToDshCalls, type EmulatedToolCall, type InboundTool } from './tools.js'
 import { findDesktopIdentity, type DesktopIdentity } from './desktop-identity.js'
-import { BridgeIdentityError, BridgeStartupError, DEFAULT_BRIDGE_PORT, liveBridge, type BridgeTransport } from './bridge.js'
+import { BridgeBufferOverflowError, BridgeIdentityError, BridgeStartupError, BridgeTimeoutError, DEFAULT_BRIDGE_PORT, liveBridge, type BridgeTransport } from './bridge.js'
 import { ImageInputError, uploadWorkImages, validateWorkImages, type WorkInputImage } from './image-input.js'
 import { parseCreatedProject, parseProjectPage, type DoubaoProjectSummary } from './project.js'
 export type { WorkInputImage } from './image-input.js'
@@ -160,6 +160,13 @@ export interface WorkStreamEvent {
   handoff?: boolean
   done?: boolean
 }
+export type WorkGenerationOutcome = 'completed' | 'rejected' | 'cancelled' | 'uncertain'
+export interface WorkGenerationLifecycle {
+  /** Persist synchronously before handing the generation to its transport. */
+  beforeDispatch(): string
+  /** Settle only after stream, responder and independent stop cleanup finish. */
+  settled(operationId: string, outcome: WorkGenerationOutcome): void
+}
 export interface DoubaoClientOptions {
   session: DoubaoSessionSecret
   accountId?: string
@@ -184,6 +191,7 @@ export interface DoubaoClientOptions {
   bridgePrepareTimeoutMs?: number
   bridgeTransport?: BridgeTransport
   desktopIdentityReader?: () => DesktopIdentity | undefined
+  generationLifecycle?: WorkGenerationLifecycle
 }
 interface ClientOptions extends DoubaoClientOptions {}
 interface Lifecycle { signal: AbortSignal; timeout: () => boolean; stop: () => void }
@@ -227,6 +235,7 @@ export class DoubaoClient {
   private readonly bridgeTransport?: BridgeTransport
   private readonly bridgeChatKeys = new WeakMap<Response, string>()
   private readonly responseCooldowns = new WeakMap<Response, RequestCooldownError>()
+  private readonly generationLifecycle?: WorkGenerationLifecycle
   private blocked?: DoubaoError
   private blockedUntil?: number
 
@@ -243,6 +252,7 @@ export class DoubaoClient {
     this.autoRestartRunning = options.autoRestartRunning
     this.bridgePrepareTimeoutMs = options.bridgePrepareTimeoutMs ?? BRIDGE_PREPARE_TIMEOUT_MS
     this.bridgeTransport = this.bridgeEnabled ? options.bridgeTransport ?? liveBridge : undefined
+    this.generationLifecycle = options.generationLifecycle ? { ...options.generationLifecycle } : undefined
     if (!this.session.cookie?.trim() || !this.session.userAgent?.trim()) throw new DoubaoError('缺少豆包登录会话，请先完成浏览器登录。', 'MISSING_CREDENTIAL', 401)
     if (/[\r\n]/.test(this.session.cookie + this.session.userAgent + (this.session.secChUa ?? '') + (this.session.referer ?? ''))) throw new DoubaoError('会话请求头格式无效。', 'INVALID_CONFIG', 400)
     if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) throw new DoubaoError('超时时间无效。', 'INVALID_CONFIG', 400)
@@ -397,9 +407,14 @@ export class DoubaoClient {
   }
 
   /** Stop the ACKed question independently of a cancelled or failed request. */
-  private async stopGeneration(conversationId: string, questionId: string): Promise<void> {
+  private async stopGeneration(conversationId: string, questionId: string): Promise<boolean> {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 3000)
+    let rejectDeadline!: (error: Error) => void
+    const deadline = new Promise<never>((_resolve, reject) => { rejectDeadline = reject })
+    const timer = setTimeout(() => {
+      const error = new DOMException('停止生成请求超时。', 'TimeoutError')
+      controller.abort(error); rejectDeadline(error)
+    }, 3000)
     timer.unref?.()
     const body = {
       cmd: 2240,
@@ -409,13 +424,23 @@ export class DoubaoClient {
       } },
       sequence_id: randomUUID(), channel: 2, version: '1',
     }
-    try {
+    const stop = async (): Promise<boolean> => {
       // Cancellation uses the same signer and expected account even after a refusal.
       const response = this.requestForTests
         ? await this.requestForTests(this.query(PATHS.breakStream), { method: 'POST', headers: this.requestHeaders(body), redirect: 'error', signal: controller.signal, body: JSON.stringify(body) })
         : await this.signedRequest(PATHS.breakStream, body, controller.signal, undefined, true)
-      await response.body?.cancel().catch(() => {})
-    } finally { clearTimeout(timer) }
+      if (!response.ok) { void response.body?.cancel().catch(() => {}); return false }
+      let payload: Record<string, unknown> | undefined
+      try { payload = record(JSON.parse(await readBoundedResponse(response, 65_536, controller.signal))) }
+      catch { return false }
+      const detail = record(payload?.data)
+      if (classifyDoubaoRisk({ error: payload, error_detail: detail })) return false
+      const codes = [payload?.code, payload?.error_code, payload?.status_code, detail?.code, detail?.error_code, detail?.status_code].filter(code => code !== undefined)
+      // This acknowledges the stop endpoint, not a final cloud completion frame.
+      return codes.length > 0 && codes.every(code => code === 0 || code === '0')
+    }
+    try { return await Promise.race([stop(), deadline]) }
+    finally { clearTimeout(timer); controller.abort() }
   }
 
   private admitRequest(signal: AbortSignal): Promise<void> | undefined {
@@ -600,6 +625,8 @@ export class DoubaoClient {
 
   private bridgeFailure(error: unknown): DoubaoError {
     if (error instanceof BridgeIdentityError) return new DoubaoError(error.message, error.code, 409, undefined, true)
+    if (error instanceof BridgeTimeoutError) return new DoubaoError(error.message, 'TIMEOUT', 504, undefined, true)
+    if (error instanceof BridgeBufferOverflowError) return new DoubaoError(error.message, error.code, 502, undefined, true)
     return new DoubaoError('豆包签名请求连接失败，请检查官方客户端后重试。本轮未回退直连。', 'BRIDGE_TRANSPORT', 502, undefined, true)
   }
 
@@ -614,16 +641,23 @@ export class DoubaoClient {
     const identityResponse = await this.verifyBridgeIdentity(signal)
     this.assertBridgeAdmission(signal, bypassBlocked)
     if (path === PATHS.identity) return identityResponse
-    onDispatch?.()
-    try { return await this.requestViaBridge(path, body, signal) }
+    let dispatchError: unknown
+    const beginDispatch = (): void => {
+      try { onDispatch?.() }
+      catch (error) { dispatchError = error; throw error }
+    }
+    try { return await this.requestViaBridge(path, body, signal, beginDispatch) }
     catch (error) {
+      // Durable admission failures must retain their original storage/account
+      // error even though the page fetch is failed through the CDP bridge.
+      if (dispatchError !== undefined && error === dispatchError) throw error
       this.assertCurrent(); signal.throwIfAborted()
       if (error instanceof DoubaoError) throw error
       throw this.bridgeFailure(error)
     }
   }
 
-  private async requestViaBridge(path: string, body: unknown, signal: AbortSignal): Promise<Response> {
+  private async requestViaBridge(path: string, body: unknown, signal: AbortSignal, onDispatch?: () => void): Promise<Response> {
     const transport = this.bridgeTransport!
     // The client page's own hook mints a_bogus and msToken for this exact body;
     // a stale token captured from a direct attempt would collide with it.
@@ -650,7 +684,7 @@ export class DoubaoClient {
         headersSeen = true
         if (value.status === 429) cooldown ??= this.requestScheduler?.backoff()
         receivedHeaders()
-      }, this.identity!.userId)
+      }, this.identity!.userId, onDispatch)
       const iterator = chunks[Symbol.asyncIterator]()
       const encoder = new TextEncoder()
       const first = iterator.next()
@@ -709,7 +743,9 @@ export class DoubaoClient {
       const data = record(payload?.data)
       const actual = parseUserId(data?.user_id_str ?? data?.user_id ?? data?.uid)
       const expected = this.identity?.userId
-      const risk = this.risk(payload, number(payload?.code ?? payload?.error_code ?? payload?.status_code))
+      // Only the identity endpoint's documented data envelope is admitted as
+      // error evidence; arbitrary business data remains outside risk traversal.
+      const risk = this.risk({ error: payload, error_detail: data })
       if (risk) throw risk
       if (result.status === 429) throw this.cooldown(new DoubaoError('豆包暂时限制了账号核验请求，请稍后重试。', 'RATE_LIMITED', 429))
       const codes = [payload?.code, payload?.error_code, payload?.status_code, data?.code, data?.error_code, data?.status_code]
@@ -724,7 +760,7 @@ export class DoubaoClient {
     } catch (error) {
       this.assertCurrent(); signal.throwIfAborted()
       if (error instanceof DoubaoError) throw error
-      if (error instanceof BridgeIdentityError) throw this.bridgeFailure(error)
+      if (error instanceof BridgeIdentityError || error instanceof BridgeTimeoutError) throw this.bridgeFailure(error)
       throw new DoubaoError('无法核验官方客户端的登录账号，请检查客户端后重试。本轮未发送业务请求或直连请求。', 'BRIDGE_IDENTITY_UNCONFIRMED', 409, undefined, true)
     }
   }
@@ -944,9 +980,11 @@ export class DoubaoClient {
   }
 
   /** This intentionally makes one real, billable work-mode generation. */
-  async testModel(model: ModelConfig): Promise<{ latencyMs: number }> {
+  async testModel(model: ModelConfig, signal?: AbortSignal): Promise<{ latencyMs: number }> {
     const start = performance.now()
-    for await (const _event of this.streamWorkChat('请仅回复 OK。不要创建文件或调用本地命令。', { model, requestKind: 'model-test', requestMode: 'chat' })) { /* Consume and validate terminal event. */ }
+    signal?.throwIfAborted()
+    for await (const _event of this.streamWorkChat('请仅回复 OK。不要创建文件或调用本地命令。', { model, requestKind: 'model-test', requestMode: 'chat', signal })) { /* Consume and validate terminal event. */ }
+    signal?.throwIfAborted()
     return { latencyMs: Math.round(performance.now() - start) }
   }
 
@@ -1062,6 +1100,7 @@ export class DoubaoClient {
     const diagnostics: WorkStreamDiagnostics = { receivedBytes: 0, frameCount: 0, recognizedFrames: 0, ackPolls: 0, nativeCommands: 0 }
     let contentType: string | undefined
     const frameEvents: string[] = []
+    let progressObserved = false
     let commandActive = false
     let ackQueued = false
     let ended = false
@@ -1073,6 +1112,7 @@ export class DoubaoClient {
     }
     const setCommandActive = (active: boolean): void => {
       commandActive = active
+      if (active) progressObserved = true
       if (drainTimer) { clearTimeout(drainTimer); drainTimer = undefined }
       if (!active) scheduleIdleDrain()
     }
@@ -1099,15 +1139,26 @@ export class DoubaoClient {
     if (life.signal.aborted) interruptRead()
     let conversation = options.conversation
     let questionId: string | undefined
-    let stopRequested = false
+    let stopRequested: Promise<void> | undefined
+    let stopConfirmed = false
+    let dispatched = false
+    let requestRejected = false
+    let operationId: string | undefined
+    let dispatchAdmissionFailed = false
+    const uncertain = (): void => {
+      // A later explicit verified login owns its new epoch. Obsolete cleanup
+      // must neither clear nor replace that owner's decision or an earlier risk pause.
+      try { this.assertCurrent() } catch { return }
+      if (this.blocked) return
+      const error = new DoubaoError('上一笔生成的停止结果尚未确认，已暂停该账号的新请求。请先在豆包官方客户端核对，再重新验证登录会话。', 'GENERATION_UNCONFIRMED', 409, undefined, true)
+      this.blocked = error; this.blockedUntil = undefined
+      try { this.requestScheduler?.pause(error) } catch { /* The pause remains in memory; persistence diagnostics must not replace the original generation result. */ }
+    }
     const stopUpstreamTurn = (): void => {
       // Local EOF is not a server completion. Only a final frame or a settled
       // tool handoff proves that an accepted generation no longer needs stopping.
       if (stopRequested || ended || handoff.calls.length || !questionId || !conversation?.conversationId) return
-      stopRequested = true
-      void this.stopGeneration(conversation.conversationId, questionId).catch(() => {
-        // Preserve the original result even when the server refuses a late stop.
-      })
+      stopRequested = this.stopGeneration(conversation.conversationId, questionId).then(confirmed => { stopConfirmed = confirmed; if (!confirmed) uncertain() }, () => uncertain())
     }
     life.signal.addEventListener('abort', stopUpstreamTurn, { once: true })
     try {
@@ -1126,9 +1177,19 @@ export class DoubaoClient {
       })
       let response: Response
       try {
-        response = await this.request(PATHS.chat, body, life.signal, undefined, response => { contentType = diagnosticContentType(response.headers.get('content-type')) })
+        response = await this.request(PATHS.chat, body, life.signal, () => {
+          try { operationId = this.generationLifecycle?.beforeDispatch() }
+          catch (error) { dispatchAdmissionFailed = true; throw error }
+          dispatched = true
+        }, response => { contentType = diagnosticContentType(response.headers.get('content-type')) })
         response = await this.workResponse(response, life.signal)
       } catch (error) {
+        // Explicit HTTP/business refusals are not an unknown accepted generation.
+        requestRejected = error instanceof DoubaoError && !life.signal.aborted && (
+          ['BRIDGE_DISABLED', 'BRIDGE_UNAVAILABLE', 'BRIDGE_ACCOUNT_MISMATCH', 'BRIDGE_IDENTITY_UNCONFIRMED', 'REQUEST_COOLDOWN', 'ACCOUNT_CHANGED', 'IDENTITY_INCOMPLETE'].includes(error.code)
+          || (!error.local && error.status !== undefined && [400, 401, 402, 403, 404, 409, 413, 422, 429].includes(error.status))
+          || error.upstreamCode !== undefined
+        )
         if (error instanceof DoubaoError) throw workRequestFailure(error)
         throw error
       }
@@ -1146,6 +1207,7 @@ export class DoubaoClient {
       const state = blockState()
       const parser = new DoubaoFrameParser(8_388_608)
       let visible = false
+      let outputSeen = false
       const images: DoubaoImage[] = []
       let imageFingerprint = '[]'
       const imageUpdates = (node: unknown): DoubaoImage[] | undefined => {
@@ -1161,6 +1223,7 @@ export class DoubaoClient {
         let payload: unknown = {}
         if (frame.data) { try { payload = JSON.parse(frame.data) } catch { throw new DoubaoError('豆包流式帧格式无效。', 'INVALID_RESPONSE', 502) } }
         const value = record(payload)
+        if (frame.event !== 'STREAM_ERROR' && WORK_FRAME_EVENTS.has(frame.event ?? '')) progressObserved = true
         if (frame.event === 'SSE_ACK') {
           const query = Array.isArray(value?.query_list) ? record(value.query_list[0]) : undefined
           questionId = string(query?.question_id) ?? questionId
@@ -1172,7 +1235,13 @@ export class DoubaoClient {
             options.onProgress?.()
           }
         }
-        if (frame.event === 'STREAM_ERROR') throw workRequestFailure(this.upstream(number(value?.error_code ?? value?.code) ?? -1, string(value?.error_msg ?? value?.msg ?? value?.message), value))
+        if (frame.event === 'STREAM_ERROR') {
+          const failure = workRequestFailure(this.upstream(number(value?.error_code ?? value?.code) ?? -1, string(value?.error_msg ?? value?.msg ?? value?.message), value))
+          // Only this turn's progress counts. A cursor from a previous reply
+          // does not make an initial server refusal an accepted generation.
+          if (!progressObserved && !questionId && !outputSeen && !images.length && !handoff.calls.length) requestRejected = true
+          throw failure
+        }
         if (frame.event === 'SSE_ACK') {
           options.onProgress?.()
           const id = string(record(value?.ack_client_meta)?.conversation_id)
@@ -1189,7 +1258,7 @@ export class DoubaoClient {
         }
         if (frame.event === 'FULL_MSG_NOTIFY') {
           const updatedImages = imageUpdates(payload)
-          if (updatedImages?.length) { phase = 'response'; visible = true; return { images: updatedImages } }
+          if (updatedImages?.length) { phase = 'response'; visible = true; outputSeen = true; return { images: updatedImages } }
           return undefined
         }
         if (frame.event === 'STREAM_MSG_NOTIFY') {
@@ -1201,6 +1270,7 @@ export class DoubaoClient {
           const updatedImages = imageUpdates(content?.content_block)
           if (collected.text || collected.reasoning || updatedImages) phase = 'response'
           visible ||= Boolean(collected.text) || Boolean(updatedImages?.length)
+          outputSeen ||= Boolean(collected.text || collected.reasoning || updatedImages?.length)
           return collected.text || collected.reasoning || updatedImages ? { ...collected, ...(updatedImages ? { images: updatedImages } : {}) } : undefined
         }
         if (frame.event === 'STREAM_CHUNK' || frame.event === 'CHUNK_DELTA') {
@@ -1210,6 +1280,7 @@ export class DoubaoClient {
           if (collected.text || collected.reasoning || updatedImages) phase = 'response'
           // No verified snapshot discriminator: preserve deltas even when prefixes match.
           visible ||= Boolean(collected.text) || Boolean(updatedImages?.length)
+          outputSeen ||= Boolean(collected.text || collected.reasoning || updatedImages?.length)
           return collected.text || collected.reasoning || updatedImages ? { ...collected, ...(updatedImages ? { images: updatedImages } : {}) } : undefined
         }
         return undefined
@@ -1259,6 +1330,9 @@ export class DoubaoClient {
       if (!visible && !handoff.calls.length) throw new DoubaoError('豆包没有返回正文或可执行的 Harness 工具调用。', 'EMPTY_RESPONSE', 502)
       yield { done: true }
     } catch (error) {
+      // A failed durable admission has not reached the transport. Keep its
+      // storage/account error rather than relabeling it as a network failure.
+      if (dispatchAdmissionFailed) throw error
       // Some task runtimes emit 710010702 between upload acceptance and complete.
       // Let the in-flight handshake settle, but never reinterpret risk/content errors.
       if (!life.signal.aborted && error instanceof DoubaoError && error.code === 'TASK_RUNTIME_UNAVAILABLE' && responder) {
@@ -1273,7 +1347,7 @@ export class DoubaoClient {
         } finally { if (timer) clearTimeout(timer) }
       }
       this.assertCurrent()
-      if (life.timeout()) {
+      if (life.timeout() || (error instanceof DoubaoError && error.code === 'TIMEOUT')) {
         throw new WorkTimeoutError(commandActive ? 'handoff' : phase, diagnostics)
       }
       const failure = this.failure(error, life)
@@ -1306,6 +1380,19 @@ export class DoubaoClient {
       try { await reader?.cancel() } catch { /* Preserve original failure. */ }
       reader?.releaseLock()
       await responder?.catch(() => {})
+      // Do not release the caller's account lease while a bounded stop is still
+      // running. Failure preserves the original result and pauses future starts.
+      if (stopRequested) await stopRequested
+      else if (dispatched && !requestRejected && !ended && !handoff.calls.length) uncertain()
+      if (operationId !== undefined) {
+        const outcome: WorkGenerationOutcome = ended || handoff.calls.length ? 'completed' : requestRejected ? 'rejected' : stopConfirmed ? 'cancelled' : 'uncertain'
+        try { this.generationLifecycle?.settled(operationId, outcome) }
+        catch {
+          // Preserve the caller's result while retaining the unfinished intent
+          // and blocking further starts if its durable settlement cannot finish.
+          uncertain()
+        }
+      }
       if (runtimeRoot) await rm(runtimeRoot, { recursive: true, force: true }).catch(() => {})
     }
   }

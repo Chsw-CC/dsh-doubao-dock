@@ -4,7 +4,7 @@
 
 Use your own Doubao Work account to choose models, receive streamed replies and reasoning, and hand tool requests to DeepSeek Harness for execution. No separate proxy service is needed.
 
-- **Keep accounts organized:** review status and credits together, switch manually, configure an account pool, and import or export backups.
+- **Keep accounts organized:** review status and credits together, select accounts manually, and import or export backups. Requests require the same account in the official desktop client.
 - **Choose models with confidence:** sync the online catalog, enable and configure what you need, and test models individually or in a batch.
 - **Take fewer detours:** check credits and switch accounts beside the message input; check in all saved accounts from settings or opt into automatic check-in.
 
@@ -22,7 +22,9 @@ Chrome or Edge must be installed **on the machine running the plugin**. Sign-in 
 
 Add, rename, switch, or remove accounts; expand credit balances for allowance details, or import a backup and export all accounts from the bottom toolbar. The credits panel beside the message input can refresh all accounts, switch manually, or open settings. **Balances are query snapshots, not real-time bills.** Unavailable balances appear as `—`.
 
-**Automatic account switching is off by default.** Enable it and select pool members; the manual account takes priority when included, while new accounts stay outside the pool until selected. Another member is tried only after an explicit account quota or account-level rate-limit error before any upstream processing progress is observed, at most once per account per request. Started responses, expired sessions, verification, and network errors do not trigger switching and resending. Automatic routing preserves your manual selection; checks and check-in still cover all saved accounts.
+**Cross-account failover is unavailable in production**, and its switch is disabled. After changing the local account selection, sign in to that same account in the official client before conversations or allowance queries; a mismatch stops locally. Check-in uses isolated browsers. Pool screenshots use mock transports and do not establish multi-account signing support. Model-test batches bind their initial account and session version and stop remaining requests if either changes.
+
+If a complete backup exceeds 2 MiB, the page offers an account selector and **Export selected account** so each file can be saved and imported separately.
 
 **Check in all is triggered by your click.** It processes accounts sequentially in isolated headless Chrome / Edge processes without opening windows. Completed accounts are skipped, and one failure does not block the rest. Eligibility and rewards depend on Doubao. See the [verification record (Chinese)](CHECKIN-VERIFICATION.md).
 

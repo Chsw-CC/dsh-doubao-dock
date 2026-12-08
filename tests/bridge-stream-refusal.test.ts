@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test, vi } from 'vitest'
-import { DoubaoClient, DoubaoError, WorkRiskDiagnosticError, type WorkStreamEvent } from '../src/doubao/client.js'
-import type { BridgeTransport } from '../src/doubao/bridge.js'
+import { DoubaoClient, DoubaoError, WorkRiskDiagnosticError, type WorkGenerationLifecycle, type WorkStreamEvent } from '../src/doubao/client.js'
+import { BridgeIdentityError, type BridgeTransport } from '../src/doubao/bridge.js'
 import { PATHS } from '../src/doubao/protocol.js'
 import { getAccountScheduler, resetAccountScheduler, resumeAccountScheduler } from '../src/doubao/request-scheduler.js'
 import { publicError } from '../src/service.js'
@@ -30,7 +30,8 @@ function fixture(output: string | Error = answer, contentType = 'text/event-stre
       state.polled.push(...JSON.parse(body!).msg_ids)
       return ackResult()
     },
-    stream: async function* (_url, body, _port, _signal, onResponse) {
+    stream: async function* (_url, body, _port, _signal, onResponse, _expectedUserId, onDispatch) {
+      onDispatch?.()
       state.signed++
       state.bodies.push(JSON.parse(body))
       if (output instanceof Error) throw output
@@ -39,7 +40,7 @@ function fixture(output: string | Error = answer, contentType = 'text/event-stre
       else yield output
     },
   }
-  const client = (accountId?: string) => new DoubaoClient({ session, accountId, identity: { userId: 'fixture-user' }, bridge: true, bridgePolicy: 'fallback', bridgeTransport,
+  const client = (accountId?: string, generationLifecycle?: WorkGenerationLifecycle) => new DoubaoClient({ session, accountId, identity: { userId: 'fixture-user' }, bridge: true, bridgePolicy: 'fallback', bridgeTransport, generationLifecycle,
     fetch: async () => { state.direct++; throw new Error('unsigned request forbidden') },
   })
   return { state, bridgeTransport, client }
@@ -73,11 +74,26 @@ test.each([
   assert.equal(f.state.signed, 1)
 })
 
-test('a signer disconnect before its first byte stops without fallback and does not invent a risk pause', async () => {
+test('a signer disconnect before its first byte pauses an unknown generation without inventing a risk challenge', async () => {
   const accountId = randomUUID(), f = fixture(new Error('private bridge failure'))
   try {
     await assert.rejects(collect(f.client(accountId).streamWorkChat('private prompt', { model, requestMode: 'chat' })), error =>
       error instanceof DoubaoError && ['BRIDGE_TRANSPORT', 'TRANSPORT'].includes(error.code))
+    assert.throws(() => getAccountScheduler(accountId).assertAvailable(), { code: 'GENERATION_UNCONFIRMED' })
+    await assert.rejects(collect(f.client(accountId).streamWorkChat('next prompt', { model, requestMode: 'chat' })), { code: 'GENERATION_UNCONFIRMED' })
+    assert.equal(f.state.direct, 0)
+    assert.equal(f.state.signed, 1)
+  } finally { resetAccountScheduler(accountId) }
+})
+
+test.each(['BRIDGE_ACCOUNT_MISMATCH', 'BRIDGE_IDENTITY_UNCONFIRMED'] as const)('a signed credential refusal preserves %s without pausing the account', async code => {
+  const accountId = randomUUID(), f = fixture(new BridgeIdentityError(code))
+  const lifecycle = { beforeDispatch: vi.fn(() => 'refused-operation'), settled: vi.fn() }
+  try {
+    await assert.rejects(collect(f.client(accountId, lifecycle).streamWorkChat('private prompt', { model, requestMode: 'chat' })), error =>
+      error instanceof DoubaoError && error.code === code && error.local)
+    assert.equal(lifecycle.beforeDispatch.mock.calls.length, 1)
+    assert.deepEqual(lifecycle.settled.mock.calls, [['refused-operation', 'rejected']])
     assert.doesNotThrow(() => getAccountScheduler(accountId).assertAvailable())
     assert.equal(f.state.direct, 0)
     assert.equal(f.state.signed, 1)
@@ -193,7 +209,8 @@ test.each(['answer', 'risk'] as const)('a silent signed task starts ACK polling 
   let polls = 0
   let release!: () => void
   const outputReady = new Promise<void>(resolve => { release = resolve })
-  f.bridgeTransport.stream = async function* (_url, body, _port, _signal, onResponse) {
+  f.bridgeTransport.stream = async function* (_url, body, _port, _signal, onResponse, _expectedUserId, onDispatch) {
+    onDispatch?.()
     f.state.signed++
     f.state.bodies.push(JSON.parse(body))
     onResponse?.({ status: 200, contentType: 'text/event-stream' })

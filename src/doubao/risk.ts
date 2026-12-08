@@ -66,7 +66,7 @@ export function classifyDoubaoRisk(payload: unknown, upstreamCode?: unknown): Do
     const { value, depth } = pending[index]
     if (seen.has(value)) continue
     seen.add(value)
-    for (const field of ['code', 'error_code']) {
+    for (const field of ['code', 'error_code', 'status_code']) {
       const candidate = businessCode(own(value, field))
       if (code === undefined) code = candidate
       if (candidate === RISK_ENVELOPE_CODE) restricted = true

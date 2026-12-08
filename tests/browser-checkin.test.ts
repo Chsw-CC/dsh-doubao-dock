@@ -1,7 +1,13 @@
 import { test, vi } from 'vitest'
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { AuthError } from '../src/auth.js'
+import { DockService } from '../src/service.js'
+import { DockStore } from '../src/store.js'
+import type { DoubaoClient } from '../src/doubao/client.js'
 import { checkinWithBrowser, getCheckinStatusWithBrowser, type BrowserCheckinOptions, type CheckinBrowserRuntime, type CheckinCdp } from '../src/doubao/browser-checkin.js'
 import { DAILY_CHECKIN_GROUP, DOUBAO_ORIGIN, PATHS } from '../src/doubao/protocol.js'
 
@@ -16,6 +22,7 @@ interface FixtureOptions {
   identityHttpStatus?: number
   identityCode?: number
   claimHttpStatus?: number
+  afterHttpStatus?: number
   buttons?: number
   duplicate?: boolean
   suppressClaimFinish?: boolean
@@ -58,10 +65,10 @@ function fixture(options: FixtureOptions = {}) {
     emit('Network.responseReceived', { requestId: id, response: { status } })
     emit('Network.loadingFinished', { requestId: id })
   }
-  const activity = (payload: unknown) => {
+  const activity = (payload: unknown, status = 200) => {
     const id = `activity-${++count}`
     emit('Network.requestWillBeSent', { requestId: id, request: { method: 'POST', url: `${DOUBAO_ORIGIN}${PATHS.campaign}?dynamic=private`, postData: JSON.stringify({ campaign_group_code: DAILY_CHECKIN_GROUP }) } })
-    response(id, payload)
+    response(id, payload, status)
   }
   const claim = (id = 'claim-1') => {
     const request = { method: 'POST', url: `${DOUBAO_ORIGIN}${PATHS.checkin}?a_bogus=fixture-private`, postData: JSON.stringify({ scene: DAILY_CHECKIN_GROUP }) }
@@ -90,7 +97,7 @@ function fixture(options: FixtureOptions = {}) {
         allowed++
         if (options.abortOnClaim) { options.abortOnClaim.abort(); return {} }
         if (!options.suppressClaimFinish) response('claim-1', options.claim ?? { code: 0, data: { checked_in: true, idempotent: false, reward_status: 3, reward_amount: 200 } }, options.claimHttpStatus ?? 200, options.rawClaim)
-        if (!options.suppressConfirmation) activity(options.after ?? task(true))
+        if (!options.suppressConfirmation) activity(options.after ?? task(true), options.afterHttpStatus)
         return {}
       }
       if (method === 'Input.dispatchMouseEvent') {
@@ -542,4 +549,24 @@ test('missing or unsafe business codes never expose arbitrary upstream content o
     assert.equal(f.stats().allowed, 1)
     assert.equal(f.stats().closed, 1)
   }
+})
+
+test.for(['claim','verification'] as const)('a real browser %s HTTP 500 after forwarding cannot erase the persisted claim review barrier',async(phase,t)=>{
+ vi.useFakeTimers({toFake:['Date'],now:new Date('2026-12-07T01:00:00Z')})
+ const directory=mkdtempSync(join(tmpdir(),'doubao-browser-review-barrier-')),store=new DockStore(directory)
+ const {id}=store.saveSession(session,{userId:'fixture-user'},'Offline','browser')
+ let allowed=0
+ const service=new DockService({store,createClient:()=>({getQuota:async()=>({windows:[],updatedAt:new Date().toISOString()})}) as unknown as DoubaoClient,
+   checkinBrowser:async options=>{
+     const browser=fixture(phase==='claim'?{claimHttpStatus:500,claim:{code:999999},suppressConfirmation:true}:{afterHttpStatus:500,after:{code:999999}})
+     try{return await browser.run(options)}finally{allowed+=browser.stats().allowed}
+   },
+ })
+ t.onTestFinished(async()=>{await service.dispose();vi.useRealTimers();rmSync(directory,{recursive:true,force:true})})
+ await service.dispatch('POST','/checkin/settings',{enabled:true});await service.runAutoCheckin()
+ assert.equal(allowed,1)
+ assert.equal(store.snapshot().checkins[id].code,'CHECKIN_UNCONFIRMED')
+ assert.equal(new DockStore(directory).snapshot().checkins[id].code,'CHECKIN_UNCONFIRMED')
+ vi.setSystemTime(new Date('2026-12-07T02:00:00Z'));await service.runAutoCheckin()
+ assert.equal(allowed,1,'an uncertain claim remains blocked even after the ordinary retry interval')
 })

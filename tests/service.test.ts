@@ -33,7 +33,7 @@ test('login-account selection, free checks, quota, model discovery and billed te
 test('invalid operations preserve settings and unknown model tests are blocked before upstream calls',async t=>{
  const{service}=setup(t)
  await assert.rejects(service.dispatch('POST','/models/test',{id:'unknown'}),/先保存/)
- await service.dispatch('POST','/models/save',{models:[model]});await assert.rejects(service.dispatch('POST','/models/save',{models:[{...model,maxTokens:-1}]}))
+ await service.dispatch('POST','/models/save',{expectedRevision:service.state().modelRevision,models:[model]});await assert.rejects(service.dispatch('POST','/models/save',{expectedRevision:service.state().modelRevision,models:[{...model,maxTokens:-1}]}))
  assert.deepEqual(service.getModels(),[model]);await assert.rejects(service.dispatch('POST','/accounts/activate',{id:'missing'}));await assert.rejects(service.dispatch('GET','/accounts/remove',{}))
 })
 
@@ -75,7 +75,7 @@ test('catalog refresh retains a saved reasoning default only while the client st
  let reasoningLevels=[{id:'3',name:'低',level:3},{id:'8',name:'中',level:8},{id:'5',name:'高',level:5}]
  const service=new DockService({checkinStatusBrowser:async()=>({status:'pending'}),store,createClient:()=>({listModels:async()=>[{...model,reasoningLevels}]})as unknown as DoubaoClient})
  await service.dispatch('POST','/models/discover',{})
- await service.dispatch('POST','/models/save',{models:[{...model,reasoningLevels,defaultReasoningEffort:'8'}]})
+ await service.dispatch('POST','/models/save',{expectedRevision:service.state().modelRevision,models:[{...model,reasoningLevels,defaultReasoningEffort:'8'}]})
  await service.dispatch('POST','/models/discover',{})
  assert.equal(service.getModels()[0].defaultReasoningEffort,'8')
  reasoningLevels=reasoningLevels.filter(level=>level.id!=='8')
@@ -87,7 +87,7 @@ test('catalog refresh retains a saved reasoning default only while the client st
 test('catalog refresh preserves a large saved context budget across reloads',async t=>{
  const{service,store}=setup(t)
  store.saveSession(session,{userId:'large-context-user'},'大上下文账号','browser')
- await service.dispatch('POST','/models/save',{models:[{...model,contextWindow:512000}]})
+ await service.dispatch('POST','/models/save',{expectedRevision:service.state().modelRevision,models:[{...model,contextWindow:512000}]})
  await service.dispatch('POST','/models/discover',{})
  assert.equal(service.getModels()[0].contextWindow,512000)
  assert.equal(new DockStore(store.directory).snapshot().models[0].contextWindow,512000)
@@ -101,7 +101,7 @@ test('catalog refresh preserves image input by literal model key and leaves new 
   {...model,id:'new-text-model',modelItemKey:'new-key'},
  ]})as unknown as DoubaoClient})
  t.onTestFinished(()=>service.dispose())
- await service.dispatch('POST','/models/save',{models:[{...model,images:true}]})
+ await service.dispatch('POST','/models/save',{expectedRevision:service.state().modelRevision,models:[{...model,images:true}]})
  await service.dispatch('POST','/models/discover',{})
  const models=service.getModels()
  assert.equal(models.find(row=>row.modelItemKey==='5'&&row.id!=='image-gen')?.images,true)

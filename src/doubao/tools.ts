@@ -224,22 +224,12 @@ export function parseToolCalls(
     if (fence.marker !== '```' || fence.language !== TOOL_FENCE_LANGUAGE) continue
     removed.add(fence)
     if (!fence.closed) { rejectedCalls = true; continue }
-    const parsed = parseCallJsonList(fence.body.trim(), false, declaredTools)
+    const parsed = parseCallJsonList(fence.body.trim(), declaredTools)
     rejectedCalls ||= parsed.rejected
     for (const call of parsed.calls) calls.push({ id: makeId(calls.length), ...call })
   }
-  // Fallback only for JSON objects that look like tool calls. Ordinary JSON code
-  // fences stay visible and do not get mistaken for a function invocation.
-  if (calls.length === 0) {
-    for (const fence of fences) {
-      if (fence.marker !== '```' || fence.language.toLowerCase() !== 'json' || !fence.closed) continue
-      const parsed = parseCallJsonList(fence.body.trim(), true, declaredTools)
-      if (parsed.calls.length === 0 && !parsed.rejected) continue
-      removed.add(fence)
-      rejectedCalls ||= parsed.rejected
-      for (const call of parsed.calls) calls.push({ id: makeId(calls.length), ...call })
-    }
-  }
+  // Only an explicit tool fence requests execution. Ordinary JSON may be a
+  // tutorial or quoted example even when its shape matches a declared tool.
   let rest = '', cursor = 0
   for (const fence of fences) if (removed.has(fence)) { rest += text.slice(cursor, fence.start); cursor = fence.end }
   rest += text.slice(cursor)
@@ -255,7 +245,7 @@ export function validateDeclaredToolCalls(calls: readonly EmulatedToolCall[], de
   for (const call of calls) {
     let args: unknown
     try { args = JSON.parse(call.arguments) } catch { return { calls: [], rejected: true } }
-    const parsed = parseCallJsonList(JSON.stringify({ name: call.name, arguments: args }), false, declaredTools)
+    const parsed = parseCallJsonList(JSON.stringify({ name: call.name, arguments: args }), declaredTools)
     if (parsed.rejected || parsed.calls.length !== 1) return { calls: [], rejected: true }
     accepted.push({ ...parsed.calls[0]!, id: call.id })
   }
@@ -265,22 +255,21 @@ export function validateDeclaredToolCalls(calls: readonly EmulatedToolCall[], de
 /** Parse one fence body and enforce the current request's tool allow-list. */
 function parseCallJsonList(
   raw: string,
-  strictKeys: boolean,
   declaredTools: readonly InboundTool[],
 ): { calls: Array<{ name: string; arguments: string }>; rejected: boolean } {
   let value: unknown
   try {
     value = JSON.parse(raw)
   } catch {
-    return { calls: [], rejected: !strictKeys }
+    return { calls: [], rejected: true }
   }
   const items = Array.isArray(value) ? value : [value]
   const calls: Array<{ name: string; arguments: string }> = []
   let rejected = false
   for (const item of items) {
-    const single = parseSingleCallObject(item, strictKeys)
+    const single = parseSingleCallObject(item)
     if (single === undefined) {
-      rejected ||= !strictKeys
+      rejected = true
       continue
     }
     const declared = declaredTools.find((tool) => tool.type === 'function' && tool.function?.name === single.name)
@@ -307,7 +296,6 @@ function parseCallJsonList(
 
 function parseSingleCallObject(
   value: unknown,
-  strictKeys = false,
 ): { name: string; arguments: string } | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
   const outer = value as Record<string, unknown>
@@ -315,9 +303,6 @@ function parseSingleCallObject(
     outer.function !== null && typeof outer.function === 'object' && !Array.isArray(outer.function)
       ? (outer.function as Record<string, unknown>)
       : outer
-  if (strictKeys && !('name' in record && ('arguments' in record || 'params' in record))) {
-    return undefined
-  }
   const name = record.name ?? record.tool ?? record.function
   if (typeof name !== 'string' || name === '') return undefined
   const args = record.arguments ?? record.params ?? record.input ?? {}

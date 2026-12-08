@@ -16,7 +16,7 @@ function setup(t:TestContext,count=3){
  const directory=mkdtempSync(join(tmpdir(),'doubao-auto-switch-')),store=new DockStore(directory)
  const accounts=Array.from({length:count},(_,index)=>{const{id}=store.saveSession({...session,cookie:`sessionid=auto-switch-${index}`},{userId:`switch-${index}`},`账号 ${index}`,'browser');return store.account(id)!})
  if(accounts.length)store.mutate(d=>{d.activeAccountId=accounts[0].id})
- const service=new DockService({store});t.onTestFinished(async()=>{await service.dispose();rmSync(directory,{recursive:true,force:true})})
+ const service=new DockService({store,accountSwitchSupported:true,createClient:()=>({}) as DoubaoClient});t.onTestFinished(async()=>{await service.dispose();rmSync(directory,{recursive:true,force:true})})
  return{directory,store,service,accounts}
 }
 const quota=()=>new DoubaoError('当前账号额度不足','QUOTA_EXHAUSTED',429)
@@ -113,4 +113,24 @@ test('the native adapter uses pool fallback end to end while saved current and e
  const chunks:HostChunk[]=[];for await(const chunk of adapter.stream({model:model.id}))chunks.push(chunk)
  assert.deepEqual(used,[a.session.cookie,b.session.cookie]);assert.equal(store.snapshot().activeAccountId,a.id);assert.equal(chunks.at(-1)?.type,'finish');assert.equal(chunks.at(-1)&&((chunks.at(-1))as Extract<HostChunk,{type:'finish'}>).reason.kind,'stop')
  const next=service.bindAccountPool().resolve();assert.equal(next?.id,b.id,'new calls avoid the recently exhausted current member')
+})
+
+for (const capability of ['production', 'injection-only', 'flag-only'] as const) test(`a ${capability} transport exposes unsupported failover and rejects enabling without changing state`, async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'doubao-unsupported-pool-')),store=new DockStore(directory)
+ const a=store.saveSession(session,{userId:'production-a'},'A','browser')
+ const b=store.saveSession({...session,cookie:'sessionid=production-b'},{userId:'production-b'},'B','browser')
+ store.mutate(d=>{d.activeAccountId=a.id;d.autoSwitch=true;d.accountPoolIds=[b.id]})
+ const service=new DockService({store,...(capability==='injection-only'?{createClient:()=>({}) as DoubaoClient}:{}),...(capability==='flag-only'?{accountSwitchSupported:true}:{})})
+ t.onTestFinished(async()=>{await service.dispose();rmSync(directory,{recursive:true,force:true})})
+ const state=service.state(),report=service.diagnostics().report,before=store.snapshot()
+ assert.equal(state.accountSwitchSupported,false);assert.equal(state.autoSwitch,false)
+ assert.ok(state.accountSwitchUnsupportedReason?.includes('官方客户端'))
+ assert.equal(report.accountSwitchSupported,false);assert.equal(report.autoSwitch,false)
+ assert.equal(report.accountSwitchUnsupportedReason,state.accountSwitchUnsupportedReason)
+ const binding=service.bindAccountPool();assert.equal(binding.resolve()?.id,a.id);assert.equal(binding.next(quota()),undefined)
+ await assert.rejects(service.dispatch('POST','/accounts/auto-switch',{enabled:true,accountIds:[b.id]}),(error:{status?:number;code?:string})=>error.status===409&&error.code==='ACCOUNT_SWITCH_UNSUPPORTED')
+ assert.deepEqual(store.snapshot(),before,'rejection cannot rewrite saved settings or account selection')
+ await service.dispatch('POST','/accounts/auto-switch',{accountIds:[a.id,b.id]})
+ assert.equal(store.snapshot().autoSwitch,false,'editing an old pool also persists the effective manual setting')
+ assert.equal(service.bindAccountPool().resolve()?.id,a.id)
 })

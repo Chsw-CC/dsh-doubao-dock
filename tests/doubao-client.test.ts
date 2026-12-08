@@ -937,7 +937,7 @@ test.each(['abort', 'return', 'upstream-error', 'eof'] as const)('%s stops an AC
   assert.equal(stops[0].body.version, '1')
 })
 
-test('a stop owns its three-second deadline and cannot delay or replace cancellation', async () => {
+test('cancellation waits for its independent three-second stop deadline without replacing the original failure', async () => {
   vi.useFakeTimers()
   try {
     let stopSignal: AbortSignal | null | undefined
@@ -953,14 +953,59 @@ test('a stop owns its three-second deadline and cannot delay or replace cancella
     const iterator = client.streamWorkChat('hi', { model, requestMode: 'chat', signal: controller.signal })
     await iterator.next()
     controller.abort()
-    await assert.rejects(iterator.next(), (error: unknown) => (error as Error).name === 'AbortError')
+    let settled = false
+    const cancelled = assert.rejects(iterator.next(), (error: unknown) => (error as Error).name === 'AbortError').then(() => { settled = true })
+    await vi.advanceTimersByTimeAsync(0)
     assert.ok(stopSignal)
     assert.equal(stopSignal.aborted, false)
     await vi.advanceTimersByTimeAsync(2999)
     assert.equal(stopAborted, false)
+    assert.equal(settled, false, 'the generation must retain its lease until stop settles')
     await vi.advanceTimersByTimeAsync(1)
+    await cancelled
     assert.equal(stopAborted, true)
+    assert.equal(settled, true)
   } finally { vi.useRealTimers() }
+})
+
+test('an uncooperative stop transport cannot retain the generation beyond its deadline', async () => {
+  vi.useFakeTimers()
+  try {
+    const controller = new AbortController()
+    const client = new DoubaoClient({ session, requestForTests: async url => path(url) === PATHS.breakStream
+      ? new Promise<Response>(() => {})
+      : new Response(new ReadableStream<Uint8Array>({ start(stream) { stream.enqueue(new TextEncoder().encode(acceptedTurn)) } })) })
+    const iterator = client.streamWorkChat('hi', { model, requestMode: 'chat', signal: controller.signal })
+    await iterator.next()
+    controller.abort()
+    const cancelled = assert.rejects(iterator.next(), { name: 'AbortError' })
+    await vi.advanceTimersByTimeAsync(3000)
+    await cancelled
+    await assert.rejects(client.testModel(model), { code: 'GENERATION_UNCONFIRMED' })
+  } finally { vi.useRealTimers() }
+})
+
+test('model tests honor cancellation before any dispatch', async () => {
+  let requests = 0
+  const client = new DoubaoClient({ session, requestForTests: async () => { requests++; return new Response(end) } })
+  const controller = new AbortController()
+  controller.abort()
+  await assert.rejects(client.testModel(model, controller.signal), { name: 'AbortError' })
+  assert.equal(requests, 0)
+})
+
+test('a signed generation connection lost before response headers pauses future dispatch as unconfirmed', async () => {
+  let dispatched = 0
+  const bridgeTransport: BridgeTransport = {
+    available: async () => true,
+    ensure: async () => true,
+    json: async () => ({ status: 200, text: JSON.stringify({ code: 0, data: { user_id_str: 'bridge-user', name: 'Offline' } }) }),
+    stream: async function* (_url, _body, _port, _signal, _onResponse, _expectedUserId, onDispatch) { onDispatch?.(); dispatched++; throw new Error('socket lost after sending the request') },
+  }
+  const client = new DoubaoClient({ session, identity: { userId: 'bridge-user' }, bridgeTransport })
+  await assert.rejects(collect(client.streamWorkChat('hi', { model, requestMode: 'chat' })), { code: 'BRIDGE_TRANSPORT' })
+  await assert.rejects(client.testModel(model), { code: 'GENERATION_UNCONFIRMED' })
+  assert.equal(dispatched, 1)
 })
 
 test('an ACKed request timeout stops the server and preserves the timeout failure', async () => {
@@ -1040,7 +1085,8 @@ test('signed-page generations are stopped through the same bridge with an indepe
       stopped++
       return { status: 200, text: '{"code":0}' }
     },
-    stream: async function * (_url, _body, _port, signal) {
+    stream: async function * (_url, _body, _port, signal, _onResponse, _expectedUserId, onDispatch) {
+      onDispatch?.()
       yield acceptedTurn
       await pendingUntilAbort(signal)
     },

@@ -21,7 +21,7 @@ test('only explicit verify decisions classify a safety challenge, independently 
 
 test('known nested error wrappers support object and JSON string decisions and business-code aliases', () => {
   for (const key of ['error', 'error_detail', 'error_details']) {
-    for (const field of ['code', 'error_code']) {
+    for (const field of ['code', 'error_code', 'status_code']) {
       const payload = { code: 0, [key]: { [field]: '710022004', error_details: { extra: { decision: JSON.stringify(challenge) } } } }
       assert.equal(classifyDoubaoRisk(payload)?.code, 'RISK_CHALLENGE')
       assert.equal(classifyDoubaoRisk(payload)?.upstreamCode, 710022004)
@@ -47,7 +47,7 @@ test('a bare 710022004 or an unproven decision stays restricted without inventin
     assert.match(result.message, /具体原因尚未确认/)
     assert.doesNotMatch(result.message, /重新登录|重新导入|额度不足|账号限流/)
   }
-  for (const field of ['code', 'error_code']) assert.equal(classifyDoubaoRisk({ [field]: '710022004' })?.code, 'REQUEST_RESTRICTED')
+  for (const field of ['code', 'error_code', 'status_code']) assert.equal(classifyDoubaoRisk({ [field]: '710022004' })?.code, 'REQUEST_RESTRICTED')
   assert.equal(classifyDoubaoRisk(undefined, 710022004)?.code, 'REQUEST_RESTRICTED')
 })
 

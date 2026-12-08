@@ -53,6 +53,7 @@ pnpm bench
 ```sh
 pnpm exec playwright install chrome
 pnpm test:ui
+pnpm test:bridge                    # 真实离线 Chrome/CDP：HttpOnly 凭据固定与切号阻断
 ```
 
 更新正式文档截图时运行：
@@ -65,6 +66,8 @@ pnpm screenshots:market    # 市场展示图、账号池、签到结果及暗色
 截图来自当前 `client.js` 和演示账号。截图脚本等待打开设置后的自动检查完成，再实际操作账号池、模型筛选与测试，以及一键签到；演示签到每账号领取 20 积分，不会访问真实上游。更新后逐张检查内容与可读性，核对中英文 README 引用及 `screenshots.json` 中的四张市场展示图；文本隐私扫描不会识别图片中的真实账号或登录凭据。
 
 离线测试和模拟 UI 检查不能代替真实账号、所有模型或所有平台的兼容性验证。更详细的协议与隔离说明见[实现说明](IMPLEMENTATION.md)。
+
+最近一轮的修复证据与验证边界见[2026-12-07 工程打磨记录](AUDIT-2026-12-07.md)。
 
 ## 本地打包
 

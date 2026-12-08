@@ -5,7 +5,7 @@ import{tmpdir}from'node:os'
 import{join}from'node:path'
 import{DockStore}from'../src/store.js'
 import{validateModels,validateSession}from'../src/validation.js'
-import type{ActivityMetadata}from'../src/types.js'
+import type{ActivityMetadata,DockState}from'../src/types.js'
 function scratch(t:TestContext){const dir=mkdtempSync(join(tmpdir(),'doubao-store-test-'));t.onTestFinished(()=>rmSync(dir,{recursive:true,force:true}));return dir}
 const session={cookie:'sessionid=test-only-not-a-real-session; sid_tt=test',userAgent:'Test Browser/1',query:{aid:'test',device_id:'test-device'},capturedAt:'2026-11-28T10:00:00Z'}
 const model={id:'work-5',name:'工作模型',modelItemKey:'5',mode:'work',source:'manual',enabled:true,contextWindow:128000,maxTokens:8192,images:false,reasoning:true,tools:true,thinking:'auto'}
@@ -37,6 +37,20 @@ test('a rejected mutation leaves disk and memory untouched',t=>{
  const store=new DockStore(scratch(t));store.saveSession(session,{},'账号','manual');const before=readFileSync(store.file,'utf8')
  assert.throws(()=>store.mutate(d=>{d.accounts=[];throw Error('rollback')}))
  assert.equal(readFileSync(store.file,'utf8'),before);assert.equal(store.snapshot().accounts.length,1)
+})
+test('committed state is isolated from retained mutation drafts, return values and caller-owned objects',t=>{
+ const directory=scratch(t),store=new DockStore(directory)
+ const{id}=store.saveSession(session,{userId:'mutation-isolation'},'原账号','manual')
+ const quota={available:42,windows:[{name:'测试积分',remaining:42}],updatedAt:'2026-12-07T00:00:00.000Z'}
+ let retained:DockState|undefined
+ const returned=store.mutate(draft=>{retained=draft;draft.quota[id]=quota;return draft.accounts[0]})
+ const committed=store.snapshot(),disk=readFileSync(store.file,'utf8')
+ retained!.accounts.length=0
+ returned.label='绕过持久化的改名'
+ quota.available=0;quota.windows[0].remaining=0
+ assert.deepEqual(store.snapshot(),committed)
+ assert.equal(readFileSync(store.file,'utf8'),disk)
+ assert.deepEqual(new DockStore(directory).snapshot(),committed)
 })
 test('invalid or future-version config is never silently overwritten',t=>{
  const dir=scratch(t),file=join(dir,'state.json');writeFileSync(file,'{"version":999}')
@@ -445,4 +459,26 @@ test('unsupported activity identities and malformed metadata cannot corrupt stor
  assert.equal(store.snapshot().activities.length,4)
  for(const activity of store.snapshot().activities)assert.deepEqual(Object.keys(activity).sort(),['id','time','action','status'].sort())
  assert.deepEqual(new DockStore(store.directory).snapshot().activities,store.snapshot().activities)
+})
+
+test.for((['login','import'] as const).flatMap(entry=>(['CHECKIN_UNCONFIRMED','CHECKIN_REWARD_FAILED','TIMEOUT'] as const).map(code=>({entry,code}))))('same-user $entry keeps $code claim facts and retry budget across credential renewal',({entry,code},t)=>{
+ const dir=scratch(t),store=new DockStore(dir),{id}=store.saveSession(session,{userId:'stable-claim-user'},'Existing','browser')
+ const claim={date:'2026-12-07',checkedAt:'2026-12-07T01:00:00.000Z',status:'error' as const,code,attempts:3}
+ store.mutate(d=>{d.autoCheckin=true;d.checkins[id]=claim;d.checkinChecks[id]={date:claim.date,checkedAt:claim.checkedAt,status:'pending'}})
+ const renewed={...session,cookie:'sessionid=renewed-claim-session'}
+ if(entry==='login')assert.equal(store.saveSession(renewed,{userId:'stable-claim-user'},undefined,'browser').id,id)
+ else assert.equal(store.importAccounts([{label:'Imported',session:renewed,identity:{userId:'stable-claim-user'}}]).updated,1)
+ assert.deepEqual(store.snapshot().checkins[id],claim)
+ assert.deepEqual(new DockStore(dir).snapshot().checkins[id],claim)
+ assert.equal(store.snapshot().checkinChecks[id],undefined,'credential-bound observations still need refreshing')
+ assert.equal(store.snapshot().autoCheckin,true)
+})
+
+test.for(['login','import'] as const)('same-user %s clears only a pre-submit credential failure so login recovery stays usable',(entry,t)=>{
+ const store=new DockStore(scratch(t)),{id}=store.saveSession(session,{userId:'pre-submit-user'},'Existing','browser')
+ store.mutate(d=>{d.checkins[id]={date:'2026-12-07',checkedAt:'2026-12-07T01:00:00.000Z',status:'error',code:'SESSION_EXPIRED',attempts:1}})
+ const renewed={...session,cookie:'sessionid=recovered-credential-session'}
+ if(entry==='login')store.saveSession(renewed,{userId:'pre-submit-user'},undefined,'browser')
+ else store.importAccounts([{label:'Imported',session:renewed,identity:{userId:'pre-submit-user'}}])
+ assert.equal(store.snapshot().checkins[id],undefined)
 })

@@ -32,6 +32,15 @@ test('release preparation synchronizes every public version reference without re
   assert.doesNotThrow(() => versionEdits(root, '99.0.0'))
   assert.equal(readFileSync(join(root, 'market-index.json'), 'utf8'), 'previous published index\n')
   assert.match(readFileSync(join(root, 'README.md'), 'utf8'), /dsh-doubao-dock-99\.0\.0\.tgz/)
+  assert.match(readFileSync(join(root, 'README.en.md'), 'utf8'), /dsh-doubao-dock-99\.0\.0\.tgz/)
+})
+
+test.for(['README.md', 'README.en.md'])('stale %s installation archive aborts release preparation before any files change', (name, t) => {
+  const { root } = fixture(t), path = join(root, name)
+  writeFileSync(path, readFileSync(path, 'utf8').replace(/dsh-doubao-dock-[0-9A-Za-z.+-]+\.tgz/g, 'dsh-doubao-dock-0.0.0.tgz'))
+  const before = contents(root)
+  assert.throws(() => prepareRelease('99.0.0', { root }), /installation archive version differs/)
+  assert.deepEqual(contents(root), before)
 })
 
 test('invalid, equal, downgraded and build-only changes leave all release files untouched', t => {

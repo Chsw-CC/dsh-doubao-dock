@@ -412,3 +412,31 @@ test('persisted production automation waits for login completion and then runs w
   await f.service.dispose(); await vi.advanceTimersByTimeAsync(24 * 3_600_000)
   assert.equal(f.calls.length, 1, 'disposal removes the automatic timer')
 })
+
+test.for(['CHECKIN_UPSTREAM_ERROR','RATE_LIMITED','TIMEOUT','BRIDGE_TRANSPORT'] as const)('an error after forwarding a claim retains manual review instead of retrying automatically: %s',async(code,t)=>{
+ const f=fixture(t,1,{perform:async input=>{input.onClaimSubmitted!();throw new AuthError('offline failure',code,502)}})
+ await f.service.dispatch('POST','/checkin/settings',{enabled:true});await f.service.runAutoCheckin()
+ const claim=f.store.snapshot().checkins[f.accounts[0].id]
+ assert.equal(claim.code,'CHECKIN_UNCONFIRMED');assert.equal(claim.attempts,1)
+ assert.equal(new DockStore(f.directory).snapshot().checkins[f.accounts[0].id].code,'CHECKIN_UNCONFIRMED')
+ vi.setSystemTime(Date.now()+4*60*60*1000);await f.service.runAutoCheckin()
+ assert.equal(f.calls.length,1,'a normal upstream error cannot erase the submitted-claim review barrier')
+})
+
+test('an upstream failure before forwarding remains eligible for a bounded automatic retry',async t=>{
+ const f=fixture(t,1,{perform:async()=>{throw new AuthError('offline failure','CHECKIN_UPSTREAM_ERROR',502)}})
+ await f.service.dispatch('POST','/checkin/settings',{enabled:true});await f.service.runAutoCheckin()
+ assert.equal(f.store.snapshot().checkins[f.accounts[0].id].code,'CHECKIN_UPSTREAM_ERROR')
+ vi.setSystemTime(Date.now()+60*60*1000);await f.service.runAutoCheckin()
+ assert.equal(f.calls.length,2);assert.equal(f.store.snapshot().checkins[f.accounts[0].id].attempts,2)
+})
+
+test.for(['CHECKIN_UNCONFIRMED','CHECKIN_REWARD_FAILED'] as const)('a manual status-query failure cannot downgrade an existing %s barrier',async(code,t)=>{
+ const f=fixture(t,1,{perform:async()=>{throw new AuthError('offline query failed','CHECKIN_UPSTREAM_ERROR',502)}})
+ f.store.mutate(d=>{d.checkins[f.accounts[0].id]={date:checkinDate(),checkedAt:new Date().toISOString(),status:'error',code,attempts:2}})
+ await assert.rejects(f.service.dispatch('POST','/checkin',{id:f.accounts[0].id}),(error:{code?:string})=>error.code===code)
+ assert.equal(f.store.snapshot().checkins[f.accounts[0].id].code,code)
+ assert.equal(f.store.snapshot().checkins[f.accounts[0].id].attempts,3)
+ await f.service.dispatch('POST','/checkin/settings',{enabled:true});await f.service.runAutoCheckin()
+ assert.equal(f.calls.length,1)
+})

@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import { createContext, runInContext } from 'node:vm'
+import { randomUUID } from 'node:crypto'
 import { afterEach, test, vi } from 'vitest'
-import { bridgeJson, bridgeStream, liveBridge, type BridgeJsonProtocol, type BridgeResponseMetadata } from '../src/doubao/bridge.js'
+import { BRIDGE_STREAM_BUFFER_MAX_BYTES, BRIDGE_STREAM_HIGH_WATER_BYTES, bridgeJson, bridgeStream, liveBridge, type BridgeJsonProtocol, type BridgeResponseMetadata } from '../src/doubao/bridge.js'
+import { DoubaoClient, WorkTimeoutError } from '../src/doubao/client.js'
+import { PATHS } from '../src/doubao/protocol.js'
+import type { ModelConfig } from '../src/types.js'
+import { createDoubaoAdapter, type HostChunk } from '../src/adapter.js'
+import { getAccountScheduler, resetAccountScheduler } from '../src/doubao/request-scheduler.js'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -16,7 +22,17 @@ function fixture(pageFetch: typeof fetch, autoOpen = true) {
   const sockets: Socket[] = []
   const commands: Array<{ method: string; params?: Record<string, unknown> }> = []
   const created = deferred<void>()
-  const context = createContext({ window: {}, fetch: pageFetch, AbortController, TextDecoder, setTimeout, clearTimeout })
+  let interception = false, requestSequence = 0, failRuntimeEnable = false
+  const pending = new Map<string, { url: string; init?: RequestInit; resolve: (response: Response) => void; reject: (error: Error) => void }>()
+  const networkFetch: typeof fetch = async (url, init) => {
+    if (!interception) return pageFetch(url, init)
+    const requestId = String(++requestSequence)
+    return new Promise<Response>((resolve, reject) => {
+      pending.set(requestId, { url: String(url), init, resolve, reject })
+      sockets.at(-1)!.emit({ method: 'Fetch.requestPaused', params: { requestId, request: { url: String(url), method: init?.method ?? 'GET', headers: { ...Object.fromEntries(new Headers(init?.headers)), Cookie: 'sessionid=offline-lease-account' } } } })
+    })
+  }
+  const context = createContext({ window: { location: new URL('doubao://doubao-chat') }, URL, fetch: networkFetch, AbortController, TextDecoder, TextEncoder, setTimeout, clearTimeout })
   class Socket extends EventTarget {
     closed = false
     constructor(_url: string) {
@@ -31,7 +47,21 @@ function fixture(pageFetch: typeof fetch, autoOpen = true) {
       const request = JSON.parse(raw)
       commands.push(request)
       const reply = (result: unknown) => this.emit({ id: request.id, result })
-      if (request.method === 'Runtime.addBinding') {
+      if (request.method === 'Fetch.enable') { interception = true; queueMicrotask(() => reply({})) }
+      else if (request.method === 'Fetch.disable') { interception = false; queueMicrotask(() => reply({})) }
+      else if (request.method === 'Runtime.enable' && failRuntimeEnable) queueMicrotask(() => this.emit({ id: request.id, error: { message: 'fixture Runtime.enable failure' } }))
+      else if (request.method === 'Fetch.continueRequest' || request.method === 'Fetch.failRequest') {
+        const paused = pending.get(request.params.requestId)
+        pending.delete(request.params.requestId)
+        if (paused) {
+          if (request.method === 'Fetch.failRequest') paused.reject(new Error('request blocked'))
+          else {
+            const headers = request.params.headers ? Object.fromEntries(request.params.headers.map((header: { name: string; value: string }) => [header.name, header.value])) : Object.fromEntries(new Headers(paused.init?.headers))
+            void Promise.resolve(pageFetch(paused.url, { ...paused.init, headers })).then(paused.resolve, paused.reject)
+          }
+        }
+        queueMicrotask(() => reply({}))
+      } else if (request.method === 'Runtime.addBinding') {
         context.window[request.params.name] = (payload: string) => this.emit({ method: 'Runtime.bindingCalled', params: { name: request.params.name, payload } })
         queueMicrotask(() => reply({}))
       } else if (request.method === 'Runtime.evaluate') {
@@ -43,7 +73,9 @@ function fixture(pageFetch: typeof fetch, autoOpen = true) {
   }
   vi.stubGlobal('WebSocket', Socket)
   vi.stubGlobal('fetch', async () => Response.json([{ type: 'page', url: 'doubao://doubao-chat', webSocketDebuggerUrl: 'ws://fixture/chat' }]))
-  return { sockets, commands, created, pageWindow: context.window }
+  // Location is native page state, not request-owned bridge state.
+  Object.defineProperty(context.window, 'location', { enumerable: false })
+  return { sockets, commands, created, pageWindow: context.window, failRuntimeEnable: () => { failRuntimeEnable = true } }
 }
 
 const request = (kind: 'stream' | 'json', signal: AbortSignal) => kind === 'stream'
@@ -153,6 +185,331 @@ test('a response without a body completes with its metadata and releases page st
   assert.deepEqual(chunks, [])
   assert.equal(f.sockets[0]?.closed, true)
   assert.deepEqual(Object.keys(f.pageWindow), [])
+})
+
+test('incoming chunks wake a waiting consumer immediately without a polling timer', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  let iterator: AsyncIterator<string> | undefined
+  let output: ReadableStreamDefaultController<Uint8Array> | undefined
+  try {
+    const ready = deferred<ReadableStreamDefaultController<Uint8Array>>()
+    fixture(async () => new Response(new ReadableStream<Uint8Array>({ start(controller) { ready.resolve(controller) } })))
+    iterator = bridgeStream({ url: 'https://www.doubao.com/request', body: '{}' })[Symbol.asyncIterator]()
+    const first = iterator.next()
+    output = await ready.promise
+    await new Promise<void>(resolve => setImmediate(resolve))
+    let received = false
+    const observed = first.then(value => { received = true; return value })
+    output.enqueue(new TextEncoder().encode('first chunk'))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(received, true, 'a streamed body chunk must not wait for the next 250 ms poll')
+    assert.equal((await observed).value, 'first chunk')
+    output.close()
+    assert.equal((await iterator.next()).done, true)
+  } finally {
+    try { output?.close() } catch { /* Already closed on success. */ }
+    await iterator?.return?.()
+    vi.useRealTimers()
+  }
+})
+
+test('cancellation discards buffered chunks before a suspended consumer resumes', async () => {
+  const ready = deferred<ReadableStreamDefaultController<Uint8Array>>()
+  fixture(async () => new Response(new ReadableStream<Uint8Array>({ start(controller) { ready.resolve(controller) } })))
+  const controller = new AbortController()
+  const iterator = bridgeStream({ url: 'https://www.doubao.com/request', body: '{}', signal: controller.signal })[Symbol.asyncIterator]()
+  try {
+    const first = iterator.next()
+    const output = await ready.promise
+    output.enqueue(new TextEncoder().encode('first'))
+    assert.equal((await first).value, 'first')
+    output.enqueue(new TextEncoder().encode('buffered'))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    controller.abort()
+    await assert.rejects(iterator.next(), { name: 'AbortError' })
+  } finally { await iterator.return?.() }
+})
+
+test.each([{ delay: 16_000, callerOwned: false }, { delay: 40_000, callerOwned: true }])('a page JSON request completes after $delay ms within its intended business deadline', async ({ delay, callerOwned }) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const started = deferred<void>()
+    fixture(async () => {
+      started.resolve()
+      await new Promise(resolve => setTimeout(resolve, delay))
+      return Response.json({ code: 0 })
+    })
+    const pending = bridgeJson({ url: 'https://www.doubao.com/request', signal: callerOwned ? new AbortController().signal : undefined })
+    void pending.catch(() => {})
+    await started.promise
+    await vi.advanceTimersByTimeAsync(delay)
+    assert.deepEqual(await pending, { status: 200, text: '{"code":0}' })
+  } finally { vi.useRealTimers() }
+})
+
+test('the client owns a slow generation deadline beyond both old 180-second and 200-second bridge limits', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const started = deferred<void>()
+    let pageSignal: AbortSignal | undefined
+    fixture(async (url, init) => {
+      if (new URL(String(url)).pathname === PATHS.identity) return Response.json({ code: 0, data: { user_id_str: 'offline-user', name: 'Offline' } })
+      pageSignal = init!.signal!
+      return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+        started.resolve()
+        pageSignal!.addEventListener('abort', () => controller.error(pageSignal!.reason), { once: true })
+      } }))
+    })
+    const model: ModelConfig = { id: 'slow', modelItemKey: 'slow', name: 'Slow', enabled: true, mode: 'work', source: 'manual', contextWindow: 128000, maxTokens: 8192, images: false, reasoning: false, tools: false, thinking: 'disabled' }
+    const client = new DoubaoClient({ session: { cookie: 'sessionid=offline', userAgent: 'Offline', query: { aid: 'app', device_id: 'device' }, capturedAt: '2026-12-07' }, identity: { userId: 'offline-user' } })
+    let settled = false
+    const completed = (async () => { for await (const _event of client.streamWorkChat('slow', { model, requestMode: 'chat' })) { /* Drain. */ } })()
+    void completed.then(() => { settled = true }, () => { settled = true })
+    const failed = assert.rejects(completed, error => error instanceof WorkTimeoutError && error.phase === 'first-response')
+    void failed.catch(() => {})
+    await started.promise
+    await vi.advanceTimersByTimeAsync(200_001)
+    assert.equal(settled, false)
+    assert.equal(pageSignal?.aborted, false)
+    await vi.advanceTimersByTimeAsync(99_999)
+    await failed
+    assert.equal(pageSignal?.aborted, true)
+  } finally { vi.useRealTimers() }
+})
+
+test.each([
+  { limit: 'UTF-8 byte', text: '界'.repeat(2731), maxPulls: Math.ceil(BRIDGE_STREAM_HIGH_WATER_BYTES / (2731 * 3)) + 1 },
+  { limit: 'chunk count', text: 'x', maxPulls: 64 },
+])('a paused consumer applies $limit backpressure, resumes, and cancels without waiting for more consumption', async ({ text, maxPulls }) => {
+  let pulls = 0, cancelled = false
+  const f = fixture(async () => new Response(new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (pulls++ >= 4096) { controller.close(); return }
+      controller.enqueue(new TextEncoder().encode(text))
+    },
+    cancel() { cancelled = true },
+  }, { highWaterMark: 0 })))
+  const controller = new AbortController()
+  const iterator = bridgeStream({ url: 'https://www.doubao.com/request', body: '{}', signal: controller.signal })[Symbol.asyncIterator]()
+  try {
+    assert.ok((await iterator.next()).value)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.ok(pulls <= maxPulls, 'renderer reads stop at the credit window')
+    assert.equal(cancelled, false, 'a slow consumer is not an error')
+    assert.equal(f.sockets[0].closed, false)
+    assert.ok((await iterator.next()).value)
+    controller.abort()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(cancelled, true, 'cancellation must wake the blocked renderer immediately')
+    assert.equal(f.sockets[0].closed, false, 'the iterator closes its connection when cleanup settles')
+    await assert.rejects(iterator.next(), { name: 'AbortError' })
+    assert.equal(f.sockets[0].closed, true)
+    assert.deepEqual(Object.keys(f.pageWindow), [])
+  } finally { controller.abort(); await iterator.return?.() }
+})
+
+test.each((['direct', 'transport'] as const).flatMap(source => (['first', 'next'] as const).flatMap(phase => (['return', 'throw'] as const).map(method => ({ source, phase, method })))))('$source stream $method cancels a pending $phase read and waits for cleanup', async ({ source, phase, method }) => {
+  const ready = deferred<ReadableStreamDefaultController<Uint8Array>>()
+  let cancelled = false
+  const f = fixture(async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) { ready.resolve(controller) },
+    cancel() { cancelled = true },
+  })))
+  const controller = new AbortController()
+  const iterator = (source === 'direct'
+    ? bridgeStream({ url: 'https://www.doubao.com/request', body: '{}', signal: controller.signal })
+    : liveBridge.stream('https://www.doubao.com/request', '{}', 9222, controller.signal))[Symbol.asyncIterator]()
+  let pending = iterator.next()
+  let ended: Promise<IteratorResult<string>> | undefined
+  try {
+    const output = await ready.promise
+    if (phase === 'next') {
+      output.enqueue(new TextEncoder().encode('first'))
+      assert.equal((await pending).value, 'first')
+      pending = iterator.next()
+    }
+    const error = new Error('consumer stopped the stream')
+    const rejected = assert.rejects(pending, method === 'return' ? { name: 'AbortError' } : error)
+    ended = method === 'return' ? iterator.return!() : iterator.throw!(error)
+    const completed = method === 'return' ? ended : assert.rejects(ended, error)
+    void completed.catch(() => {})
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(cancelled, true, 'iterator cancellation must interrupt its pending read')
+    await rejected
+    await completed
+    assert.equal(f.sockets[0].closed, true)
+    assert.deepEqual(Object.keys(f.pageWindow), [])
+  } finally {
+    controller.abort()
+    await pending.catch(() => {})
+    await ended?.catch(() => {})
+    await iterator.return?.()
+  }
+})
+
+test('an independent stream deadline discards buffered output and cleans up while its consumer is paused', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const ready = deferred<ReadableStreamDefaultController<Uint8Array>>()
+  let cancelled = false
+  const f = fixture(async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) { ready.resolve(controller) },
+    cancel() { cancelled = true },
+  })))
+  const iterator = bridgeStream({ url: 'https://www.doubao.com/request', body: '{}' })[Symbol.asyncIterator]()
+  try {
+    const first = iterator.next()
+    const output = await ready.promise
+    output.enqueue(new TextEncoder().encode('first'))
+    assert.equal((await first).value, 'first')
+    output.enqueue(new TextEncoder().encode('buffered'))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    await vi.advanceTimersByTimeAsync(300_000)
+    assert.equal(cancelled, true)
+    assert.equal(f.sockets[0].closed, true)
+    assert.deepEqual(Object.keys(f.pageWindow), [])
+    await assert.rejects(iterator.next(), { code: 'BRIDGE_TIMEOUT' })
+  } finally { await iterator.return?.(); vi.useRealTimers() }
+})
+
+test('the queue accepts its exact byte limit and releases capacity as chunks are consumed', async () => {
+  const ready = deferred<ReadableStreamDefaultController<Uint8Array>>()
+  let signal: AbortSignal | undefined
+  const f = fixture(async (_url, init) => {
+    signal = init!.signal!
+    return new Response(new ReadableStream<Uint8Array>({ start(controller) { ready.resolve(controller) } }))
+  })
+  const iterator = bridgeStream({ url: 'https://www.doubao.com/request', body: '{}' })[Symbol.asyncIterator]()
+  try {
+    const first = iterator.next(), output = await ready.promise
+    output.enqueue(new Uint8Array([65]))
+    assert.equal((await first).value, 'A')
+    const binding = Object.keys(f.pageWindow).find(key => key.startsWith('__dshDoubaoDockPush_'))!
+    const exact = '界'.repeat(Math.floor(BRIDGE_STREAM_BUFFER_MAX_BYTES / 3)) + 'x'.repeat(BRIDGE_STREAM_BUFFER_MAX_BYTES % 3)
+    for (let repeat = 0; repeat < 2; repeat++) {
+      // Exercise Node's independent safety bound against a producer bypassing page credit.
+      f.pageWindow[binding](JSON.stringify({ t: 'c', n: repeat + 2, d: exact }))
+      await new Promise<void>(resolve => setImmediate(resolve))
+      assert.equal(signal?.aborted, false)
+      assert.equal(Buffer.byteLength((await iterator.next()).value ?? ''), BRIDGE_STREAM_BUFFER_MAX_BYTES)
+    }
+    output.close()
+    assert.equal((await iterator.next()).done, true)
+  } finally { await iterator.return?.() }
+})
+
+test('overflow cleans the bridge before releasing the lease and blocks another unconfirmed generation', async () => {
+  const flood = deferred<void>()
+  let first = true, pulls = 0, cancelled = false, chats = 0
+  const encode = (text: string) => new TextEncoder().encode(text)
+  const text = 'event: CHUNK_DELTA\ndata: {"text":"answer"}\n\n'
+  const f = fixture(async url => {
+    if (new URL(String(url)).pathname === PATHS.identity) return Response.json({ data: { user_id_str: 'offline-user', name: 'Offline' } })
+    assert.equal(new URL(String(url)).pathname, PATHS.chat)
+    chats++
+    if (chats === 2) {
+      assert.equal(cancelled, true)
+      assert.ok(f.sockets.slice(0, -1).every(socket => socket.closed), 'the next request must follow complete previous bridge cleanup')
+      return new Response(text + 'event: SSE_REPLY_END\ndata: {"end_type":3}\n\n')
+    }
+    return new Response(new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (first) { first = false; controller.enqueue(encode(text)); return }
+        await flood.promise
+        if (pulls++ > 4096) { controller.close(); return }
+        controller.enqueue(encode(':' + 'x'.repeat(8192) + '\n\n'))
+      },
+      cancel() { cancelled = true },
+    }, { highWaterMark: 0 }))
+  })
+  const model: ModelConfig = { id: 'overflow', modelItemKey: 'overflow', name: 'Overflow', enabled: true, mode: 'work', source: 'manual', contextWindow: 128000, maxTokens: 8192, images: false, reasoning: false, tools: false, thinking: 'disabled' }
+  const account = { id: randomUUID(), label: 'Offline', source: 'manual' as const, createdAt: '2026-12-07', identity: { userId: 'offline-user' }, session: { cookie: 'sessionid=offline', userAgent: 'Offline', query: { aid: 'app', device_id: 'device' }, capturedAt: '2026-12-07' } }
+  const adapter = createDoubaoAdapter({ getAccount: () => account, getModels: () => [model], createClient: account => new DoubaoClient({ session: account.session, identity: account.identity }) })
+  const iterator = adapter.stream({ model: model.id, messages: [{ role: 'user', content: 'first' }] })[Symbol.asyncIterator]()
+  const next = (async () => { const chunks: HostChunk[] = []; for await (const chunk of adapter.stream({ model: model.id, messages: [{ role: 'user', content: 'second' }] })) chunks.push(chunk); return chunks })
+  let queued: Promise<HostChunk[]> | undefined
+  try {
+    for (;;) {
+      const item = await iterator.next()
+      assert.equal(item.done, false, 'the initial generation must reach actual model output')
+      if (item.value?.type === 'text-delta') break
+    }
+    queued = next()
+    assert.equal(chats, 1)
+    const binding = Object.keys(f.pageWindow).find(key => key.startsWith('__dshDoubaoDockPush_'))!
+    f.pageWindow[binding](JSON.stringify({ t: 'c', n: 2, d: 'x'.repeat(BRIDGE_STREAM_BUFFER_MAX_BYTES + 1) }))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(cancelled, true)
+    assert.equal(chats, 1, 'the suspended first generation still owns its account lease')
+    let finish: HostChunk | undefined
+    for (;;) { const item = await iterator.next(); if (item.done) break; if (item.value.type === 'finish') finish = item.value }
+    assert.equal(finish?.type === 'finish' ? finish.reason.failure?.code : undefined, 'BRIDGE_BUFFER_OVERFLOW')
+    const chunks = await queued
+    assert.equal(chats, 1, 'an interrupted generation without a stop target remains unconfirmed')
+    assert.equal(chunks.at(-1)?.type === 'finish' ? (chunks.at(-1) as Extract<HostChunk, { type: 'finish' }>).reason.failure?.code : undefined, 'GENERATION_UNCONFIRMED')
+  } finally { flood.resolve(); await iterator.return?.(undefined); await queued; resetAccountScheduler(account.id) }
+})
+
+test('CDP preparation failure before the business fetch leaves no generation barrier', async () => {
+  let businessRequests = 0
+  const f = fixture(async url => {
+    if (new URL(String(url)).pathname === PATHS.identity) return Response.json({ data: { user_id_str: 'dispatch-user', name: 'Offline' } })
+    businessRequests++
+    return Response.json({ code: 0 })
+  })
+  f.failRuntimeEnable()
+  const accountId = randomUUID(), settled: string[] = []
+  let admissions = 0
+  const client = new DoubaoClient({
+    session: { cookie: 'sessionid=offline', userAgent: 'Offline', query: { aid: 'app', device_id: 'device' }, capturedAt: '2026-12-07' },
+    identity: { userId: 'dispatch-user' }, accountId,
+    generationLifecycle: { beforeDispatch: () => { admissions++; return 'operation' }, settled: (_id, outcome) => settled.push(outcome) },
+  })
+  const model: ModelConfig = { id: 'dispatch', modelItemKey: 'dispatch', name: 'Dispatch', enabled: true, mode: 'work', source: 'manual', contextWindow: 128000, maxTokens: 8192, images: false, reasoning: false, tools: false, thinking: 'disabled' }
+  try {
+    await assert.rejects(async () => { for await (const _event of client.streamWorkChat('hello', { model, requestMode: 'chat' })) { /* Drain. */ } }, { code: 'BRIDGE_TRANSPORT' })
+    assert.equal(admissions, 0)
+    assert.equal(businessRequests, 0)
+    assert.deepEqual(settled, [])
+    assert.doesNotThrow(() => getAccountScheduler(accountId).assertAvailable())
+  } finally { resetAccountScheduler(accountId) }
+})
+
+test('generation intent is persisted after bridge setup and before the business fetch is released', async () => {
+  const order: string[] = []
+  const f = fixture(async url => {
+    const pathname = new URL(String(url)).pathname
+    if (pathname === PATHS.identity) return Response.json({ data: { user_id_str: 'dispatch-user', name: 'Offline' } })
+    assert.equal(pathname, PATHS.chat)
+    order.push('business-request')
+    return new Response(['event: STREAM_CHUNK', 'data: {"text":"done"}', '', 'event: SSE_REPLY_END', 'data: {"end_type":3}', '', ''].join('\n'), { headers: { 'content-type': 'text/event-stream' } })
+  })
+  const accountId = randomUUID(), outcomes: string[] = []
+  const client = new DoubaoClient({
+    session: { cookie: 'sessionid=offline', userAgent: 'Offline', query: { aid: 'app', device_id: 'device' }, capturedAt: '2026-12-07' },
+    identity: { userId: 'dispatch-user' }, accountId,
+    generationLifecycle: { beforeDispatch: () => { order.push('intent'); return 'operation' }, settled: (_id, outcome) => { outcomes.push(outcome); order.push('settled') } },
+  })
+  const model: ModelConfig = { id: 'dispatch', modelItemKey: 'dispatch', name: 'Dispatch', enabled: true, mode: 'work', source: 'manual', contextWindow: 128000, maxTokens: 8192, images: false, reasoning: false, tools: false, thinking: 'disabled' }
+  try {
+    for await (const _event of client.streamWorkChat('hello', { model, requestMode: 'chat' })) { /* Drain. */ }
+    assert.deepEqual(order, ['intent', 'business-request', 'settled'])
+    assert.deepEqual(outcomes, ['completed'])
+  } finally { resetAccountScheduler(accountId) }
+})
+
+test('an independent bridge JSON deadline retains its typed timeout diagnostic', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const started = deferred<void>()
+    fixture(async () => {
+      started.resolve()
+      return new Response(new ReadableStream<Uint8Array>())
+    })
+    const failed = assert.rejects(bridgeJson({ url: 'https://www.doubao.com/request' }), { code: 'BRIDGE_TIMEOUT' })
+    await started.promise
+    await vi.advanceTimersByTimeAsync(30_000)
+    await failed
+  } finally { vi.useRealTimers() }
 })
 
 test.each(['stream', 'json'] as const)('%s cancelled during target discovery never opens a connection or sends a request', async kind => {

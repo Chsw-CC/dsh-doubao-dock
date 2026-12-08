@@ -264,7 +264,7 @@ function pageHarness(reply, initial, renderEntry, options = {}) {
     setInterval: (fn, ms) => { const id = ++timerId; timers.set(id, { fn, ms }); return id },
     clearInterval: (id) => timers.delete(id),
   })
-  function render() { cursor = 0; tree = renderEntry ? renderEntry(exported.__test) : exported.__test.SettingsPage(); while (effects.length) effects.shift()() }
+  function render() { cursor = 0; tree = renderEntry ? renderEntry(exported.__test) : exported.__test.SettingsPage(); options.beforeEffects?.({ timers, requests, tree }); while (effects.length) effects.shift()() }
   const flush = async () => { for (let i = 0; i < 48; i++) await Promise.resolve() }
   function walk(node, predicate) {
     if (!node || typeof node !== 'object') return undefined
@@ -1044,6 +1044,62 @@ test('account export is guarded while pending and a later server failure creates
   assert.match(app.text, /插件接口尚未加载|账号不存在或已移除/)
 })
 
+test('an oversized all-account backup exposes a usable single-account recovery download', async () => {
+  const environment = accountDownloadEnvironment(), state = loggedInModels([])
+  state.accounts.push({ id: 'b', label: '备用账号' })
+  const app = modelPageHarness(state, (path, options) => {
+    assert.equal(path, '/accounts/export')
+    const body = JSON.parse(options.body)
+    if (!body.id) return Response.json({ ok: false, code: 'BACKUP_TOO_LARGE', error: '账号备份超过 2 MiB 上限，请逐个导出账号。' }, { status: 413 })
+    assert.equal(body.id, 'b')
+    return { ok: true, backup: accountBackupFixture() }
+  }, environment.options)
+  onTestFinished(() => app.unmount()); await app.flush()
+  await app.button('导出全部').props.onClick(); await app.flush()
+  const selector = app.find(node => node.props?.['aria-label'] === '选择导出账号')
+  assert.ok(selector, 'the backup error must offer an actionable recovery path')
+  selector.props.onChange({ target: { value: 'b' } }); await app.flush()
+  await app.button('导出所选账号').props.onClick(); await flushAccountDownloads(app, environment)
+  assert.equal(environment.blobs.length, 1)
+  assert.deepEqual(JSON.parse(app.requests.filter(call => call.path === '/accounts/export').at(-1).options.body), { id: 'b' })
+  assert.doesNotMatch(app.text, /fixture-backup-secret|sessionid=/)
+})
+
+test('single-signer deployments disable unsupported automatic account switching and explain the required desktop account', async () => {
+  const state = { ...loggedInModels([]), accountSwitchSupported: false }
+  const app = modelPageHarness(state)
+  onTestFinished(() => app.unmount()); await app.flush()
+  const control = app.find(node => node.props?.['aria-label'] === '账号自动切换')
+  assert.equal(control.props.disabled, true)
+  await control.props.onClick(); await app.flush()
+  assert.equal(app.requests.filter(call => call.path === '/accounts/auto-switch').length, 0)
+  assert.match(app.text, /官方客户端.*同一账号|官方客户端.*登录.*账号/)
+  assert.ok(app.find(node => node.type === 'h2' && app.textOf(node) === '账号库'))
+  assert.match(app.text, /当前连接所选账号：主账号/)
+  assert.equal(app.find(node => node.type === 'h2' && app.textOf(node) === '账号池'), undefined)
+})
+
+test('a model-test batch keeps its original account when another view changes the current selection', async () => {
+  const state = loggedInModels([{ ...model, id: 'first', name: '第一项' }, { ...model, id: 'second', name: '第二项' }])
+  state.accounts.push({ id: 'b', label: '备用账号' })
+  state.accountVersions = { a: 'pinned-session-version', b: 'other-session-version' }
+  let finishFirst
+  const calls = []
+  const app = modelPageHarness(state, async (path, options) => {
+    assert.equal(path, '/models/test')
+    const body = JSON.parse(options.body); calls.push(body)
+    if (calls.length === 1) await new Promise(resolve => { finishFirst = resolve })
+    return { ok: true, latencyMs: 1, accountId: body.accountId }
+  })
+  onTestFinished(() => app.unmount()); await app.flush(); await app.clickTab('模型')
+  const running = app.button('测试启用模型').props.onClick(); await app.flush()
+  state.activeAccountId = 'b'
+  await [...app.timers.values()].find(timer => timer.ms === 60_000).fn()
+  finishFirst(); await running; await app.flush()
+  assert.deepEqual(calls, [{ id: 'first', accountId: 'a', accountSessionVersion: 'pinned-session-version' }, { id: 'second', accountId: 'a', accountSessionVersion: 'pinned-session-version' }])
+  assert.match(app.text, /2 个通过/)
+})
+
 function modelPageHarness(state, reply, options = {}) {
   return pageHarness(async (path, requestOptions) => {
     if (path === '/state') return structuredClone(state)
@@ -1071,6 +1127,89 @@ function modelSaveStatus(app) {
   assert.equal(status.props.className, 'dbd-savebar-text')
   return status
 }
+
+test('two model views preserve a conflicting draft and require a fresh revision before saving again', async () => {
+  const state = { ...workState(), modelRevision: 12, models: [{ ...model }] }
+  const backend = (path, options) => {
+    assert.equal(path, '/models/save')
+    const body = JSON.parse(options.body)
+    if (body.expectedRevision !== state.modelRevision) return Response.json({ ok: false, code: 'MODEL_CONFIG_CONFLICT', error: '配置已更新' }, { status: 409 })
+    state.models = structuredClone(body.models)
+    return { ok: true, modelRevision: ++state.modelRevision }
+  }
+  const first = modelPageHarness(state, backend), second = modelPageHarness(state, backend)
+  onTestFinished(() => { first.unmount(); second.unmount() })
+  await first.flush(); await second.flush(); await first.clickTab('模型'); await second.clickTab('模型')
+  first.find(node => node.props?.['aria-label'] === '启用 Example').props.onChange({ target: { checked: false } })
+  second.find(node => node.props?.['aria-label'] === '上下文长度 — Example').props.onChange({ target: { value: '512000' } })
+  await first.flush(); await second.flush()
+  await first.button('保存模型配置').props.onClick(); await first.flush()
+  await second.button('保存模型配置').props.onClick(); await second.flush()
+  assert.equal(state.modelRevision, 13)
+  assert.equal(state.models[0].enabled, false)
+  assert.equal(second.find(node => node.props?.['aria-label'] === '启用 Example').props.checked, true, 'the conflicting local draft remains visible')
+  assert.equal(second.find(node => node.props?.['aria-label'] === '上下文长度 — Example').props.value, 512000)
+  assert.equal(modelSaveStatus(second).props['data-state'], 'error')
+  assert.match(second.textOf(modelSaveStatus(second)), /本次未保存.*草稿已保留.*放弃修改/)
+  assert.equal(second.requests.filter(call => call.path === '/models/save').length, 1, 'a conflict cannot trigger an automatic write retry')
+  assert.equal(JSON.parse(second.requests.find(call => call.path === '/models/save').options.body).expectedRevision, 12)
+  second.button('放弃修改').props.onClick(); await second.flush()
+  assert.equal(second.find(node => node.props?.['aria-label'] === '启用 Example').props.checked, false)
+  second.find(node => node.props?.['aria-label'] === '上下文长度 — Example').props.onChange({ target: { value: '512000' } }); await second.flush()
+  await second.button('保存模型配置').props.onClick(); await second.flush()
+  assert.equal(JSON.parse(second.requests.filter(call => call.path === '/models/save').at(-1).options.body).expectedRevision, 13)
+  assert.equal(state.models[0].enabled, false, 'reapplying a fresh draft must preserve the other view’s edit')
+  assert.equal(state.models[0].contextWindow, 512000)
+  assert.equal(state.modelRevision, 14)
+})
+
+test('a pending background model refresh cannot advance the version of a draft edited before it arrives', async () => {
+  const state = { ...workState(), modelRevision: 5, models: [{ ...model }] }
+  let holdRead = false, finishRead
+  const app = pageHarness(async (path, options) => {
+    if (path === '/state') {
+      const snapshot = structuredClone(state)
+      if (holdRead) { holdRead = false; return new Promise(resolve => { finishRead = () => resolve(snapshot) }) }
+      return snapshot
+    }
+    assert.equal(path, '/models/save')
+    assert.equal(JSON.parse(options.body).expectedRevision, 5)
+    return Response.json({ ok: false, code: 'MODEL_CONFIG_CONFLICT', error: '目录已更新' }, { status: 409 })
+  })
+  onTestFinished(() => app.unmount()); await app.flush(); await app.clickTab('模型')
+  state.modelRevision = 6; state.models[0].maxTokens = 4096; holdRead = true
+  const refreshing = [...app.timers.values()].find(timer => timer.ms === 60_000).fn(); await app.flush()
+  app.find(node => node.props?.['aria-label'] === '上下文长度 — Example').props.onChange({ target: { value: '512000' } })
+  finishRead(); await refreshing; await app.flush()
+  assert.equal(app.find(node => node.props?.['aria-label'] === '上下文长度 — Example').props.value, 512000)
+  await app.button('保存模型配置').props.onClick(); await app.flush()
+  assert.equal(modelSaveStatus(app).props['data-state'], 'error')
+  assert.equal(app.requests.filter(call => call.path === '/models/save').length, 1)
+  app.button('放弃修改').props.onClick(); await app.flush()
+  assert.match(app.text, /默认输出 4\.1K/)
+})
+
+test('a confirmed model-save revision remains usable when its follow-up state refresh fails', async () => {
+  const state = { ...workState(), modelRevision: 20, models: [{ ...model }] }
+  const revisions = []
+  let failReads = false
+  const app = pageHarness(async (path, options) => {
+    if (path === '/state') { if (failReads) throw new Error('state read unavailable'); return structuredClone(state) }
+    assert.equal(path, '/models/save')
+    const body = JSON.parse(options.body); revisions.push(body.expectedRevision)
+    assert.equal(body.expectedRevision, state.modelRevision)
+    state.models = structuredClone(body.models); failReads = true
+    return { ok: true, modelRevision: ++state.modelRevision }
+  })
+  onTestFinished(() => app.unmount()); await app.flush(); await app.clickTab('模型')
+  app.find(node => node.props?.['aria-label'] === '上下文长度 — Example').props.onChange({ target: { value: '512000' } }); await app.flush()
+  await app.button('保存模型配置').props.onClick(); await app.flush()
+  assert.equal(modelSaveStatus(app).props['data-state'], 'warning')
+  app.find(node => node.props?.['aria-label'] === '上下文长度 — Example').props.onChange({ target: { value: '256000' } }); await app.flush()
+  await app.button('保存模型配置').props.onClick(); await app.flush()
+  assert.deepEqual(revisions, [20, 21])
+  assert.equal(state.modelRevision, 22)
+})
 
 test.each(['constructor', 'toString', 'hasOwnProperty'])('legal model ID %s never inherits a phantom test result', async (id) => {
   const app = modelPageHarness(loggedInModels([{ ...model, id }]), (path) => {
@@ -1394,6 +1533,119 @@ test('login start polls without an extra state read or allowing a duplicate star
   await app.tick()
   assert.match(app.text, /扫码恢复账号/)
   assert.equal([...app.timers.values()].filter((timer) => timer.ms === 2000).length, 0)
+})
+
+function pausedAccountState() {
+  return { ...workState(), accounts: [{ id: 'a', label: '待验证账号', health: { state: 'available', checkedAt: new Date().toISOString() } }], activeAccountId: 'a',
+    accountRequests: { a: { state: 'paused', code: 'RISK_CHALLENGE', message: '安全校验尚未完成，请核对官方页面后重新验证。' } } }
+}
+
+test('account request pauses take precedence over stale healthy checks and open only the selected verification page', async () => {
+  const state = pausedAccountState()
+  state.accounts.push({ id: 'b', label: '冷却账号', health: { state: 'available', checkedAt: new Date().toISOString() } })
+  state.accountRequests.b = { state: 'cooldown', code: 'REQUEST_COOLDOWN', message: '请求暂时冷却，请稍后手动重试。', retryAt: '2030-02-01T01:02:03.000Z' }
+  const app = modelPageHarness(state, path => {
+    assert.equal(path, '/accounts/verify')
+    state.login = { state: 'waiting', startedAt: 'verification-one', verification: true, awaitingConfirmation: true }
+    return { login: state.login }
+  })
+  onTestFinished(() => app.unmount()); await app.flush()
+  assert.match(app.text, /请求已暂停/)
+  assert.match(app.text, /请求冷却中/)
+  assert.doesNotMatch(app.text, /登录有效/)
+  assert.match(app.text, /安全校验尚未完成/)
+  assert.match(app.text, /预计可重试时间.*到期后请手动重试/)
+  assert.equal(app.find(node => node.props?.['aria-label'] === '打开官方验证页面 — 冷却账号'), undefined)
+  const start = app.find(node => node.props?.['aria-label'] === '打开官方验证页面 — 待验证账号').props.onClick
+  await start(); await app.flush(); await start(); await app.flush()
+  const calls = app.requests.filter(call => call.path === '/accounts/verify')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].options.method, 'POST')
+  assert.deepEqual(JSON.parse(calls[0].options.body), { id: 'a' })
+  assert.equal(app.requests.filter(call => call.path === '/state').length, 1, 'opening the verification page must not replace its confirmed login status with an older state read')
+  assert.match(app.text, /打开或取消页面不会解除暂停/)
+  assert.ok(app.button('已完成核对，重新验证'))
+  assert.match(app.text, /请求已暂停/)
+  assert.equal(app.requests.some(call => call.path === '/models/test'), false)
+})
+
+test('verification confirmation waits for the official page, guards repeated events and refreshes only after a verified success', async () => {
+  const state = pausedAccountState()
+  state.login = { state: 'starting', startedAt: 'verification-one', verification: true, awaitingConfirmation: false }
+  let confirmed = false
+  const app = modelPageHarness(state, path => {
+    if (path === '/login/status') {
+      if (confirmed) {
+        state.login = { state: 'success', verification: true }
+        state.accountRequests = {}
+      } else state.login = { ...state.login, state: 'waiting', awaitingConfirmation: true }
+      return { login: state.login }
+    }
+    assert.equal(path, '/login/confirm')
+    confirmed = true
+    state.login = { ...state.login, awaitingConfirmation: false }
+    return { login: state.login }
+  })
+  onTestFinished(() => app.unmount()); await app.flush()
+  assert.equal(app.button('已完成核对，重新验证').props.disabled, true)
+  await app.button('已完成核对，重新验证').props.onClick(); await app.flush()
+  assert.equal(app.requests.some(call => call.path === '/login/confirm'), false)
+  await app.tick()
+  const confirm = app.button('已完成核对，重新验证').props.onClick
+  assert.equal(app.button('已完成核对，重新验证').props.disabled, false)
+  await confirm(); await app.flush(); await confirm(); await app.flush()
+  const calls = app.requests.filter(call => call.path === '/login/confirm')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].options.method, 'POST')
+  assert.deepEqual(JSON.parse(calls[0].options.body), {})
+  assert.equal(app.button('已完成核对，重新验证').props.disabled, true)
+  assert.match(app.text, /请求已暂停/)
+  await app.tick()
+  assert.doesNotMatch(app.text, /请求已暂停/)
+  assert.match(app.text, /账号已重新验证，本地暂停已解除；如仍处于请求冷却，请稍后手动重试/)
+  assert.equal(app.button('已完成核对，重新验证'), undefined)
+  assert.equal(app.requests.some(call => call.path === '/models/test'), false)
+})
+
+test('cancelling official verification preserves the account pause and stops polling without a state refresh', async () => {
+  const state = pausedAccountState()
+  state.login = { state: 'waiting', startedAt: 'verification-one', verification: true, awaitingConfirmation: true }
+  const app = modelPageHarness(state, path => {
+    assert.equal(path, '/login/cancel')
+    state.login = { state: 'cancelled', verification: true, message: '账号验证已取消。' }
+    return { login: state.login }
+  })
+  onTestFinished(() => app.unmount()); await app.flush()
+  await app.button('取消验证').props.onClick(); await app.flush()
+  assert.match(app.text, /账号验证已取消，本地暂停保持不变/)
+  assert.match(app.text, /请求已暂停/)
+  assert.equal(app.button('已完成核对，重新验证'), undefined)
+  assert.equal(app.requests.some(call => call.path === '/login/confirm'), false)
+  assert.equal(app.requests.filter(call => call.path === '/state').length, 1)
+  assert.equal([...app.timers.values()].filter(timer => timer.ms === 2000).length, 0)
+  assert.equal(app.find(node => node.props?.['aria-label'] === '打开官方验证页面 — 待验证账号').props.disabled, false)
+})
+
+test('a status response started before verification confirmation cannot re-enable the consumed confirmation', async () => {
+  const state = pausedAccountState()
+  state.login = { state: 'waiting', startedAt: 'verification-one', verification: true, awaitingConfirmation: true }
+  let releaseStatus
+  const app = modelPageHarness(state, path => {
+    if (path === '/login/status') {
+      const previous = structuredClone(state.login)
+      return new Promise(resolve => { releaseStatus = () => resolve({ login: previous }) })
+    }
+    assert.equal(path, '/login/confirm')
+    state.login = { ...state.login, awaitingConfirmation: false }
+    return { login: state.login }
+  })
+  onTestFinished(() => { releaseStatus?.(); app.unmount() }); await app.flush()
+  const polling = app.tick(); await app.flush()
+  assert.equal(typeof releaseStatus, 'function')
+  await app.button('已完成核对，重新验证').props.onClick(); await app.flush()
+  releaseStatus(); await polling; await app.flush()
+  assert.equal(app.button('已完成核对，重新验证').props.disabled, true)
+  assert.match(app.text, /请求已暂停/)
 })
 
 test('confirmed cancellation stops polling without an extra state read', async () => {
@@ -2884,4 +3136,217 @@ test('activity error-only empty state can switch back, and clearing with confirm
   assert.ok(app.find((node) => node.type?.name === 'Empty' && node.props.title === '这里会记录你的操作'))
   assert.equal(app.button('清空记录').props.disabled, true)
   assert.equal(app.requests.filter((call) => call.path === '/activities/clear').length, 1)
+})
+
+test('an older background state response cannot overwrite a newer explicit activity refresh', async () => {
+  const state = { ...workState(), models: [{ ...model }] }
+  let holdBackground = false, finishBackground
+  const app = pageHarness(async (path) => {
+    assert.equal(path, '/state')
+    const snapshot = structuredClone(state)
+    if (holdBackground) {
+      holdBackground = false
+      return new Promise((resolve) => { finishBackground = () => resolve(snapshot) })
+    }
+    return snapshot
+  })
+  onTestFinished(() => app.unmount()); await app.flush()
+  holdBackground = true
+  const background = [...app.timers.values()].find((timer) => timer.ms === 60_000).fn()
+  await app.flush()
+  state.models = [{ ...model, name: '最新目录' }]
+  state.activities = [activityFixture({ id: 'latest', title: '最新活动' })]
+  await app.clickTab('活动记录'); await app.button('刷新').props.onClick(); await app.flush()
+  assert.match(app.text, /最新活动/)
+  finishBackground(); await background; await app.flush()
+  assert.match(app.text, /最新活动/)
+  await app.clickTab('模型')
+  assert.ok(app.find((node) => node.props?.['aria-label'] === '启用 最新目录'))
+  assert.equal(app.button('保存模型配置').props.disabled, true)
+})
+
+test('a late failed reconnect cannot hide a newer successful settings load', async () => {
+  let reads = 0, rejectOldReconnect
+  const app = pageHarness(async (path) => {
+    assert.equal(path, '/state')
+    if (++reads === 1) throw new Error('initial connection failed')
+    if (reads === 2) return new Promise((resolve, reject) => { rejectOldReconnect = reject })
+    return workState()
+  })
+  onTestFinished(() => app.unmount()); await app.flush()
+  const reconnect = app.find((node) => node.type?.name === 'Empty').props.action
+  const oldReconnect = reconnect.props.onClick(); await app.flush()
+  await reconnect.props.onClick(); await app.flush()
+  assert.ok(app.button('添加账号'))
+  rejectOldReconnect(new Error('old reconnect failed')); await oldReconnect; await app.flush()
+  assert.ok(app.button('添加账号'))
+  assert.equal(app.find((node) => node.type?.name === 'Empty' && node.props.title === '暂时无法读取插件状态'), undefined)
+})
+
+test.each(['success', 'failure'])('a slow initial quota %s cannot replace a newer state snapshot for the same account', async (outcome) => {
+  const state = { ...workState(), accounts: [{ id: 'a', label: '当前账号', health: { state: 'available', checkedAt: new Date().toISOString() }, quota: { available: 20, windows: [] } }], activeAccountId: 'a' }
+  let finishQuota
+  const app = pageHarness(async (path) => {
+    if (path === '/state') return structuredClone(state)
+    assert.equal(path, '/quota')
+    return new Promise((resolve, reject) => { finishQuota = () => outcome === 'success' ? resolve({ accountId: 'a', quota: { available: 1, windows: [] } }) : reject(new Error('stale quota error')) })
+  })
+  onTestFinished(() => app.unmount()); await app.flush()
+  state.accounts[0].quota.available = 99
+  await [...app.timers.values()].find((timer) => timer.ms === 60_000).fn(); await app.flush()
+  assert.match(quotaText(app), /99/)
+  finishQuota(); await app.flush()
+  assert.match(quotaText(app), /99/)
+  assert.equal(app.find((node) => node.props?.className === 'dbd-quota-error'), undefined)
+})
+
+test('a confirmed rename closes its form when the following state refresh fails and clearly reports the saved outcome', async () => {
+  const state = { ...workState(), accounts: [{ id: 'a', label: '旧名称', health: { state: 'available', checkedAt: new Date().toISOString() } }] }
+  let saved = false, formError
+  const app = pageHarness(async (path) => {
+    if (path === '/accounts/save') { saved = true; state.accounts[0].label = '新名称'; return { ok: true } }
+    assert.equal(path, '/state')
+    if (saved) throw new Error('follow-up read failed')
+    return structuredClone(state)
+  })
+  onTestFinished(() => app.unmount()); await app.flush()
+  app.find((node) => node.props?.['aria-label'] === '修改名称 旧名称').props.onClick(); await app.flush()
+  await app.find((node) => node.type?.name === 'AccountForm').props.onSave({ id: 'a', label: '新名称' }, (error) => { formError = error }); await app.flush()
+  assert.equal(formError, undefined)
+  assert.equal(app.find((node) => node.type?.name === 'AccountForm'), undefined)
+  assert.match(app.text, /操作已完成.*页面状态刷新失败/)
+  assert.equal(app.requests.filter((call) => call.path === '/accounts/save').length, 1)
+})
+
+test('a confirmed account switch updates composer credits even when the settings follow-up refresh fails', async () => {
+  const state = manualCheckinState()
+  state.checkinEnabled = false
+  for (const account of state.accounts) account.health = { state: 'available', checkedAt: new Date().toISOString() }
+  let switched = false
+  const app = pageHarness(async (path, options) => {
+    if (path === '/accounts/activate') { switched = true; state.activeAccountId = 'b'; return { ok: true } }
+    if (path === '/state') {
+      if (switched && !options.signal) throw new Error('settings refresh failed')
+      return structuredClone(state)
+    }
+    assert.equal(path, '/quota')
+    return { accountId: state.activeAccountId, quota: structuredClone(state.accounts.find((account) => account.id === state.activeAccountId).quota) }
+  }, null, (ui) => ({ type: 'test-root', props: { children: [ui.SettingsPage(), ui.ComposerAccountChip({ useProjection: () => ({ next: { provider: 'doubao' } }) })] } }))
+  onTestFinished(() => app.unmount()); await app.flush()
+  const chip = () => app.find((node) => node.props?.className === 'dbd-chip-trigger')
+  assert.match(app.textOf(chip()), /积分 20/)
+  await accountSwitchButton(app, '备用账号').props.onClick(); await app.flush()
+  assert.match(app.textOf(chip()), /积分 40/)
+  assert.match(app.text, /操作已完成.*页面状态刷新失败/)
+  assert.equal(app.requests.filter((call) => call.path === '/accounts/activate').length, 1)
+})
+
+test.each(['quota first', 'state first'])('state and quota requests keep the newer quota when completion order is %s', async (completionOrder) => {
+  const state = { ...workState(), accounts: [{ id: 'a', label: '当前账号', health: { state: 'available', checkedAt: new Date().toISOString() }, quota: { available: 20, windows: [], updatedAt: '2030-02-01T00:00:00.000Z' } }], activeAccountId: 'a' }
+  let background, finishOldState, finishQuota, started = false
+  const app = pageHarness(async (path) => {
+    if (path === '/state') {
+      const snapshot = structuredClone(state)
+      if (started) return new Promise((resolve) => { finishOldState = () => resolve(snapshot) })
+      return snapshot
+    }
+    assert.equal(path, '/quota')
+    return new Promise((resolve) => { finishQuota = () => {
+      state.accounts[0].quota = { available: 99, windows: [], updatedAt: '2030-02-01T00:00:01.000Z' }
+      resolve({ accountId: 'a', quota: structuredClone(state.accounts[0].quota) })
+    } })
+  }, null, null, {
+    // Focus events can arrive after React commits the account but before its passive quota effect runs.
+    beforeEffects({ timers, requests, tree }) {
+      if (!started && requests.length === 1 && activityTreeNodes(tree, (node) => node.props?.className === 'dbd-account').length) {
+        started = true
+        background = [...timers.values()].find((timer) => timer.ms === 60_000).fn()
+      }
+    },
+  })
+  onTestFinished(() => app.unmount()); await app.flush()
+  assert.deepEqual(app.requests.map((call) => call.path), ['/state', '/state', '/quota'])
+  if (completionOrder === 'quota first') {
+    finishQuota(); await app.flush()
+    assert.match(quotaText(app), /99/)
+    finishOldState(); await background; await app.flush()
+  } else {
+    finishOldState(); await background; await app.flush()
+    assert.match(quotaText(app), /20/)
+    finishQuota(); await app.flush()
+  }
+  assert.match(quotaText(app), /99/)
+  assert.equal(app.find((node) => node.props?.className === 'dbd-quota-error'), undefined)
+})
+
+test('when the latest state request fails, the last displayed snapshot is preserved and older pending reads stay discarded', async () => {
+  const state = { ...workState(), activities: [activityFixture({ id: 'visible', title: '已展示活动' })] }
+  let holdOldRead = false, failLatest = false, finishOldRead
+  const app = pageHarness(async (path) => {
+    assert.equal(path, '/state')
+    if (failLatest) throw new Error('latest state read failed')
+    const snapshot = structuredClone(state)
+    if (holdOldRead) { holdOldRead = false; return new Promise((resolve) => { finishOldRead = () => resolve(snapshot) }) }
+    return snapshot
+  })
+  onTestFinished(() => app.unmount()); await app.flush(); await app.clickTab('活动记录')
+  state.activities = [activityFixture({ id: 'obsolete', title: '较早请求活动' })]
+  holdOldRead = true
+  const oldRead = [...app.timers.values()].find((timer) => timer.ms === 60_000).fn(); await app.flush()
+  failLatest = true
+  await app.button('刷新').props.onClick(); await app.flush()
+  assert.match(app.text, /已展示活动/)
+  assert.ok(app.find((node) => node.props?.role === 'alert'))
+  finishOldRead(); await oldRead; await app.flush()
+  assert.match(app.text, /已展示活动/)
+  assert.doesNotMatch(app.text, /较早请求活动/)
+})
+
+test.each(['selection', 'session'])('model-test batches bind the session version and stop remaining requests after an account %s change', async (change) => {
+  const state = loggedInModels([{ ...model, id: 'first', name: '第一项' }, { ...model, id: 'second', name: '第二项' }, { ...model, id: 'third', name: '第三项' }])
+  state.accounts.push({ id: 'b', label: '备用账号' })
+  state.accountVersions = { a: 'original-session-version', b: 'other-session-version' }
+  let finishFirst
+  const calls = []
+  const app = modelPageHarness(state, async (path, options) => {
+    assert.equal(path, '/models/test')
+    calls.push(JSON.parse(options.body))
+    await new Promise(resolve => { finishFirst = resolve })
+    return Response.json({ ok: false, error: '账号或登录会话已变化。', code: 'ACCOUNT_CHANGED' }, { status: 409 })
+  })
+  onTestFinished(() => app.unmount()); await app.flush(); await app.clickTab('模型')
+  const running = app.button('测试启用模型').props.onClick(); await app.flush()
+  if (change === 'selection') state.activeAccountId = 'b'
+  else state.accountVersions.a = 'replacement-session-version'
+  await [...app.timers.values()].find(timer => timer.ms === 60_000).fn(); await app.flush()
+  finishFirst(); await running; await app.flush()
+  assert.deepEqual(calls, [{ id: 'first', accountId: 'a', accountSessionVersion: 'original-session-version' }])
+  assert.match(app.text, /测试已停止.*剩余模型未发送/)
+  assert.doesNotMatch(app.text, /3 个通过/)
+  assert.equal(app.find(node => node.props?.['aria-label'] === '测试结果 — 第二项'), undefined)
+})
+
+test('a mismatched model-test response stops the batch before another model request', async () => {
+  const state = loggedInModels([{ ...model, id: 'first', name: '第一项' }, { ...model, id: 'second', name: '第二项' }])
+  state.accountVersions = { a: 'original-session-version' }
+  const app = modelPageHarness(state, path => {
+    assert.equal(path, '/models/test')
+    return { ok: true, latencyMs: 1, accountId: 'a', accountSessionVersion: 'other-session-version' }
+  })
+  onTestFinished(() => app.unmount()); await app.flush(); await app.clickTab('模型')
+  await app.button('测试启用模型').props.onClick(); await app.flush()
+  assert.equal(modelTestRequests(app).length, 1)
+  assert.match(app.text, /测试已停止/)
+})
+
+
+test('a legacy state snapshot omits both optional model-test binding fields', async () => {
+  const app = modelPageHarness(loggedInModels([model]), path => {
+    assert.equal(path, '/models/test')
+    return { ok: true, latencyMs: 1, accountId: 'a', accountSessionVersion: 'current-server-version' }
+  })
+  onTestFinished(() => app.unmount()); await app.flush(); await app.clickTab('模型')
+  await modelTestButton(app, model.name).props.onClick(); await app.flush()
+  assert.deepEqual(JSON.parse(modelTestRequests(app)[0].options.body), { id: model.id })
+  assert.match(modelTestResult(app, model.name), /测试通过/)
 })

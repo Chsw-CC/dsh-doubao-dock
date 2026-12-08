@@ -12,7 +12,8 @@ import type { DoubaoSessionSecret, SessionIdentity } from './types.js'
 export const DOUBAO_LOGIN_URL = 'https://www.doubao.com/chat/'
 export const DOUBAO_ACCOUNT_URL = 'https://www.doubao.com/passport/account/info/v2/?aid=497858&device_platform=web'
 export type LoginState = 'idle' | 'starting' | 'waiting' | 'success' | 'cancelled' | 'error'
-export interface LoginStatus { state: LoginState; message: string; startedAt?: string; expiresAt?: string; accountName?: string }
+export interface LoginStatus { state: LoginState; message: string; startedAt?: string; expiresAt?: string; accountName?: string; verification?: boolean; awaitingConfirmation?: boolean }
+export interface BrowserVerificationOptions { initialSession: DoubaoSessionSecret; expectedUserId: string }
 export type DoubaoIdentity = SessionIdentity
 export class AuthError extends Error {
   constructor(message: string, readonly code: string, readonly status = 400) { super(message); this.name = 'AuthError' }
@@ -206,12 +207,25 @@ export class BrowserLoginManager {
   status(): LoginStatus { return { ...this.current } }
   start(): LoginStatus {
     if (ACTIVE.has(this.current.state)) return this.status()
+    return this.begin()
+  }
+  startVerification(options: BrowserVerificationOptions): LoginStatus {
+    if (ACTIVE.has(this.current.state)) throw new AuthError('请先完成或取消当前登录。', 'LOGIN_BUSY', 409)
+    if (!options.expectedUserId || options.expectedUserId.length > 200 || /[\u0000-\u001f]/.test(options.expectedUserId)) throw new AuthError('所选账号缺少已验证身份，请重新登录。', 'IDENTITY_UNCONFIRMED', 409)
+    return this.begin(structuredClone(options))
+  }
+  confirmVerification(): LoginStatus {
+    if (this.current.state !== 'waiting' || !this.current.verification || !this.current.awaitingConfirmation) throw new AuthError('请先打开所选账号的官方验证页面，并等待页面就绪。', 'VERIFICATION_NOT_READY', 409)
+    this.current = { ...this.current, awaitingConfirmation: false, message: '正在重新核验所选账号并保存会话…' }
+    return this.status()
+  }
+  private begin(verification?: BrowserVerificationOptions): LoginStatus {
     const generation = ++this.generation
     const controller = new AbortController()
     this.controller = controller
     const startedAt = new Date().toISOString()
-    this.current = { state: 'starting', startedAt, expiresAt: new Date(Date.now() + this.timeoutMs).toISOString(), message: '正在打开独立登录浏览器…' }
-    void this.run(generation, controller).catch(() => { /* run owns sanitized public error reporting. */ })
+    this.current = { state: 'starting', startedAt, expiresAt: new Date(Date.now() + this.timeoutMs).toISOString(), message: verification ? '正在打开所选账号的独立官方验证页面…' : '正在打开独立登录浏览器…', ...(verification ? { verification: true, awaitingConfirmation: false } : {}) }
+    void this.run(generation, controller, verification).catch(() => { /* run owns sanitized public error reporting. */ })
     return this.status()
   }
   async cancel(): Promise<LoginStatus> {
@@ -220,7 +234,7 @@ export class BrowserLoginManager {
     this.controller = undefined
     const browser = this.browser
     this.browser = undefined
-    if (ACTIVE.has(this.current.state)) this.current = { state: 'cancelled', message: '已取消登录，未保存未完成的会话。' }
+    if (ACTIVE.has(this.current.state)) this.current = { state: 'cancelled', message: this.current.verification ? '已取消重新验证，账号原有暂停仍然保留。' : '已取消登录，未保存未完成的会话。', ...(this.current.verification ? { verification: true } : {}) }
     await browser?.close().catch(() => {})
     return this.status()
   }
@@ -245,24 +259,32 @@ export class BrowserLoginManager {
     } finally { if (generation === this.generation) this.controller = undefined }
     return this.status()
   }
-  private async run(generation: number, controller: AbortController): Promise<void> {
+  private async run(generation: number, controller: AbortController, verification?: BrowserVerificationOptions): Promise<void> {
     let browser: LoginBrowser | undefined
     let savingVerifiedSession = false
     const timed = AbortSignal.timeout(this.timeoutMs)
     const signal = AbortSignal.any([controller.signal, timed])
     try {
-      browser = await (this.options.launch ?? launchLoginBrowser)({ directory: this.options.directory, signal })
+      const launching = (this.options.launch ?? launchLoginBrowser)({ directory: this.options.directory, signal, ...(verification ? { initialSession: verification.initialSession } : {}) })
+      try { browser = await abortableIdentity(launching, signal) }
+      catch (error) { void launching.then(late => late.close()).catch(() => {}); throw error }
       signal.throwIfAborted()
       if (generation !== this.generation) return
       this.browser = browser
-      this.current = { ...this.current, state: 'waiting', message: '请在弹出的浏览器中扫码或使用手机号登录豆包。' }
+      // The launcher attaches and navigates lazily on its first snapshot. Open
+      // the official page before exposing the manual confirmation action.
+      if (verification) await abortableIdentity(browser.snapshot(signal), signal)
+      signal.throwIfAborted()
+      if (generation !== this.generation) return
+      this.current = { ...this.current, state: 'waiting', message: verification ? '官方验证页面已打开，账号仍保持暂停。' : '请在弹出的浏览器中扫码或使用手机号登录豆包。', ...(verification ? { awaitingConfirmation: true } : {}) }
       let lastAttemptedCookie: string | undefined
       let retryAt = 0, rateLimitedUntil = 0, verificationFailures = 0
       while (!signal.aborted) {
+        if (verification && this.current.awaitingConfirmation) { await delay(this.pollMs, undefined, { signal }); continue }
         const snapshot = await browser.snapshot(signal)
         signal.throwIfAborted()
         if (generation !== this.generation) return
-        if (!snapshot && browser.progress) this.current = { ...this.current, state: 'waiting', message: browser.progress() }
+        if (!snapshot) this.current = { ...this.current, state: 'waiting', message: browser.progress?.() ?? '尚未检测到完整登录会话，请在该页面完成登录及请求身份采集后再确认。', ...(verification ? { awaitingConfirmation: true } : {}) }
         if (snapshot && Date.now() >= rateLimitedUntil && (snapshot.cookie !== lastAttemptedCookie || Date.now() >= retryAt)) {
           if (snapshot.cookie !== lastAttemptedCookie) verificationFailures = 0
           lastAttemptedCookie = snapshot.cookie
@@ -275,16 +297,24 @@ export class BrowserLoginManager {
               if (!browser.verifySession) throw new AuthError('独立登录浏览器不支持页面核验，请更新插件后重试。', 'BROWSER_VERIFICATION_REQUIRED', 409)
               account = await abortableIdentity(browser.verifySession(signal), signal)
               const confirmed = await abortableIdentity(browser.snapshot(signal), signal)
-              const sessionId = (cookie: string): string | undefined => cookie.split(';').map(pair => pair.trim()).find(pair => pair.startsWith('sessionid='))
+              const loginCookies = (cookie: string): string => parseCookieHeader(cookie).split(';').map(pair => pair.trim()).filter(pair => /^(?:sessionid(?:_ss)?|sid_guard|sid_tt|uid_tt(?:_ss)?)=/.test(pair)).sort().join(';')
               // A login can change while the official page verifies. Never save
               // an earlier Cookie under the later page account's identity.
-              if (!confirmed || sessionId(confirmed.cookie) !== sessionId(secret.cookie)) continue
+              if (!confirmed || loginCookies(confirmed.cookie) !== loginCookies(secret.cookie)) {
+                if (verification) throw new AuthError('核验期间页面登录会话已变化，请确认原账号仍已登录后再次确认。', 'VERIFICATION_SESSION_CHANGED', 409)
+                continue
+              }
               secret = sessionSecret(confirmed)
             }
+            if (verification && account.userId !== verification.expectedUserId) throw new AuthError('验证页面与所选账号不一致，请在该页面登录原账号后再次确认。原有暂停仍然保留。', 'VERIFICATION_ACCOUNT_MISMATCH', 409)
           }
           catch (error) {
             signal.throwIfAborted()
             if (generation !== this.generation) return
+            if (verification && error instanceof AuthError && !['BROWSER_CLOSED', 'BROWSER_PAGE_CHANGED'].includes(error.code)) {
+              this.current = { ...this.current, state: 'waiting', awaitingConfirmation: true, message: `${safeMessage(error)} 请处理后再次点击「已完成核对，重新验证」；原有暂停仍然保留。` }
+              continue
+            }
             if (error instanceof AuthError && RETRYABLE_VERIFICATION.has(error.code)) {
               verificationFailures++
               const retryMs = error.code === 'RATE_LIMITED' ? 30_000 : Math.min(30_000, 5000 * 2 ** Math.min(verificationFailures - 1, 3))
@@ -302,14 +332,14 @@ export class BrowserLoginManager {
           if (generation !== this.generation) return
           savingVerifiedSession = true
           if (!await this.saveVerifiedSession(secret, account, generation, signal)) return
-          if (generation === this.generation) this.current = { state: 'success', message: '豆包账号已连接，可返回设置查看账号。', accountName: account.nickname }
+          if (generation === this.generation) this.current = { state: 'success', message: verification ? '账号已重新验证并保存，本地暂停已解除；仍在冷却时请稍后手动重试。' : '豆包账号已连接，可返回设置查看账号。', accountName: account.nickname, ...(verification ? { verification: true } : {}) }
           return
         }
         await delay(this.pollMs, undefined, { signal })
       }
       signal.throwIfAborted()
     } catch (error) {
-      if (generation === this.generation) this.current = { state: controller.signal.aborted ? 'cancelled' : 'error', message: timed.aborted ? savingVerifiedSession ? '豆包账号已验证，但保存本机会话超时。请检查本机配置目录的写入权限和磁盘空间后重试。' : '等待登录超时，请重新发起登录。' : safeMessage(error) }
+      if (generation === this.generation) this.current = { state: controller.signal.aborted ? 'cancelled' : 'error', message: timed.aborted ? savingVerifiedSession ? '豆包账号已验证，但保存本机会话超时。请检查本机配置目录的写入权限和磁盘空间后重试。' : '等待登录超时，请重新发起登录。' : safeMessage(error), ...(verification ? { verification: true } : {}) }
     } finally {
       await browser?.close().catch(() => {})
       if (generation === this.generation) { this.browser = undefined; this.controller = undefined }
@@ -338,6 +368,7 @@ export class BrowserLoginManager {
       } catch (error) {
         signal.throwIfAborted()
         if (generation !== this.generation) return false
+        if (error instanceof AuthError && ['ACCOUNT_CHANGED', 'VERIFICATION_ACCOUNT_MISMATCH'].includes(error.code)) throw error
         const retryMs = Math.min(30_000, 5000 * 2 ** Math.min(failures++, 3))
         retryAt = Date.now() + retryMs
         this.current = { ...this.current, state: 'waiting', message: `${this.saveFailureMessage(error)}${retryMs / 1000} 秒后自动重试，请保留登录窗口，无需重新扫码。` }

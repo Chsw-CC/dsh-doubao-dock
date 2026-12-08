@@ -31,17 +31,25 @@ export function guardOrigin(req:IncomingMessage):void {
       || !isLoopbackHost(parsed.host) || !isLoopbackHost(req.headers.host)) throw new Error()
   } catch {throw new HttpError(403,'请求来源不匹配。','ORIGIN')}
 }
-export function handleHttp(service:DockService, req:IncomingMessage, res:ServerResponse):Promise<void> {
+export function handleHttp(service:DockService, req:IncomingMessage, res:ServerResponse, ownerSignal?:AbortSignal):Promise<void> {
   return (async()=>{
+    const controller=new AbortController()
+    const aborted=()=>controller.abort(new DOMException('请求已取消。','AbortError'))
+    const disconnected=()=>{if(!res.writableFinished&&!res.writableEnded)aborted()}
+    req.on('aborted',aborted)
+    res.on?.('close',disconnected)
+    const signal=ownerSignal?AbortSignal.any([ownerSignal,controller.signal]):controller.signal
     res.setHeader('content-type','application/json; charset=utf-8')
     res.setHeader('cache-control','no-store')
     res.setHeader('x-content-type-options','nosniff')
     try {
       guardOrigin(req)
+      signal.throwIfAborted()
       const path=new URL(req.url || '/', 'http://localhost').pathname.slice(ROUTE_PREFIX.length)
-      const result=await service.dispatch(req.method || 'GET',path,req.method==='POST'?await readBody(req,path==='/accounts/import-file'?ACCOUNT_IMPORT_MAX_BYTES:MAX_BODY):{})
-      res.statusCode=200;res.end(JSON.stringify(result))
-    } catch(error) {const safe=publicError(error);res.statusCode=safe.status;res.end(JSON.stringify({ok:false,error:safe.error,code:safe.code}))}
+      const result=await service.dispatch(req.method || 'GET',path,req.method==='POST'?await readBody(req,path==='/accounts/import-file'?ACCOUNT_IMPORT_MAX_BYTES:MAX_BODY):{},{signal})
+      if(!res.destroyed){res.statusCode=200;res.end(JSON.stringify(result))}
+    } catch(error) {if(!res.destroyed){const safe=publicError(error);res.statusCode=safe.status;res.end(JSON.stringify({ok:false,error:safe.error,code:safe.code}))}}
+    finally{req.removeListener('aborted',aborted);res.removeListener?.('close',disconnected)}
   })()
 }
-export const ROUTES=['/state','/diagnostics','/login/start','/login/status','/login/cancel','/accounts/import','/accounts/export','/accounts/import-file','/quota','/quota/refresh','/quotas/refresh','/checkin','/checkin/all','/checkin/settings','/accounts/save','/accounts/activate','/accounts/auto-switch','/accounts/remove','/accounts/check','/models/save','/models/discover','/models/test','/activities/clear'] as const
+export const ROUTES=['/state','/diagnostics','/login/start','/login/status','/login/cancel','/login/confirm','/accounts/verify','/accounts/import','/accounts/export','/accounts/import-file','/quota','/quota/refresh','/quotas/refresh','/checkin','/checkin/all','/checkin/settings','/accounts/save','/accounts/activate','/accounts/auto-switch','/accounts/remove','/accounts/check','/models/save','/models/discover','/models/test','/activities/clear'] as const

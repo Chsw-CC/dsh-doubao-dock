@@ -132,11 +132,11 @@ test('Harness and multiple settings model tests share FIFO generation admission 
   assert.equal((await two).ok, true)
 })
 
-test('a failed model test releases its lease for Harness and cancellation preserves the lease through cleanup', async t => {
+test('a rejected model test releases its lease, while cancellation without an ACK pauses queued generations after cleanup', async t => {
   const f = fixture(t), active = f.job('failing-test'), next = f.job('cancellable', true), last = f.job('last-test')
   const failed = assert.rejects(f.testModel('failing-test'), { code: 'UPSTREAM_ERROR' })
   await active.started.promise
-  const controller = new AbortController(), harness = f.harness('cancellable', controller.signal), test = f.testModel('last-test')
+  const controller = new AbortController(), harness = f.harness('cancellable', controller.signal), test = assert.rejects(f.testModel('last-test'), { code: 'GENERATION_UNCONFIRMED' })
   f.finish('failing-test', true)
   await failed
   await vi.advanceTimersByTimeAsync(1000)
@@ -146,9 +146,8 @@ test('a failed model test releases its lease for Harness and cancellation preser
   assert.deepEqual(f.requests.map(row => row.name), ['failing-test', 'cancellable'])
   next.cleanup.resolve()
   assert.equal(failure(await harness), 'ABORTED')
-  await last.started.promise
-  f.finish('last-test')
-  assert.equal((await test).ok, true)
+  await test
+  assert.deepEqual(f.requests.map(row => row.name), ['failing-test', 'cancellable'], 'an unconfirmed old request must not silently admit the next billable request')
 })
 
 for (const action of ['remove', 'login'] as const) test(`${action} invalidates old Harness and settings waiters without sending the saved old cookie`, async t => {

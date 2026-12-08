@@ -327,7 +327,7 @@ test.for(['0.2.2-rc.5', '0.2.3-alpha.2'] as const)('settings reads and writes re
     assert.equal(state.status, 200)
     assert.match(state.headers.get('content-type') ?? '', /^application\/json/)
     assert.equal((await state.json()).ok, true)
-    const saved = await fetch(base + '/models/save', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ models: [] }) })
+    const saved = await fetch(base + '/models/save', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ expectedRevision: 0, models: [] }) })
     assert.equal(saved.status, 200)
     assert.match(saved.headers.get('content-type') ?? '', /^application\/json/)
     assert.equal((await saved.json()).ok, true)
@@ -391,7 +391,7 @@ test('registered discovery reads the current catalog without gateway access', as
       contextWindow: 81920, maxTokens: 4096, images: false,
       reasoning: false, tools: true, thinking: 'auto', badge: '限时优惠 0.01x',
     }
-    await f.request('/models/save', { models: [model] })
+    await f.request('/models/save', { expectedRevision: 0, models: [model] })
     assert.deepEqual(await discover(), [{
       id: model.id, name: model.name, contextWindow: model.contextWindow,
       maxTokens: model.maxTokens, inputModalities: ['text'],
@@ -402,7 +402,7 @@ test('registered discovery reads the current catalog without gateway access', as
     assert.equal(listed.name, model.name)
     assert.equal(listed.description, model.badge)
     assert.deepEqual(listed.badge, { text: model.badge, tone: 'info' })
-    await f.request('/models/save', { models: [] })
+    await f.request('/models/save', { expectedRevision: 1, models: [] })
     assert.deepEqual(await discover(), [])
   } finally { f.dispose() }
 })
@@ -415,7 +415,7 @@ test('model discovery labels subscription requirements without changing model id
       id: '5', name: '豆包 2.1 Pro', modelItemKey: '5', mode: 'work', source: 'remote', enabled: true,
       contextWindow: 128000, maxTokens: 8192, images: false, reasoning: false, tools: true, thinking: 'auto', badge: '0.65x',
     }
-    await f.request('/models/save', { models: [model] })
+    await f.request('/models/save', { expectedRevision: 0, models: [model] })
     const entries = await f.discoveries[0].discover() as Array<{ id: string; name: string }>
     assert.equal(entries[0].id, '5')
     assert.equal(entries[0].name, '豆包 2.1 Pro（订阅专享）')
