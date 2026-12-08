@@ -35,7 +35,7 @@ function setup(t: TestContext, resolve: (account: Account, signal: AbortSignal) 
     return accounts
   }
   let accounts = prewarm ? saveAccounts() : []
-  const service = new DockService({ store, projectName: 'Alpha', createClient: account => ({ resolveProjectByName: (_name: string, signal: AbortSignal) => resolve(account, signal) }) as unknown as DoubaoClient })
+  const service = new DockService({ store, accountSwitchSupported: true, projectName: 'Alpha', createClient: account => ({ resolveProjectByName: (_name: string, signal: AbortSignal) => resolve(account, signal) }) as unknown as DoubaoClient })
   if (!prewarm) accounts = saveAccounts()
   t.onTestFinished(async () => { await service.dispose(); rmSync(directory, { recursive: true, force: true }) })
   const adapter = (stream: (account: Account, options: WorkChatOptions) => AsyncGenerator<WorkStreamEvent>, conversations = new MemoryConversationStore()) => createDoubaoAdapter({

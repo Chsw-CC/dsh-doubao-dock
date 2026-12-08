@@ -13,7 +13,7 @@ import { imageRoutingRule, nativeImageModel, nativeImageTool, NATIVE_IMAGE_TOOL,
 import { isolatedHostTools, TOOL_ISOLATION_RULE, TOOL_POLICY_VERSION } from './doubao/tool-policy.js'
 import { requiresSubscription } from './model-access.js'
 import { LlmAdapterBase } from './protocol/host.js'
-import { MemoryConversationStore, type ConversationStore, type WorkConversation } from './conversations.js'
+import { ConversationCapacityError, MAX_CONTEXT_MESSAGE_HASHES, MemoryConversationStore, type ConversationStore, type WorkConversation } from './conversations.js'
 
 export const PROVIDER_ID = 'doubao'
 export const PROVIDER_NAME = '豆包工作 · Doubao Work'
@@ -37,6 +37,8 @@ export interface AccountPoolBinding {
   recordFailure?: (error: unknown) => void
 }
 export interface AdapterDeps {
+  /** The plugin lifetime also owns requests created by the Host adapter. */
+  signal?: AbortSignal
   getAccount: () => Account | undefined
   getModels: () => ModelConfig[]
   /** Exact opt-in names, still restricted to the tools supplied by the current Host request. */
@@ -207,18 +209,20 @@ export class DoubaoAdapter extends LlmAdapterBase {
       ...(model.badge || requiresSubscription(model) ? { badge: { text: [model.badge, requiresSubscription(model) ? '订阅专享' : ''].filter(Boolean).join(' · '), tone: /新上线|限时优惠|小额免费/.test(model.badge ?? '') ? 'info' : 'neutral' } } : {}),
     })) : []
   }
-  async resolveModel(provider: string, id: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  private configuredModel(provider: string, id: string, signal?: AbortSignal): ModelConfig {
     signal?.throwIfAborted()
     if (provider !== PROVIDER_ID) throw new DoubaoError('豆包工作适配器不支持此提供方。', 'INVALID_PROVIDER', 422)
     const model = this.deps.getModels().find(item => item.id === id && item.mode === 'work')
     if (!model) throw new DoubaoError('工作模型不存在，请刷新豆包模型目录后重新选择。', 'UNKNOWN_MODEL', 422)
-    return modelInfo(provider, model)
+    return model
+  }
+  async resolveModel(provider: string, id: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return modelInfo(provider, this.configuredModel(provider, id, signal))
   }
   async prepareCall(provider: string, id: string, signal?: AbortSignal): Promise<{ model: Record<string, unknown>; stream: (options: GenerateOptions) => AsyncGenerator<HostChunk> }> {
-    const resolved = await this.resolveModel(provider, id, signal)
-    const configured = this.deps.getModels().find(model => model.id === id)
-    const snapshot = configured ? structuredClone(configured) : undefined
-    return { model: resolved, stream: options => this.run({ ...options, model: id }, snapshot) }
+    // Resolve metadata and the executable request from one configuration version.
+    const snapshot = structuredClone(this.configuredModel(provider, id, signal))
+    return { model: modelInfo(provider, snapshot), stream: options => this.run({ ...options, model: id }, snapshot) }
   }
   stream(options: GenerateOptions): AsyncGenerator<HostChunk> {
     const configured = this.deps.getModels().find(model => model.id === options.model)
@@ -276,6 +280,7 @@ export class DoubaoAdapter extends LlmAdapterBase {
     } } }
   }
   private async *run(options: GenerateOptions, model?: ModelConfig): AsyncGenerator<HostChunk> {
+    if(this.deps.signal)options={...options,signal:options.signal?AbortSignal.any([options.signal,this.deps.signal]):this.deps.signal}
     if (options.purpose === 'session-title') {
       try {
         options.signal?.throwIfAborted()
@@ -340,6 +345,7 @@ export class DoubaoAdapter extends LlmAdapterBase {
   private async *runAttempt(options: GenerateOptions, model: ModelConfig | undefined, current: Account | undefined, progress: () => void, onFailure: (error: unknown) => void): AsyncGenerator<HostChunk> {
     let releaseConversation: (() => void) | undefined
     let releaseAccount: (() => void) | undefined
+    let releaseCapacity: (() => void) | undefined
     let nextIndex = 0
     let textBlock: { index: number; text: string; closed?: boolean } | undefined
     let reasoningBlock: { index: number; text: string; closed?: boolean } | undefined
@@ -405,6 +411,7 @@ export class DoubaoAdapter extends LlmAdapterBase {
       if (this.deps.isAccountCurrent && !this.deps.isAccountCurrent(current)) throw new DoubaoError('账号已移除或会话已更新，请重新发起请求。', 'ACCOUNT_CHANGED', 409, undefined, true)
       const client = this.client(structuredClone(current))
       let conversation: WorkConversation | undefined = sessionId ? this.conversations.get(sessionId, current) : undefined
+      if (sessionId) releaseCapacity = this.conversations.reserve?.(sessionId, current)
       // Harness executes the prompt-level tools after the completed reply.
       // A native Doubao task would wait on a separate runtime that cannot read
       // the Harness workspace. Migrate old task bindings with the full history.
@@ -619,10 +626,16 @@ export class DoubaoAdapter extends LlmAdapterBase {
       options.signal?.throwIfAborted()
       if (sessionId && conversation && !generatedInternally) {
         const assistantHashes = projectMessages([{ role: 'assistant', content: assistant }]).map(message => message.hash)
-        this.conversations.set(sessionId, current, {
-          ...conversation,
-          ...(!options.purpose && assistantHashes.length ? { context: { ...context, messageHashes: [...context.messageHashes, ...assistantHashes] } } : {}),
-        })
+        const messageHashes = [...context.messageHashes, ...assistantHashes]
+        const { context: _oldContext, ...cursor } = conversation
+        const completed = { ...cursor, ...(!options.purpose && assistantHashes.length && messageHashes.length <= MAX_CONTEXT_MESSAGE_HASHES ? { context: { ...context, messageHashes } } : {}) }
+        try { this.conversations.set(sessionId, current, completed) }
+        catch (error) {
+          // Proven-prefix hashes are an optimization. Their size must not turn a
+          // completed generation into failure or discard an accepted cloud cursor.
+          if (!(error instanceof ConversationCapacityError) || !completed.context) throw error
+          this.conversations.set(sessionId, current, cursor)
+        }
       }
       yield { type: 'finish', reason: { kind: calls.length ? 'tool-calls' : 'stop' } }
     } catch (error) {
@@ -631,7 +644,7 @@ export class DoubaoAdapter extends LlmAdapterBase {
       if (pendingText) yield* emitText(takePendingText().text)
       yield* closeText()
       yield this.failureChunk(error, options.signal)
-    } finally { releaseConversation?.(); releaseAccount?.() }
+    } finally { releaseCapacity?.(); releaseConversation?.(); releaseAccount?.() }
   }
 }
 export function createDoubaoAdapter(deps: AdapterDeps): DoubaoAdapter { return new DoubaoAdapter(deps) }

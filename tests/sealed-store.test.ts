@@ -24,8 +24,8 @@ function scratch(t: TestContext): string {
   t.onTestFinished(() => { faults.backupUnavailable = false; rmSync(directory, { recursive: true, force: true }) })
   return directory
 }
-function legacyState(count = 1): DockState {
-  const state = new DockStore('/unused-synthetic-sealed-state').snapshot()
+function legacyState(count = 1): Omit<DockState, 'modelRevision' | 'requestBarriers' | 'requestIntents'> {
+  const { modelRevision: _revision, requestBarriers: _barriers, requestIntents: _intents, ...state } = new DockStore('/unused-synthetic-sealed-state').snapshot()
   state.accounts = Array.from({ length: count }, (_, index) => ({ id: `legacy-${index}`, label: `旧账号 ${index}`, session, source: 'manual', createdAt: '2026-12-01T00:00:00.000Z', identity: { userId: `legacy-user-${index}` } }))
   state.activeAccountId = state.accounts[0]?.id ?? null
   state.models = [model]
@@ -51,10 +51,10 @@ test('a legacy plaintext state migrates atomically without leaving a plaintext b
   const directory = scratch(t), file = join(directory, 'state.json'), state = legacyState()
   writeFileSync(file, JSON.stringify(state, null, 2))
   const store = new DockStore(directory)
-  assert.deepEqual(store.snapshot(), state)
+  assert.deepEqual(store.snapshot(), { ...state, modelRevision: 0, requestBarriers: {}, requestIntents: {} })
   assert.doesNotMatch(readFileSync(file, 'utf8'), /synthetic-sealed-secret|synthetic-token/)
   assert.deepEqual(readdirSync(directory).filter(name => name !== 'state.json' && name !== 'credentials.key'), [])
-  assert.deepEqual(new DockStore(directory).snapshot(), state)
+  assert.deepEqual(new DockStore(directory).snapshot(), { ...state, modelRevision: 0, requestBarriers: {}, requestIntents: {} })
 })
 
 test.skipIf(process.platform === 'win32')('opening encrypted data with a missing key never creates a replacement key', t => {

@@ -123,6 +123,12 @@ export interface DockState {
   /** Only explicitly selected accounts participate; new accounts stay out. */
   accountPoolIds: string[]
   models: ModelConfig[]
+  /** Compare-and-set version of catalog and user model preferences. */
+  modelRevision: number
+  /** Stable, hashed owner keys survive removing/re-adding a local account. */
+  requestBarriers: Record<string, RequestBarrier>
+  /** Persisted before network dispatch; unfinished entries require reconciliation. */
+  requestIntents: Record<string, GenerationIntent>
   activities: Activity[]
   health: Record<string, Health>
   quota: Record<string, QuotaSummary>
@@ -131,3 +137,17 @@ export interface DockState {
   checkinChecks: Record<string, CheckinCheck>
 }
 export interface PublicAccount extends Omit<Account, 'session'> { sessionHint: string; health?: Health; quota?: QuotaSummary; checkin?: CheckinStatus; checkinCheck?: CheckinCheck }
+export interface RequestBarrier {
+  code: 'RISK_CHALLENGE' | 'REQUEST_RESTRICTED' | 'GENERATION_UNCONFIRMED'
+  recordedAt: string
+}
+export interface AccountRequestStatus {
+  state: 'paused' | 'cooldown'
+  code: RequestBarrier['code'] | 'REQUEST_PAUSED' | 'REQUEST_COOLDOWN'
+  message: string
+  retryAt?: string
+}
+export interface GenerationIntent {
+  operationId: string
+  createdAt: string
+}

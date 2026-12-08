@@ -43,7 +43,7 @@ export function apply(ctx:HostContext,config:{enabled?:boolean;autoRestartRunnin
   const conversations=new FileConversationStore()
   const clientOptions={desktopIdentity:envBoolean('DOUBAO_DOCK_DESKTOP_IDENTITY',true),bridge:envBoolean('DOUBAO_DOCK_SIGNED_BRIDGE',true),bridgePolicy:'strict' as const,bridgePort:envPort('DOUBAO_DOCK_BRIDGE_PORT',9222),autoRestartRunning:config.autoRestartRunning??bridgeRestartAllowed()}
   const service=new DockService({clientOptions,projectId:config.projectId,projectName:config.projectName,onModelsUpdated:()=>{ctx.emit('llm/models-updated','doubao')}})
-  const adapter=createDoubaoAdapter({clientOptions,allowedPluginTools:config.allowedPluginTools,getAccount:service.getAccount,getModels:service.getModels,isAccountCurrent:service.isAccountCurrent,bindAccountPool:service.bindAccountPool,project:service.project,resolveProject:service.resolveProject,conversations,attachments:()=>ctx.get('attachments') as ReturnType<NonNullable<AdapterDeps['attachments']>>,onError:(error,account)=>{try{if(account)service.reportAccountError(account,error)}catch{/* Status persistence must not replace the original error. */}try{service.recordRequestError(error,account)}catch{/* Never replace a generation error with a logging error. */}}})
+  const adapter=createDoubaoAdapter({signal:service.signal,clientOptions,createClient:service.createGenerationClient,allowedPluginTools:config.allowedPluginTools,getAccount:service.getAccount,getModels:service.getModels,isAccountCurrent:service.isAccountCurrent,bindAccountPool:service.bindAccountPool,project:service.project,resolveProject:service.resolveProject,conversations,attachments:()=>ctx.get('attachments') as ReturnType<NonNullable<AdapterDeps['attachments']>>,onError:(error,account)=>{try{if(account)service.reportAccountError(account,error)}catch{/* Status persistence must not replace the original error. */}try{service.recordRequestError(error,account)}catch{/* Never replace a generation error with a logging error. */}}})
   const settingsNs=ctx.fiber?.entry?.options?.id || name
   ctx.effect(()=>ctx.llm.registerAdapter(['doubao'],adapter),'doubao: native adapter')
   ctx.effect(()=>ctx.llm.registerConfigurableProviders([{provider:'doubao',displayName:'豆包工作 · Doubao Work',settingsNs,settingsPath:[],declared:false}]),'doubao: provider directory')
@@ -56,7 +56,7 @@ export function apply(ctx:HostContext,config:{enabled?:boolean;autoRestartRunnin
       if('rejection' in admission){res.statusCode=admission.rejection;res.end();return}
       if(admission.peer.signal.aborted){res.statusCode=401;res.end();return}
       if(admission.peer.principal.kind!=='owner'){res.statusCode=403;res.end();return}
-      return handleHttp(service,req,res)
+      return handleHttp(service,req,res,admission.peer.signal)
     }}),`doubao: ${path}`)
   })
 }

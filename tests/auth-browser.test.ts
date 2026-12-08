@@ -125,6 +125,24 @@ beforeEach(() => {
 })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
+test('account recovery opens and restores the official page before confirmation without sending a verification', async () => {
+  const onSession = vi.fn()
+  const manager = new BrowserLoginManager({ directory, pollIntervalMs: 10, onSession })
+  const initialSession = { cookie: 'sessionid=owned-recovery-cookie', userAgent: 'Fixture Browser', query: { aid: '497858', device_id: 'old-device' }, capturedAt: '2026-12-08T00:00:00.000Z' }
+  try {
+    manager.startVerification({ initialSession, expectedUserId: 'own-stable-user' })
+    await vi.waitFor(() => expect(manager.status().awaitingConfirmation).toBe(true))
+    expect(calls.filter(frame => frame.method === 'Page.navigate')).toHaveLength(1)
+    const restored = calls.find(frame => frame.method === 'Storage.setCookies')
+    expect(restored?.params?.cookies).toEqual([{ name: 'sessionid', value: 'owned-recovery-cookie', url: DOUBAO_LOGIN_URL, secure: true, httpOnly: true }])
+    expect(calls.filter(frame => frame.method === 'Runtime.evaluate' && frame.params?.awaitPromise === true)).toHaveLength(0)
+    expect(onSession).not.toHaveBeenCalled()
+    manager.confirmVerification()
+    await vi.waitFor(() => expect(manager.status().state).toBe('success'))
+    expect(onSession).toHaveBeenCalledOnce()
+  } finally { await manager.cancel() }
+})
+
 test('native login launches only an isolated browser and cleans up its own process and profile once', async () => {
   const controller = new AbortController()
   const browser = await launchLoginBrowser({ directory, signal: controller.signal })

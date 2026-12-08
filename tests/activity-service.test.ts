@@ -57,6 +57,7 @@ function setup(t: TestContext, override?: (account: Account) => ClientOverrides)
   const service = new DockService({checkinStatusBrowser:async()=>({status:'pending'}),
     store,
     checkinForTests: true,
+    accountSwitchSupported: true,
     createClient: account => ({
       listModels: async () => [model],
       getIdentity: async () => ({ userId: account.identity?.userId ?? account.id, nickname: account.label }),

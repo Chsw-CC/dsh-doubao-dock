@@ -23,6 +23,10 @@ export interface RequestSchedulerControl {
   assertAvailable(): void
   backoff(): RequestCooldownError
   pause(error: Error): void
+  readonly pauseReason: Error | undefined
+  /** Read-only presentation of rate cooling; reading never admits a request. */
+  readonly retryAt: number | undefined
+  onPause(listener: (error: Error | undefined) => void): () => void
   onBlocked(listener: (error: Error) => void): () => void
 }
 
@@ -44,8 +48,15 @@ class AccountRequestScheduler implements RequestSchedulerControl {
   private generation = 0
   private retired = false
   private readonly blockedListeners = new Set<(error: Error) => void>()
+  private readonly pauseListeners = new Set<(error: Error | undefined) => void>()
 
   get epoch(): number { return this.generation }
+  get pauseReason(): Error | undefined { return this.paused }
+  get retryAt(): number | undefined { return this.cooldownUntil > Date.now() ? this.cooldownUntil : undefined }
+  onPause(listener: (error: Error | undefined) => void): () => void {
+    this.pauseListeners.add(listener)
+    return () => { this.pauseListeners.delete(listener) }
+  }
 
   assertCurrent(epoch: number): void {
     if (this.retired || epoch !== this.generation) throw new RequestSessionChangedError()
@@ -96,10 +107,13 @@ class AccountRequestScheduler implements RequestSchedulerControl {
     // Expiring a cooldown never resumes work held before a verification error.
     let failure = error
     try { this.assertAvailable() } catch (blocked) { failure = blocked as Error }
-    this.rejectWaiting(failure)
+    try { for (const listener of this.pauseListeners) listener(error) }
+    finally { this.rejectWaiting(failure) }
   }
 
   resume(): void {
+    // Never make the queue available before its durable verification barrier clears.
+    for (const listener of this.pauseListeners) listener(undefined)
     this.generation++
     this.paused = undefined
     this.retired = false

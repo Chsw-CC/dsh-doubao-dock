@@ -36,7 +36,7 @@ const demoCheckins=new Set<string>()
 const service=new DockService({store,preview:true,...(demo?{createLogin:demoLogin,checkinStatusBrowser:async({expectedUserId}:BrowserCheckinOptions)=>{
   const account=store.snapshot().accounts.find(account=>account.identity?.userId===expectedUserId)
   return{status:account&&demoCheckins.has(account.id)?'already' as const:'pending' as const}
-},createClient:(account:Account)=>({
+},accountSwitchSupported:true,createClient:(account:Account)=>({
   testModel:async()=>({latencyMs:286}),
   listModels:async()=>store.snapshot().models,
   getIdentity:async()=>{

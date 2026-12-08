@@ -45,7 +45,7 @@ test('first sync leaves subscription models opt-in and gives Seedream a non-subs
   assert.equal(catalog.find(row => row.id === 'image-gen')?.subscriptionRequired, undefined)
   assert.equal(new DockStore(store.directory).snapshot().models.find(row => row.id === pro.id)?.subscriptionRequired, true)
 
-  await service.dispatch('POST', '/models/save', { models: catalog.map(row => row.id === pro.id ? { ...row, enabled: true } : row) })
+  await service.dispatch('POST', '/models/save', { expectedRevision: service.state().modelRevision, models: catalog.map(row => row.id === pro.id ? { ...row, enabled: true } : row) })
   await service.dispatch('POST', '/models/discover', {})
   assert.equal(service.getModels().find(row => row.id === pro.id)?.enabled, true, 'an existing explicit subscriber selection must survive sync')
   assert.equal(service.getModels().find(row => row.id === 'image-gen')?.modelItemKey, lite.modelItemKey)
@@ -64,7 +64,7 @@ test('a new non-subscription image carrier clears the old requirement while reta
   const models = [pro]
   const { service } = fixture(t, models)
   await service.dispatch('POST', '/models/discover', {})
-  await service.dispatch('POST', '/models/save', { models: service.getModels().map(row => row.id === 'image-gen' ? { ...row, enabled: true } : row) })
+  await service.dispatch('POST', '/models/save', { expectedRevision: service.state().modelRevision, models: service.getModels().map(row => row.id === 'image-gen' ? { ...row, enabled: true } : row) })
   models.push(lite)
   await service.dispatch('POST', '/models/discover', {})
   const image = service.getModels().find(row => row.id === 'image-gen')

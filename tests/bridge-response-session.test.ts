@@ -109,3 +109,33 @@ test.each(['before-headers', 'after-200-headers', 'after-429-headers'] as const)
     vi.useRealTimers()
   }
 })
+
+test.each(['code', 'error_code', 'status_code'].flatMap(field => [
+  { field, decision: undefined, expected: 'REQUEST_RESTRICTED' },
+  { field, decision: { type: 'verify' }, expected: 'RISK_CHALLENGE' },
+  { field, decision: { type: 'verify', subtype: 'rate_limit' }, expected: 'REQUEST_RATE_LIMITED' },
+]))('identity data.$field retains $expected and its account-wide admission barrier', async ({ field, decision, expected }) => {
+  vi.useFakeTimers()
+  const accountId = randomUUID()
+  let checks = 0, business = 0
+  const transport: BridgeTransport = {
+    available: async () => true, ensure: async () => true,
+    json: async () => { checks++; return { status: 200, text: JSON.stringify({ code: 0, data: { [field]: 710022004, ...(decision ? { decision } : {}) } }) } },
+    stream: async function* () { business++; throw new Error('must not dispatch business work') },
+  }
+  try {
+    const client = new DoubaoClient({ session, identity, accountId, bridgeTransport: transport })
+    await assert.rejects(client.getQuota(), { code: expected, upstreamCode: 710022004 })
+    assert.throws(() => getAccountScheduler(accountId).assertAvailable())
+    await assert.rejects(client.getQuota())
+    assert.equal(checks, 1, 'a blocked identity request cannot repeat its preflight')
+    assert.equal(business, 0)
+    await vi.advanceTimersByTimeAsync(10_001)
+    if (expected === 'RISK_CHALLENGE') {
+      assert.throws(() => getAccountScheduler(accountId).assertAvailable(), { code: expected })
+      const fresh = new DoubaoClient({ session, identity, accountId, bridgeTransport: transport })
+      await assert.rejects(fresh.getQuota(), { code: expected, local: true })
+      assert.equal(checks, 1, 'a fresh client must share the verification pause')
+    } else assert.doesNotThrow(() => getAccountScheduler(accountId).assertAvailable())
+  } finally { resetAccountScheduler(accountId); vi.useRealTimers() }
+})

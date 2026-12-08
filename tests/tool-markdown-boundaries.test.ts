@@ -6,8 +6,8 @@ const tools: InboundTool[] = [{ type: 'function', function: { name: 'read_file',
 const call = '{"name":"read_file","arguments":{"path":"a.ts"}}'
 const parse = (text: string) => parseToolCalls(text, tools, index => `call-${index}`)
 
-test.each(['doubao-tool', 'json'])('removing a %s call preserves the surrounding paragraphs and indentation', language => {
-  const source = `上段。\n\n\`\`\`${language}\n${call}\n\`\`\`\n\n  下段。  \n`
+test('removing an explicit call preserves the surrounding paragraphs and indentation', () => {
+  const source = `上段。\n\n\`\`\`doubao-tool\n${call}\n\`\`\`\n\n  下段。  \n`
   const parsed = parse(source)
   assert.equal(parsed.text, '上段。\n\n\n\n  下段。  \n')
   assert.equal(parsed.calls.length, 1)
@@ -15,8 +15,8 @@ test.each(['doubao-tool', 'json'])('removing a %s call preserves the surrounding
   assert.equal(parsed.rejectedCalls, false)
 })
 
-test.each(['doubao-tool', 'json'])('removing a %s call cannot join adjacent prose into one paragraph', language => {
-  const parsed = parse(`上段。\n\`\`\`${language}\n${call}\n\`\`\`\n下段。`)
+test('removing an explicit call cannot join adjacent prose into one paragraph', () => {
+  const parsed = parse(`上段。\n\`\`\`doubao-tool\n${call}\n\`\`\`\n下段。`)
   assert.equal(parsed.text, '上段。\n\n下段。')
   assert.equal(parsed.calls.length, 1)
 })
@@ -26,6 +26,8 @@ test.each([
   '\t```js\nconst example = true\n```\n\n',
   '  \n普通正文  \n\n',
   '```json\n{"name":"read_file","arguments":"not valid JSON"}\n```\n',
+  `上段。\n\n\`\`\`json\n${call}\n\`\`\`\n\n  下段。  \n`,
+  '```json\n{"name":"unknown_tool","arguments":{}}\n```',
 ])('ordinary code and prose retain their original whitespace: %j', source => {
   assert.deepEqual(parse(source), { calls: [], text: source, rejectedCalls: false })
 })
@@ -77,10 +79,10 @@ test('the closing fence accepts CRLF without consuming surrounding prose whitesp
   assert.equal(parsed.calls.length, 1)
 })
 
-test('an invalid explicit call stays rejected even when another valid JSON call follows', () => {
+test('an invalid explicit call stays rejected while a following JSON example remains visible', () => {
   const parsed = parse(`\`\`\`doubao-tool\n{"name":"read_file","arguments":{"path":1}}\n\`\`\`\n\n\`\`\`json\n${call}\n\`\`\``)
-  assert.equal(parsed.calls.length, 1)
-  assert.equal(parsed.calls[0].arguments, '{"path":"a.ts"}')
+  assert.equal(parsed.calls.length, 0)
   assert.equal(parsed.rejectedCalls, true)
-  assert.ok(!parsed.text.includes('"arguments"'))
+  assert.ok(!parsed.text.includes('"path":1'))
+  assert.ok(parsed.text.includes('```json\n' + call + '\n```'))
 })

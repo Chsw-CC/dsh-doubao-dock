@@ -12,17 +12,35 @@
  * verify it in the same page execution context before dispatching business work.
  */
 import { execFile, spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { posix, win32 } from 'node:path'
 import { PATHS, record } from './protocol.js'
+import { readBoundedResponse } from '../response.js'
 
 export const DEFAULT_BRIDGE_PORT = 9222
 /** A human confirmation must not consume the whole generation deadline. */
 const BRIDGE_CONFIRM_TIMEOUT_MS = 30_000
 const PUSH_BINDING = '__dshDoubaoDockPush'
 const SESSION_VAR = '__dshDoubaoDockSession'
+const CREDENTIAL_MARKER_HEADER = 'x-dsh-doubao-credential-lease'
+export const BRIDGE_STREAM_BUFFER_MAX_BYTES = 8_388_608
+export const BRIDGE_STREAM_HIGH_WATER_BYTES = 262_144
+const BRIDGE_STREAM_MAX_PENDING_CHUNKS = 64
+const BRIDGE_STREAM_CHUNK_CHARACTERS = 16_384
+const BRIDGE_STREAM_TIMEOUT_MS = 300_000
+const BRIDGE_JSON_TIMEOUT_MS = 30_000
+
+export class BridgeTimeoutError extends Error {
+  readonly code = 'BRIDGE_TIMEOUT'
+  constructor() { super('豆包签名桥请求超时。'); this.name = 'BridgeTimeoutError' }
+}
+
+export class BridgeBufferOverflowError extends Error {
+  readonly code = 'BRIDGE_BUFFER_OVERFLOW'
+  constructor() { super('豆包签名桥响应积压超过 8 MiB，已停止本轮请求。'); this.name = 'BridgeBufferOverflowError' }
+}
 
 export interface BridgeJsonResult { status: number; text: string }
 export interface BridgeResponseMetadata { status: number; contentType: string }
@@ -47,7 +65,8 @@ function identityErrorCode(value: unknown): BridgeIdentityErrorCode | undefined 
 export interface BridgeTransport {
   available(port: number): Promise<boolean>
   ensure(port: number, options?: BridgeEnsureOptions): Promise<boolean>
-  stream(url: string, body: string, port: number, signal?: AbortSignal, onResponse?: (response: BridgeResponseMetadata) => void, expectedUserId?: string): AsyncIterable<string>
+  /** Runs synchronously after page credentials are verified and immediately before the business fetch is released. */
+  stream(url: string, body: string, port: number, signal?: AbortSignal, onResponse?: (response: BridgeResponseMetadata) => void, expectedUserId?: string, onDispatch?: () => void): AsyncIterable<string>
   json(url: string, body: string | undefined, port: number, signal?: AbortSignal, protocol?: BridgeJsonProtocol, expectedUserId?: string): Promise<BridgeJsonResult>
 }
 
@@ -69,9 +88,10 @@ export function pickTarget(list: unknown): Target | undefined {
 }
 
 async function listTargets(port: number, signal?: AbortSignal): Promise<unknown> {
-  const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: probeSignal(signal) })
-  if (!response.ok) return undefined
-  return response.json()
+  const deadline = probeSignal(signal)
+  const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: deadline })
+  if (!response.ok) { void response.body?.cancel().catch(() => {}); return undefined }
+  return JSON.parse(await readBoundedResponse(response, 1_048_576, deadline))
 }
 
 export async function bridgeAvailable(port = DEFAULT_BRIDGE_PORT, signal?: AbortSignal): Promise<boolean> {
@@ -396,12 +416,43 @@ export async function ensureBridge(port = DEFAULT_BRIDGE_PORT, options: EnsureBr
 
 interface CdpMessage { id?: number; result?: Record<string, unknown>; error?: { message?: string }; method?: string; params?: Record<string, unknown> }
 
+/** Fetch interception belongs to one operation at a time on a shared signer. */
+const signerLeases = new Map<number, Promise<void>>()
+async function acquireSignerLease(port: number, signal?: AbortSignal): Promise<() => void> {
+  signal?.throwIfAborted()
+  const previous = signerLeases.get(port) ?? Promise.resolve()
+  let release!: () => void
+  const current = new Promise<void>(resolve => { release = resolve })
+  const tail = previous.then(() => current)
+  signerLeases.set(port, tail)
+  let abort: (() => void) | undefined
+  try {
+    await (signal ? Promise.race([previous, new Promise<never>((_resolve, reject) => {
+      abort = () => reject(signal.reason)
+      signal.addEventListener('abort', abort, { once: true })
+      if (signal.aborted) abort()
+    })]) : previous)
+    signal?.throwIfAborted()
+  } catch (error) {
+    release()
+    void tail.then(() => { if (signerLeases.get(port) === tail) signerLeases.delete(port) })
+    throw error
+  }
+  finally { if (abort) signal?.removeEventListener('abort', abort) }
+  let released = false
+  return () => {
+    if (released) return
+    released = true; release()
+    if (signerLeases.get(port) === tail) signerLeases.delete(port)
+  }
+}
+
 class Cdp {
   private nextId = 0
   private closed = false
   private readonly pending = new Map<number, { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void; cleanup: () => void }>()
   private readonly listeners = new Set<(message: CdpMessage) => void>()
-  constructor(private readonly socket: WebSocket) {
+  constructor(private readonly socket: WebSocket, private readonly release?: () => void) {
     socket.addEventListener('message', event => {
       if (typeof event.data !== 'string') return
       let message: CdpMessage
@@ -417,20 +468,21 @@ class Cdp {
     })
     socket.addEventListener('close', () => {
       this.closed = true
+      this.release?.()
       for (const request of this.pending.values()) { request.cleanup(); request.reject(new Error('cdp socket closed')) }
       this.pending.clear()
       for (const listener of this.listeners) listener({ method: '__closed' })
     })
   }
-  send(method: string, params: Record<string, unknown> = {}, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  send(method: string, params: Record<string, unknown> = {}, signal?: AbortSignal, timeoutMs: number | null = 15_000): Promise<Record<string, unknown>> {
     signal?.throwIfAborted()
     if (this.closed) return Promise.reject(new Error('cdp socket closed'))
     const id = ++this.nextId
     return new Promise((resolve, reject) => {
       const cleanup = (): void => { clearTimeout(timer); signal?.removeEventListener('abort', abort) }
       const abort = (): void => { this.pending.delete(id); cleanup(); reject(signal?.reason ?? new Error('aborted')) }
-      const timer = setTimeout(() => { this.pending.delete(id); cleanup(); reject(new Error(`cdp timeout: ${method}`)) }, 15_000)
-      timer.unref?.()
+      const timer = timeoutMs === null ? undefined : setTimeout(() => { this.pending.delete(id); cleanup(); reject(params.awaitPromise ? new BridgeTimeoutError() : new Error(`cdp timeout: ${method}`)) }, timeoutMs)
+      timer?.unref?.()
       this.pending.set(id, { resolve, reject, cleanup })
       signal?.addEventListener('abort', abort, { once: true })
       try { this.socket.send(JSON.stringify({ id, method, params })) }
@@ -438,16 +490,19 @@ class Cdp {
     })
   }
   on(listener: (message: CdpMessage) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
-  close(): void { try { this.socket.close() } catch { /* already gone */ } }
+  releaseLease(): void { this.release?.() }
+  close(): void { try { this.socket.close() } catch { /* already gone */ } finally { this.release?.() } }
 }
 
-async function connect(port: number, signal?: AbortSignal): Promise<Cdp | undefined> {
+async function connect(port: number, signal?: AbortSignal, exclusive = false): Promise<Cdp | undefined> {
   signal?.throwIfAborted()
+  const release = exclusive ? await acquireSignerLease(port, signal) : undefined
+  try {
   const list = await listTargets(port, signal)
   signal?.throwIfAborted()
   const target = pickTarget(list)
   const url = target?.webSocketDebuggerUrl
-  if (typeof url !== 'string' || !url) return undefined
+  if (typeof url !== 'string' || !url) { release?.(); return undefined }
   const socket = new WebSocket(url)
   await new Promise<void>((resolve, reject) => {
     const cleanup = (): void => { clearTimeout(timer); signal?.removeEventListener('abort', abort); socket.removeEventListener('open', opened); socket.removeEventListener('error', failed) }
@@ -461,7 +516,116 @@ async function connect(port: number, signal?: AbortSignal): Promise<Cdp | undefi
     if (signal?.aborted) abort()
   })
   if (signal?.aborted) { socket.close(); signal.throwIfAborted() }
-  return new Cdp(socket)
+  return new Cdp(socket, release)
+  } catch (error) { release?.(); throw error }
+}
+
+/** Bind both HTTP requests to the credentials actually verified by the server.
+ * The marker is removed before dispatch; only this operation's requests change.
+ * HttpOnly cookies stay in memory and never enter page results or diagnostics.
+ */
+async function guardPageCredentials(cdp: Cdp, url: string, token: string, requireBusiness: boolean, signal?: AbortSignal, onDispatch?: () => void): Promise<{ assertNoFailure(): void; assertComplete(): void; close(): Promise<void> }> {
+  const target = new URL(url)
+  const identity = new URL(PATHS.identity, 'https://www.doubao.com')
+  let credentials: string | undefined, loginFingerprint: string | undefined, authorization: string | undefined
+  let identitySeen = false, businessSeen = false, released = false, failure: Error | undefined
+  const pending = new Set<string>()
+  const loginCookies = (cookie: string): string | undefined => {
+    const pairs = cookie.split(';').map(value => value.trim()).filter(value => /^(?:sessionid(?:_ss)?|sid_guard|sid_tt|uid_tt(?:_ss)?)=/i.test(value)).sort()
+    if (!pairs.some(value => /^(?:sessionid(?:_ss)?|sid_guard|sid_tt)=/i.test(value))) return undefined
+    return createHash('sha256').update(pairs.join(';')).digest('hex')
+  }
+  const off = cdp.on(message => {
+    if (message.method !== 'Fetch.requestPaused') return
+    const params = record(message.params), request = record(params?.request), rawHeaders = record(request?.headers)
+    const requestId = typeof params?.requestId === 'string' ? params.requestId : undefined
+    if (!requestId || !rawHeaders) return
+    const entries = Object.entries(rawHeaders).filter((item): item is [string, string] => typeof item[1] === 'string')
+    const marker = entries.find(([name]) => name.toLowerCase() === CREDENTIAL_MARKER_HEADER)?.[1]
+    if (marker !== `${token}:identity` && marker !== `${token}:business`) {
+      let protectedPath = false
+      try {
+        const actual = new URL(String(request?.url))
+        protectedPath = [identity, target].some(expected => actual.origin === expected.origin && actual.pathname === expected.pathname)
+      } catch { /* A malformed matching request cannot prove a safe dispatch. */ }
+      if (protectedPath) {
+        // A preload hook may rebuild only business headers and drop our marker.
+        // Never let that path bypass credential pinning. During this short
+        // preparation window a concurrent official request to the same path is
+        // also rejected; unrelated paths retain their original requests.
+        failure ??= new BridgeIdentityError('BRIDGE_IDENTITY_UNCONFIRMED')
+        pending.add(requestId)
+        void cdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {}).finally(() => pending.delete(requestId))
+      } else void cdp.send('Fetch.continueRequest', { requestId }).catch(() => {})
+      return
+    }
+    pending.add(requestId)
+    void (async () => {
+      try {
+        signal?.throwIfAborted()
+        const actual = new URL(String(request?.url))
+        const isIdentity = marker === `${token}:identity`
+        const expected = isIdentity ? identity : target
+        if (actual.origin !== expected.origin || actual.pathname !== expected.pathname || (isIdentity && request?.method !== 'GET')) throw new BridgeIdentityError('BRIDGE_IDENTITY_UNCONFIRMED')
+        const cookie = entries.find(([name]) => name.toLowerCase() === 'cookie')?.[1]
+        if (!cookie || cookie.length > 131_072 || /[\r\n]/.test(cookie)) throw new BridgeIdentityError('BRIDGE_IDENTITY_UNCONFIRMED')
+        const fingerprint = loginCookies(cookie)
+        const requestAuthorization = entries.find(([name]) => name.toLowerCase() === 'authorization')?.[1]
+        if (!fingerprint) throw new BridgeIdentityError('BRIDGE_IDENTITY_UNCONFIRMED')
+        if (isIdentity) {
+          if (identitySeen) throw new BridgeIdentityError('BRIDGE_IDENTITY_UNCONFIRMED')
+          identitySeen = true; credentials = cookie; loginFingerprint = fingerprint; authorization = requestAuthorization
+          // A hook that discards the operation marker must fail before the
+          // renderer can dispatch business work after its identity response.
+          await cdp.send('Runtime.evaluate', { expression: `window[${JSON.stringify(`__dshDoubaoCredential_${token}`)}] = true`, returnByValue: true }, signal)
+        } else {
+          if (!identitySeen || !credentials || businessSeen) throw new BridgeIdentityError('BRIDGE_IDENTITY_UNCONFIRMED')
+          if (fingerprint !== loginFingerprint || requestAuthorization !== authorization) throw new BridgeIdentityError('BRIDGE_ACCOUNT_MISMATCH')
+          businessSeen = true
+        }
+        // Explicit headers freeze the verified cookie even if the global jar
+        // changes between this comparison and Fetch.continueRequest dispatch.
+        const headers = entries.filter(([name]) => ![CREDENTIAL_MARKER_HEADER, 'cookie', 'authorization'].includes(name.toLowerCase())).map(([name, value]) => ({ name, value }))
+        headers.push({ name: 'Cookie', value: credentials! })
+        if (authorization !== undefined) headers.push({ name: 'Authorization', value: authorization })
+        // Commit the caller's durable intent after all bridge preparation and
+        // identity checks, but before the browser can release this request.
+        if (!isIdentity) onDispatch?.()
+        await cdp.send('Fetch.continueRequest', { requestId, headers }, signal)
+        if (!isIdentity || !requireBusiness) {
+          // Credentials are immutable once this request has continued. The
+          // stream may remain open while stop/ACK or read-only requests need
+          // their own signer lease; do not hold the lease through response EOF.
+          await cdp.send('Fetch.disable', {}, signal)
+          released = true; off(); cdp.releaseLease()
+        }
+      } catch (error) {
+        // A CDP command may fail before or after the request was released. Keep
+        // its concrete failure so the caller can conservatively settle intent.
+        if (error instanceof Error) failure ??= error
+        else failure ??= new Error('The intercepted page request could not be continued.')
+        await cdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {})
+      } finally { pending.delete(requestId) }
+    })()
+  })
+  try {
+    await cdp.send('Fetch.enable', { patterns: [...new Set([`${identity.origin}${identity.pathname}*`, `${target.origin}${target.pathname}*`])].map(urlPattern => ({ urlPattern, requestStage: 'Request' })) }, signal)
+  } catch (error) { off(); throw new BridgeIdentityError('BRIDGE_IDENTITY_UNCONFIRMED') }
+  return {
+    assertNoFailure() { if (failure) throw failure },
+    assertComplete() {
+      if (failure) throw failure
+      if (!identitySeen || (requireBusiness && !businessSeen)) throw new BridgeIdentityError('BRIDGE_IDENTITY_UNCONFIRMED')
+    },
+    async close() {
+      off()
+      const cleanup = AbortSignal.timeout(1000)
+      await Promise.all([...pending].map(requestId => cdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }, cleanup).catch(() => {})))
+      if (!released) await cdp.send('Fetch.disable', {}, cleanup).catch(() => {})
+      await cdp.send('Runtime.evaluate', { expression: `delete window[${JSON.stringify(`__dshDoubaoCredential_${token}`)}]`, returnByValue: true }, cleanup).catch(() => {})
+      credentials = undefined; loginFingerprint = undefined; authorization = undefined
+    },
+  }
 }
 
 /** Release only this request's page state, even when its caller has cancelled. */
@@ -477,8 +641,42 @@ async function cleanupPageRequest(cdp: Cdp, session: string, binding?: string): 
   }
 }
 
+/** Bound bytes inside the renderer before any response is serialized over CDP. */
+function pageResponseReaderProgram(): string {
+  return `const readText = async (response, maxBytes) => {
+    ctl.signal.throwIfAborted()
+    if (!response.body) return ''
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    const parts = []
+    let bytes = 0, complete = false
+    let abort
+    const cancelled = new Promise((_, reject) => {
+      abort = () => reject(ctl.signal.reason)
+      ctl.signal.addEventListener('abort', abort, { once: true })
+    })
+    try {
+      ctl.signal.throwIfAborted()
+      for (;;) {
+        const { done, value } = await Promise.race([reader.read(), cancelled])
+        if (done) { complete = true; break }
+        bytes += value.byteLength
+        if (bytes > maxBytes) throw new Error('Response body exceeds the byte limit.')
+        parts.push(decoder.decode(value, { stream: true }))
+      }
+      ctl.signal.throwIfAborted()
+      parts.push(decoder.decode())
+      return parts.join('')
+    } finally {
+      ctl.signal.removeEventListener('abort', abort)
+      if (!complete) void reader.cancel().catch(() => {})
+      reader.releaseLock()
+    }
+  }`
+}
+
 /** Runs in the very execution context that will dispatch the business fetch. */
-function pageIdentityGuard(url: string, expectedUserId?: string, preserveRefusal = false): { program: string; reuse: boolean } {
+function pageIdentityGuard(url: string, expectedUserId?: string, preserveRefusal = false, credentialToken?: string): { program: string; reuse: boolean } {
   if (expectedUserId === undefined) return { program: '', reuse: false }
   let official = false, reuse = false
   const identityUrl = new URL(PATHS.identity, 'https://www.doubao.com')
@@ -500,8 +698,8 @@ function pageIdentityGuard(url: string, expectedUserId?: string, preserveRefusal
     let verifiedIdentityResult
     try {
       ctl.signal.throwIfAborted()
-      const identityResponse = await fetch(${JSON.stringify(reuse ? url : identityUrl.toString())}, { method: 'GET', headers: {}, signal: ctl.signal, redirect: 'error' })
-      const identityText = await identityResponse.text()
+      const identityResponse = await fetch(${JSON.stringify(reuse ? url : identityUrl.toString())}, { method: 'GET', headers: ${JSON.stringify(credentialToken ? { [CREDENTIAL_MARKER_HEADER]: `${credentialToken}:identity` } : {})}, signal: ctl.signal, redirect: 'error' })
+      const identityText = await readText(identityResponse, 1048576)
       ctl.signal.throwIfAborted()
       if (identityResponse.redirected || window.location.href !== page.href) throw identityFailure()
       const identityResult = { status: identityResponse.status, text: identityText }
@@ -529,46 +727,83 @@ function pageIdentityGuard(url: string, expectedUserId?: string, preserveRefusal
       throw identityFailure()
     }
     ctl.signal.throwIfAborted()
+    ${credentialToken ? `if (window[${JSON.stringify(`__dshDoubaoCredential_${credentialToken}`)}] !== true) throw identityFailure()` : ''}
 ` }
 }
 
 /** The program that runs inside the client page; the preload hook signs this fetch. */
-export function streamPageProgram(url: string, body: string, binding = PUSH_BINDING, session = SESSION_VAR, expectedUserId?: string): string {
-  const identity = pageIdentityGuard(url, expectedUserId)
+export function streamPageProgram(url: string, body: string, binding = PUSH_BINDING, session = SESSION_VAR, expectedUserId?: string, timeoutMs: number | null = BRIDGE_STREAM_TIMEOUT_MS, credentialToken?: string): string {
+  const identity = pageIdentityGuard(url, expectedUserId, false, credentialToken)
   return `(() => {
   const push = window.${binding}
   const send = (o) => { try { push(JSON.stringify(o)) } catch (e) {} }
   const ctl = new AbortController()
-  window.${session} = { cancel: () => ctl.abort() }
-  const timer = setTimeout(() => ctl.abort(), 180000)
+  ${pageResponseReaderProgram()}
+  let reader
+  let timedOut = false
+  const pending = new Map()
+  let pendingBytes = 0, sequence = 0, notify
+  const wake = () => { const next = notify; notify = undefined; next?.() }
+  const cancel = () => { ctl.abort(); wake(); reader?.cancel().catch(() => {}) }
+  window.${session} = { cancel, consume: (id) => {
+    const bytes = pending.get(id)
+    if (bytes === undefined) return
+    pending.delete(id); pendingBytes -= bytes; wake()
+  } }
+  const timer = ${timeoutMs === null ? 'undefined' : `setTimeout(() => { timedOut = true; cancel() }, ${timeoutMs})`}
   ;(async () => {
-    let reader
     try {
       ${identity.program}
-      const res = await fetch(${JSON.stringify(url)}, { method: 'POST', headers: { 'Content-Type': 'application/json', 'agw-js-conv': 'str' }, body: ${JSON.stringify(body)}, signal: ctl.signal, redirect: 'error' })
+      const res = await fetch(${JSON.stringify(url)}, { method: 'POST', headers: ${JSON.stringify({ 'Content-Type': 'application/json', 'agw-js-conv': 'str', ...(credentialToken ? { [CREDENTIAL_MARKER_HEADER]: `${credentialToken}:business` } : {}) })}, body: ${JSON.stringify(body)}, signal: ctl.signal, redirect: 'error' })
       send({ t: 'h', s: res.status, c: res.headers.get('content-type') ?? '' })
       if (!res.body) { send({ t: 'e' }); return }
       reader = res.body.getReader()
       const dec = new TextDecoder()
+      const encoder = new TextEncoder()
+      const sendText = async (text) => {
+        for (let at = 0; at < text.length;) {
+          let end = Math.min(at + ${BRIDGE_STREAM_CHUNK_CHARACTERS}, text.length)
+          // Keep a Unicode pair intact when splitting a large renderer chunk.
+          if (end < text.length && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff && text.charCodeAt(end) >= 0xdc00 && text.charCodeAt(end) <= 0xdfff) end--
+          const part = text.slice(at, end), bytes = encoder.encode(part).byteLength
+          while (pendingBytes + bytes > ${BRIDGE_STREAM_HIGH_WATER_BYTES} || pending.size >= ${BRIDGE_STREAM_MAX_PENDING_CHUNKS}) {
+            ctl.signal.throwIfAborted()
+            await new Promise(resolve => { notify = resolve })
+          }
+          ctl.signal.throwIfAborted()
+          const id = ++sequence
+          pending.set(id, bytes); pendingBytes += bytes
+          send({ t: 'c', n: id, d: part })
+          at = end
+        }
+      }
       for (;;) {
+        ctl.signal.throwIfAborted()
+        // Do not read another upstream chunk while downstream credit is exhausted.
+        while (pendingBytes >= ${BRIDGE_STREAM_HIGH_WATER_BYTES} || pending.size >= ${BRIDGE_STREAM_MAX_PENDING_CHUNKS}) {
+          await new Promise(resolve => { notify = resolve })
+          ctl.signal.throwIfAborted()
+        }
         const { value, done } = await reader.read()
+        ctl.signal.throwIfAborted()
         if (done) break
-        send({ t: 'c', d: dec.decode(value, { stream: true }) })
+        // Split before decoding to avoid serializing one oversized CDP message.
+        for (let at = 0; at < value.byteLength; at += ${BRIDGE_STREAM_CHUNK_CHARACTERS}) await sendText(dec.decode(value.subarray(at, at + ${BRIDGE_STREAM_CHUNK_CHARACTERS}), { stream: true }))
       }
       const tail = dec.decode()
-      if (tail) send({ t: 'c', d: tail })
+      if (tail) await sendText(tail)
       send({ t: 'e' })
-    } catch (e) { send(e && (e.bridgeIdentityCode === 'BRIDGE_ACCOUNT_MISMATCH' || e.bridgeIdentityCode === 'BRIDGE_IDENTITY_UNCONFIRMED') ? { t: 'x', c: e.bridgeIdentityCode } : { t: 'x', m: String(e) }) }
-    finally { reader?.cancel().catch(() => {}); clearTimeout(timer); delete window.${session} }
+    } catch (e) { send(timedOut ? { t: 'x', c: 'BRIDGE_TIMEOUT' } : e && (e.bridgeIdentityCode === 'BRIDGE_ACCOUNT_MISMATCH' || e.bridgeIdentityCode === 'BRIDGE_IDENTITY_UNCONFIRMED') ? { t: 'x', c: e.bridgeIdentityCode } : { t: 'x', m: String(e) }) }
+    finally { reader?.cancel().catch(() => {}); reader?.releaseLock(); clearTimeout(timer); delete window.${session} }
   })()
   return 'ok'
 })()`
 }
 
-export function jsonPageProgram(url: string, body?: string, session = SESSION_VAR, protocol: BridgeJsonProtocol = 'json', expectedUserId?: string): string {
+export function jsonPageProgram(url: string, body?: string, session = SESSION_VAR, protocol: BridgeJsonProtocol = 'json', expectedUserId?: string, timeoutMs: number | null = BRIDGE_JSON_TIMEOUT_MS, credentialToken?: string): string {
   // Only the identity read itself can return an upstream refusal to the client
   // classifier. A business request's internal guard must always stop dispatch.
-  const identity = pageIdentityGuard(url, expectedUserId, body === undefined)
+  const identity = pageIdentityGuard(url, expectedUserId, body === undefined, credentialToken)
   let im = false
   if (protocol === 'im') {
     try {
@@ -576,45 +811,67 @@ export function jsonPageProgram(url: string, body?: string, session = SESSION_VA
       im = target.origin === 'https://www.doubao.com' && target.pathname.startsWith('/im/')
     } catch { /* Invalid URLs retain the ordinary JSON profile. */ }
   }
-  const headers = im
+  const headers: Record<string, string> = im
     ? { 'Content-Type': 'application/json; encoding=utf-8', 'agw-js-conv': 'str' }
     : { 'Content-Type': 'application/json', 'agw-js-conv': 'str' }
+  if (credentialToken) headers[CREDENTIAL_MARKER_HEADER] = `${credentialToken}:business`
   const init = body === undefined
-    ? `{ method: 'GET', headers: {}, signal: ctl.signal, redirect: 'error' }`
+    ? `{ method: 'GET', headers: ${JSON.stringify(credentialToken ? { [CREDENTIAL_MARKER_HEADER]: `${credentialToken}:business` } : {})}, signal: ctl.signal, redirect: 'error' }`
     : `{ method: 'POST', headers: ${JSON.stringify(headers)}, body: ${JSON.stringify(body)}, signal: ctl.signal, redirect: 'error' }`
   return `(async () => {
   const ctl = new AbortController()
+  ${pageResponseReaderProgram()}
   window.${session} = { cancel: () => ctl.abort() }
-  const timer = setTimeout(() => ctl.abort(), 30000)
+  let timedOut = false
+  const timer = ${timeoutMs === null ? 'undefined' : `setTimeout(() => { timedOut = true; ctl.abort() }, ${timeoutMs})`}
   try {
     ${identity.program}
     ${identity.reuse && body === undefined ? 'return verifiedIdentityResult' : ''}
     const res = await fetch(${JSON.stringify(url)}, ${init})
-    const text = await res.text()
+    const text = await readText(res, 8388608)
     return { status: res.status, text }
-  } catch (e) { return e && (e.bridgeIdentityCode === 'BRIDGE_ACCOUNT_MISMATCH' || e.bridgeIdentityCode === 'BRIDGE_IDENTITY_UNCONFIRMED') ? { status: 0, text: '', identityError: e.bridgeIdentityCode } : { status: 0, text: String(e) } }
+  } catch (e) { return timedOut ? { status: 0, text: '', timedOut: true } : e && (e.bridgeIdentityCode === 'BRIDGE_ACCOUNT_MISMATCH' || e.bridgeIdentityCode === 'BRIDGE_IDENTITY_UNCONFIRMED') ? { status: 0, text: '', identityError: e.bridgeIdentityCode } : { status: 0, text: String(e) } }
   finally { clearTimeout(timer); delete window.${session} }
 })()`
 }
 
-export async function* bridgeStream({ url, body, port = DEFAULT_BRIDGE_PORT, signal, onResponse, expectedUserId }: { url: string; body: string; port?: number; signal?: AbortSignal; onResponse?: (response: BridgeResponseMetadata) => void; expectedUserId?: string }): AsyncIterable<string> {
+interface BridgeStreamOptions { url: string; body: string; port?: number; signal?: AbortSignal; onResponse?: (response: BridgeResponseMetadata) => void; expectedUserId?: string; onDispatch?: () => void }
+
+export function bridgeStream(options: BridgeStreamOptions): AsyncIterableIterator<string> {
+  const controller = new AbortController()
+  const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal
+  const iterator = streamBridgeRequest({ ...options, signal }, options.signal === undefined)
+  // Native async-generator return/throw calls queue behind a pending next().
+  // Abort first so an idle page or a blocked credit window can release that next.
+  return {
+    [Symbol.asyncIterator]() { return this },
+    next: () => iterator.next(),
+    return: value => { controller.abort(); return iterator.return(value) },
+    throw: error => { controller.abort(error); return iterator.throw(error) },
+  }
+}
+
+async function* streamBridgeRequest({ url, body, port = DEFAULT_BRIDGE_PORT, signal, onResponse, expectedUserId, onDispatch }: BridgeStreamOptions, independentDeadline: boolean): AsyncGenerator<string> {
   if (signal?.aborted) throw signal.reason ?? new Error('aborted')
-  const cdp = await connect(port, signal)
+  const cdp = await connect(port, signal, expectedUserId !== undefined)
   if (!cdp) throw new Error('no doubao client listening')
   const requestId = randomUUID().replaceAll('-', '')
   const binding = `${PUSH_BINDING}_${requestId}`
   const session = `${SESSION_VAR}_${requestId}`
-  const queue: string[] = []
+  const queue: Array<{ text: string; sequence: number; bytes: number }> = []
+  let queuedBytes = 0
+  let nextSequence = 1
   let notify: (() => void) | undefined
   let finished = false
   let failure: Error | undefined
   let responseSeen = false
   let cleanupSent: Promise<void> | undefined
+  let credentialGuard: Awaited<ReturnType<typeof guardPageCredentials>> | undefined
   const cleanup = (): Promise<void> => cleanupSent ??= cleanupPageRequest(cdp, session, binding)
   const wake = (): void => { const wake = notify; notify = undefined; wake?.() }
   const off = cdp.on(message => {
     if (message.method === '__closed') { finished = true; failure ??= new Error('client page closed'); wake(); return }
-    if (message.method !== 'Runtime.bindingCalled') return
+    if (finished || message.method !== 'Runtime.bindingCalled') return
     const params = record(message.params)
     if (params?.name !== binding) return
     let payload: Record<string, unknown> | undefined
@@ -624,65 +881,115 @@ export async function* bridgeStream({ url, body, port = DEFAULT_BRIDGE_PORT, sig
       try { onResponse?.({ status: payload.s, contentType: payload.c }) }
       catch (error) { finished = true; failure = error instanceof Error ? error : new Error('client response handler failed'); wake() }
     }
-    else if (payload?.t === 'c' && typeof payload.d === 'string') queue.push(payload.d)
+    else if (payload?.t === 'c' && typeof payload.d === 'string' && payload.d) {
+      const bytes = Buffer.byteLength(payload.d, 'utf8')
+      const sequence = payload.n
+      if (typeof sequence !== 'number' || !Number.isSafeInteger(sequence) || sequence !== nextSequence
+        || queue.length >= BRIDGE_STREAM_MAX_PENDING_CHUNKS || bytes > BRIDGE_STREAM_BUFFER_MAX_BYTES - queuedBytes) {
+        finished = true; failure = new BridgeBufferOverflowError()
+        queue.length = 0; queuedBytes = 0
+        // The consumer can be suspended at yield. Release renderer resources now.
+        void cleanup().finally(() => cdp.close())
+      } else { queue.push({ text: payload.d, sequence, bytes }); queuedBytes += bytes; nextSequence++ }
+      wake()
+    }
     else if (payload?.t === 'e') { finished = true; wake() }
     else if (payload?.t === 'x') {
       finished = true
       const code = identityErrorCode(payload.c)
-      failure = code ? new BridgeIdentityError(code) : new Error(String(payload.m ?? 'client request failed'))
+      failure = code ? new BridgeIdentityError(code) : payload.c === 'BRIDGE_TIMEOUT' ? new BridgeTimeoutError() : new Error(String(payload.m ?? 'client request failed'))
+      if (failure instanceof BridgeTimeoutError) {
+        queue.length = 0; queuedBytes = 0
+        void cleanup().finally(() => cdp.close())
+      }
       wake()
     }
   })
   const onAbort = (): void => {
     finished = true
     failure = signal?.reason ?? new Error('aborted')
+    queue.length = 0
+    queuedBytes = 0
     void cleanup()
     wake()
   }
   signal?.addEventListener?.('abort', onAbort, { once: true })
   let watchdog: ReturnType<typeof setTimeout> | undefined
   try {
+    if (expectedUserId !== undefined) credentialGuard = await guardPageCredentials(cdp, url, requestId, true, signal, onDispatch)
     await cdp.send('Runtime.enable', {}, signal)
     await cdp.send('Runtime.addBinding', { name: binding }, signal)
-    const started = await cdp.send('Runtime.evaluate', { expression: streamPageProgram(url, body, binding, session, expectedUserId), returnByValue: true }, signal)
+    // A supplied signal owns the business deadline; connection and cleanup have
+    // their own short limits. Independent bridge calls retain a bounded default.
+    const started = await cdp.send('Runtime.evaluate', { expression: streamPageProgram(url, body, binding, session, expectedUserId, independentDeadline ? BRIDGE_STREAM_TIMEOUT_MS : null, credentialGuard ? requestId : undefined), returnByValue: true }, signal)
     if (started.exceptionDetails) throw new Error('client rejected the request program')
-    watchdog = setTimeout(() => { if (finished) return; finished = true; failure = new Error('client bridge timed out waiting for the response to finish'); wake() }, 200_000)
-    watchdog.unref?.()
-    for (;;) {
-      while (queue.length) yield queue.shift()!
-      if (finished) break
-      await new Promise<void>(resolve => { notify = resolve; const timer = setTimeout(resolve, 250); timer.unref?.() })
+    if (independentDeadline) {
+      watchdog = setTimeout(() => {
+        if (finished) return
+        finished = true; failure = new BridgeTimeoutError(); queue.length = 0; queuedBytes = 0
+        void cleanup().finally(() => cdp.close())
+        wake()
+      }, BRIDGE_STREAM_TIMEOUT_MS + 1000)
+      watchdog.unref?.()
     }
-    while (queue.length) yield queue.shift()!
-    if (failure) throw failure
+    for (;;) {
+      while (queue.length) {
+        const chunk = queue.shift()!
+        queuedBytes -= chunk.bytes
+        yield chunk.text
+        // A yield stays suspended until the consumer requests more. Return credit
+        // only then; returning/cancelling the iterator releases the page in finally.
+        if (!finished) await cdp.send('Runtime.evaluate', { expression: `window.${session}?.consume?.(${chunk.sequence})`, returnByValue: true }, signal)
+      }
+      if (finished) break
+      await new Promise<void>(resolve => { notify = resolve })
+    }
+    if (failure) {
+      // Preserve a refusal recorded by interception, but do not turn a missing
+      // dispatch observation into proof that a disconnected request was blocked.
+      credentialGuard?.assertNoFailure()
+      throw failure
+    }
+    credentialGuard?.assertComplete()
   } finally {
     if (watchdog) clearTimeout(watchdog)
     signal?.removeEventListener?.('abort', onAbort)
     off()
     await cleanup()
+    await credentialGuard?.close()
     cdp.close()
   }
 }
 
 export async function bridgeJson({ url, body, port = DEFAULT_BRIDGE_PORT, signal, protocol, expectedUserId }: { url: string; body?: string; port?: number; signal?: AbortSignal; protocol?: BridgeJsonProtocol; expectedUserId?: string }): Promise<BridgeJsonResult> {
   if (signal?.aborted) throw signal.reason ?? new Error('aborted')
-  const cdp = await connect(port, signal)
+  const cdp = await connect(port, signal, expectedUserId !== undefined)
   if (!cdp) throw new Error('no doubao client listening')
   const session = `${SESSION_VAR}_${randomUUID().replaceAll('-', '')}`
   let cleanupSent: Promise<void> | undefined
+  let credentialGuard: Awaited<ReturnType<typeof guardPageCredentials>> | undefined
   const cleanup = (): Promise<void> => cleanupSent ??= cleanupPageRequest(cdp, session)
   const onAbort = (): void => { void cleanup() }
   signal?.addEventListener('abort', onAbort, { once: true })
   try {
-    const result = await cdp.send('Runtime.evaluate', { expression: jsonPageProgram(url, body, session, protocol, expectedUserId), awaitPromise: true, returnByValue: true }, signal)
+    if (expectedUserId !== undefined) credentialGuard = await guardPageCredentials(cdp, url, session, !(body === undefined && new URL(url).pathname === PATHS.identity), signal)
+    const result = await cdp.send('Runtime.evaluate', { expression: jsonPageProgram(url, body, session, protocol, expectedUserId, signal ? null : BRIDGE_JSON_TIMEOUT_MS, credentialGuard ? session : undefined), awaitPromise: true, returnByValue: true }, signal, signal ? null : BRIDGE_JSON_TIMEOUT_MS + 1000)
     const value = record(record(result.result)?.value)
+    if (value?.timedOut === true) throw new BridgeTimeoutError()
+    // Prefer the fixed credential mismatch over the renderer's generic fetch error.
+    if (value && value.status !== 0) credentialGuard?.assertComplete()
     const code = identityErrorCode(value?.identityError)
-    if (code) throw new BridgeIdentityError(code)
+    if (code) {
+      try { credentialGuard?.assertComplete() } catch (error) { if (error instanceof BridgeIdentityError && error.code === 'BRIDGE_ACCOUNT_MISMATCH') throw error }
+      throw new BridgeIdentityError(code)
+    }
+    credentialGuard?.assertComplete()
     if (!value || typeof value.status !== 'number' || typeof value.text !== 'string') throw new Error('client bridge returned no result')
     return { status: value.status, text: value.text }
   } finally {
     signal?.removeEventListener('abort', onAbort)
     await cleanup()
+    await credentialGuard?.close()
     cdp.close()
   }
 }
@@ -690,6 +997,6 @@ export async function bridgeJson({ url, body, port = DEFAULT_BRIDGE_PORT, signal
 export const liveBridge: BridgeTransport = {
   available: bridgeAvailable,
   ensure: ensureBridge,
-  stream: async function* (url, body, port, signal, onResponse, expectedUserId) { yield* bridgeStream({ url, body, port, signal, onResponse, expectedUserId }) },
+  stream: (url, body, port, signal, onResponse, expectedUserId, onDispatch) => bridgeStream({ url, body, port, signal, onResponse, expectedUserId, onDispatch }),
   json: (url, body, port, signal, protocol, expectedUserId) => bridgeJson({ url, body, port, signal, protocol, expectedUserId }),
 }

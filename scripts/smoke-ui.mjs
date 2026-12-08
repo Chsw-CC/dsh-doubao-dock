@@ -92,6 +92,100 @@ try{
   assert.ok(pendingStateReads>=2,'background account checks must refresh their result without another user action')
   checks.push('account rows distinguish read-only check-in states, preserve confirmed claims after query failures and refresh background checks automatically')
  }finally{await checkinStatusPage.close()}
+ const verificationPage=await context.newPage()
+ verificationPage.setDefaultTimeout(8000)
+ verificationPage.on('pageerror',error=>errors.push(error.message))
+ try{
+  const checkedAt=new Date().toISOString(),requestCalls=[]
+  const pausedId='offline-verification-account',cooldownId='offline-cooldown-account'
+  let verificationState={...initialQuotaState,checkinEnabled:false,autoCheckin:false,accountCheckingIds:[],activeAccountId:pausedId,autoSwitch:false,accountPoolIds:[],login:{state:'idle'},accounts:[
+   {...initialQuotaState.accounts[0],id:pausedId,label:'需要验证的账号',health:{state:'available',checkedAt,message:'较早的登录检查成功'}},
+   {...initialQuotaState.accounts[1],id:cooldownId,label:'等待冷却的账号',health:{state:'available',checkedAt}},
+  ],accountRequests:{
+   [pausedId]:{state:'paused',code:'RISK_CHALLENGE',message:'安全校验尚未完成，请先核对官方客户端状态，在页面实际出现验证时手动处理。'},
+   [cooldownId]:{state:'cooldown',code:'REQUEST_COOLDOWN',message:'该账号请求正在冷却，到期后请手动重试。',retryAt:new Date(Date.now()+120000).toISOString()},
+  }}
+  let confirmationPending=false,verificationAttempt=0
+  // Every plugin request on this page is mocked. No verification action reaches
+  // the backend launcher, an official browser, or a real Doubao account.
+  await verificationPage.route('**/plugins/dsh-doubao-dock/**',async route=>{
+   const request=route.request(),path=new URL(request.url()).pathname.slice('/plugins/dsh-doubao-dock'.length)
+   requestCalls.push({path,method:request.method(),...(request.method()==='POST'?{body:request.postDataJSON()}:{})})
+   let result
+   if(path==='/state')result=verificationState
+   else if(path==='/quota')result={ok:true,accountId:pausedId,quota:verificationState.accounts[0].quota}
+   else if(path==='/accounts/verify'){
+    assert.equal(request.method(),'POST');assert.deepEqual(request.postDataJSON(),{id:pausedId})
+    confirmationPending=false
+    verificationState.login={state:'starting',verification:true,awaitingConfirmation:false,startedAt:`offline-verification-${++verificationAttempt}`,message:'正在打开所选账号的独立官方页面…'}
+    result={ok:true,login:verificationState.login}
+   }else if(path==='/login/status'){
+    if(verificationState.login.state==='starting')verificationState.login={...verificationState.login,state:'waiting',awaitingConfirmation:true,message:'请先完成页面核对，再返回重新验证。'}
+    if(confirmationPending){verificationState.login={state:'success',verification:true,message:'同一账号已重新验证并保存。'};delete verificationState.accountRequests[pausedId]}
+    result={ok:true,login:verificationState.login}
+   }else if(path==='/login/confirm'){
+    assert.equal(request.method(),'POST');assert.deepEqual(request.postDataJSON(),{})
+    assert.equal(verificationState.login.awaitingConfirmation,true)
+    confirmationPending=true
+    verificationState.login={...verificationState.login,awaitingConfirmation:false,message:'正在重新核验同一账号并保存会话…'}
+    result={ok:true,login:verificationState.login}
+   }else if(path==='/login/cancel'){
+    assert.equal(request.method(),'POST');assert.deepEqual(request.postDataJSON(),{})
+    verificationState.login={state:'cancelled',verification:true,message:'已取消本次验证。'}
+    result={ok:true,login:verificationState.login}
+   }else{
+    assert.fail(`Unexpected request in offline verification UI: ${request.method()} ${path}`)
+   }
+   await route.fulfill({json:result})
+  })
+  await verificationPage.goto(url)
+  const pausedRow=verificationPage.locator('.dbd-account[data-account-id="'+pausedId+'"]')
+  const cooldownRow=verificationPage.locator('.dbd-account[data-account-id="'+cooldownId+'"]')
+  await pausedRow.getByText('请求已暂停',{exact:true}).waitFor()
+  await cooldownRow.getByText('请求冷却中',{exact:true}).waitFor()
+  assert.equal(await verificationPage.getByText('登录有效',{exact:true}).count(),0,'a stale healthy login check must not hide a request pause or cooldown')
+  assert.equal(await cooldownRow.getByRole('button',{name:/打开官方验证页面/}).count(),0,'a timed cooldown does not ask for account verification')
+  await cooldownRow.getByText(/预计可重试时间/).waitFor()
+  await verificationPage.screenshot({path:join(artifacts,'doubao-risk-recovery-paused-desktop.png'),fullPage:true})
+  const openVerification=pausedRow.getByRole('button',{name:'打开官方验证页面 — 需要验证的账号',exact:true})
+  await openVerification.click()
+  const confirmVerification=verificationPage.getByRole('button',{name:'已完成核对，重新验证',exact:true})
+  await confirmVerification.waitFor()
+  assert.equal(await confirmVerification.isDisabled(),true,'the confirmation must wait until the official page is ready')
+  assert.equal(await pausedRow.getByText('请求已暂停',{exact:true}).count(),1,'opening verification must retain the request pause')
+  await verificationPage.waitForFunction(()=>Array.from(document.querySelectorAll('button')).some(button=>button.textContent.trim()==='已完成核对，重新验证'&&!button.disabled))
+  await verificationPage.getByText(/打开或取消页面不会解除暂停/).waitFor()
+  await verificationPage.screenshot({path:join(artifacts,'doubao-risk-recovery-confirm-desktop.png'),fullPage:true})
+  await verificationPage.setViewportSize({width:390,height:844})
+  assert.equal(await verificationPage.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth),false,'verification notices and actions must fit the 390px viewport')
+  for(const action of [openVerification,confirmVerification,verificationPage.getByRole('button',{name:'取消验证',exact:true})]){
+   const bounds=await action.boundingBox()
+   assert.ok(bounds&&bounds.x>=0&&bounds.x+bounds.width<=390,'every verification control must remain inside the mobile viewport')
+  }
+  await verificationPage.screenshot({path:join(artifacts,'doubao-risk-recovery-confirm-mobile.png'),fullPage:true})
+  await verificationPage.getByRole('button',{name:'取消验证',exact:true}).click()
+  await verificationPage.getByRole('status').filter({hasText:'账号验证已取消，本地暂停保持不变。'}).waitFor()
+  assert.equal(await pausedRow.getByText('请求已暂停',{exact:true}).count(),1,'cancelling verification must retain the account pause')
+  assert.equal(await confirmVerification.count(),0)
+  assert.equal(requestCalls.filter(call=>call.path==='/login/confirm').length,0,'opening and cancelling must not submit a verification confirmation')
+  await verificationPage.screenshot({path:join(artifacts,'doubao-risk-recovery-cancelled-mobile.png'),fullPage:true})
+  await openVerification.click()
+  await verificationPage.waitForFunction(()=>Array.from(document.querySelectorAll('button')).some(button=>button.textContent.trim()==='已完成核对，重新验证'&&!button.disabled))
+  await confirmVerification.click()
+  await verificationPage.getByRole('status').filter({hasText:'账号已重新验证，本地暂停已解除；如仍处于请求冷却，请稍后手动重试。'}).waitFor()
+  assert.equal(await pausedRow.getByText('请求已暂停',{exact:true}).count(),0,'only confirmed verification success can refresh away the local pause')
+  assert.equal(await cooldownRow.getByText('请求冷却中',{exact:true}).count(),1,'verification success must retain the other account cooldown')
+  assert.deepEqual(requestCalls.filter(call=>call.method==='POST'),[
+   {path:'/accounts/verify',method:'POST',body:{id:pausedId}},
+   {path:'/login/cancel',method:'POST',body:{}},
+   {path:'/accounts/verify',method:'POST',body:{id:pausedId}},
+   {path:'/login/confirm',method:'POST',body:{}},
+  ],'only explicit verification actions may post, with no model generation or automatic replay')
+  checks.push('offline verification recovery prioritizes local pauses over stale health, waits for explicit confirmation, preserves pauses on cancellation, refreshes after verified success and fits mobile width')
+ }catch(error){
+  await verificationPage.screenshot({path:join(artifacts,'doubao-risk-recovery-failed.png'),fullPage:true}).catch(()=>{})
+  throw error
+ }finally{await verificationPage.close()}
  assert.equal(await page.getByRole('button',{name:'从豆包客户端读取',exact:true}).count(),0)
  assert.equal(await page.getByRole('dialog',{name:'从豆包客户端读取',exact:true}).count(),0)
  checks.push('account page omits the removed native desktop account reading entry')
@@ -362,6 +456,58 @@ try{
  assert.ok(!(await page.locator('body').innerText()).includes('sessionid='),'backup credentials must never be shown in the page')
  await page.screenshot({path:join(artifacts,'doubao-account-transfer-desktop.png'),fullPage:true})
  checks.push('export-all downloads valid demo credentials, locks duplicate actions, honors cancellation, omits per-account exports and keeps normal state and page content redacted')
+ const exportRecoveryPage=await context.newPage()
+ exportRecoveryPage.on('pageerror',error=>errors.push(error.message))
+ const recoveryConfirmations=[]
+ exportRecoveryPage.on('dialog',dialog=>{recoveryConfirmations.push(dialog.message());return dialog.accept()})
+ try{
+  await exportRecoveryPage.route(exportRoute,route=>Object.keys(route.request().postDataJSON()).length===0
+   ?route.fulfill({status:413,json:{ok:false,code:'BACKUP_TOO_LARGE',error:'账号备份超过 2 MiB，请分别导出账号。'}})
+   :route.continue())
+  await exportRecoveryPage.goto(url)
+  await exportRecoveryPage.getByRole('heading',{name:'账号池',exact:true}).waitFor()
+  const recoveryGroup=exportRecoveryPage.getByRole('group',{name:'逐个导出账号',exact:true})
+  const recoverySelect=exportRecoveryPage.getByRole('combobox',{name:'选择导出账号',exact:true})
+  const recoveryTarget=accountStateBefore.accounts.find(account=>account.label==='备用账号')||accountStateBefore.accounts.find(account=>account.id!==accountStateBefore.activeAccountId)
+  assert.ok(recoveryTarget,'the recovery scenario needs a second account to select explicitly')
+  for(const [width,height] of [[1280,1080],[390,844]]){
+   await exportRecoveryPage.setViewportSize({width,height})
+   assert.equal(await recoveryGroup.count(),0,'normal settings must expose only export-all before a size-limit failure')
+   assert.equal(await exportRecoveryPage.getByRole('button',{name:'导出全部',exact:true}).count(),1)
+   assert.equal(await exportRecoveryPage.locator('.dbd-account').getByRole('button',{name:/导出/}).count(),0)
+   await exportRecoveryPage.getByRole('button',{name:'导出全部',exact:true}).click()
+   await recoveryGroup.waitFor()
+   await exportRecoveryPage.getByRole('alert').filter({hasText:'超过 2 MiB'}).waitFor()
+   await recoverySelect.selectOption(recoveryTarget.id)
+   assert.equal(await recoverySelect.inputValue(),recoveryTarget.id)
+   await recoveryGroup.scrollIntoViewIfNeeded()
+   assert.equal(await exportRecoveryPage.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,'export recovery must fit desktop and 390px widths')
+   for(const control of await recoveryGroup.locator('select,button').all()){
+    assert.equal(await control.isVisible(),true)
+    const bounds=await control.boundingBox()
+    assert.ok(bounds&&bounds.width>0&&bounds.x>=0&&bounds.x+bounds.width<=width,'every recovery control must fit the viewport')
+   }
+   await exportRecoveryPage.screenshot({path:join(artifacts,`doubao-export-recovery-${width===390?'mobile':'desktop'}.png`),fullPage:true})
+   const recoveryDownload=exportRecoveryPage.waitForEvent('download')
+   const recoveryRequest=exportRecoveryPage.waitForRequest(request=>request.url().endsWith('/accounts/export'))
+   await recoveryGroup.getByRole('button',{name:'导出所选账号',exact:true}).click()
+   assert.deepEqual((await recoveryRequest).postDataJSON(),{id:recoveryTarget.id})
+   const recoveredBackup=await readBackup(await recoveryDownload)
+   assert.equal(recoveredBackup.accounts.length,1)
+   assert.equal(recoveredBackup.accounts[0].label,recoveryTarget.label)
+   assert.equal(recoveredBackup.accounts[0].session.cookie,allBackup.accounts.find(account=>account.label===recoveryTarget.label).session.cookie)
+   await exportRecoveryPage.getByRole('status').filter({hasText:'账号备份已导出'}).waitFor()
+   assert.ok(!(await exportRecoveryPage.locator('body').innerText()).includes('sessionid='),'recovery downloads must not expose plaintext credentials in page text')
+   const afterRecovery=await exportRecoveryPage.request.get(url+'/plugins/dsh-doubao-dock/state').then(response=>response.json())
+   assert.equal(afterRecovery.activeAccountId,accountStateBefore.activeAccountId,'choosing a backup must not activate that account')
+   assert.ok(!JSON.stringify(afterRecovery).includes('sessionid='),'normal state must stay redacted after recovery')
+   await recoveryGroup.getByRole('button',{name:'收起逐个导出',exact:true}).click()
+   await recoveryGroup.waitFor({state:'detached'})
+  }
+  assert.equal(recoveryConfirmations.length,4,'each attempted export still requires a credential warning')
+  assert.ok(recoveryConfirmations.every(message=>/明文.*登录凭据|Cookie/.test(message)))
+  checks.push('oversized export-all responses reveal a recoverable account selector; desktop and 390px views export only the selected backup account, retain the active account and keep credentials out of page text and normal state')
+ }finally{await exportRecoveryPage.close()}
  await page.getByRole('tab',{name:/^模型/}).click()
  const modelFilter=page.getByRole('switch',{name:'仅显示已启用模型',exact:true})
  assert.equal(await modelFilter.getAttribute('aria-checked'),'false')
@@ -518,6 +664,37 @@ try{
  assert.equal(savedThinkingModel.contextWindow,81920)
  assert.equal(savedThinkingModel.thinking,'enabled')
  assert.equal(savedThinkingModel.images,true)
+ const firstModelView=await context.newPage(),secondModelView=await context.newPage()
+ firstModelView.on('pageerror',error=>errors.push(error.message));secondModelView.on('pageerror',error=>errors.push(error.message))
+ try{
+  for(const view of [firstModelView,secondModelView]){await view.goto(url);await view.getByRole('tab',{name:/^模型/}).click();await view.getByRole('checkbox',{name:`启用 ${savedTarget.name}`,exact:true}).waitFor()}
+  const secondContext=secondModelView.getByRole('combobox',{name:`上下文长度 — ${savedTarget.name}`,exact:true})
+  const changedContext=savedTarget.contextWindow===256000?'512000':'256000'
+  await firstModelView.getByRole('checkbox',{name:`启用 ${savedTarget.name}`,exact:true}).setChecked(false)
+  await secondContext.selectOption(changedContext)
+  await firstModelView.getByRole('button',{name:'保存模型配置',exact:true}).click()
+  await firstModelView.getByRole('status',{name:'模型保存状态',exact:true}).filter({hasText:'配置已保存'}).waitFor()
+  const conflictResponse=secondModelView.waitForResponse(response=>response.url().endsWith('/models/save'))
+  await secondModelView.getByRole('button',{name:'保存模型配置',exact:true}).click()
+  assert.equal((await conflictResponse).status(),409)
+  await secondModelView.getByRole('status',{name:'模型保存状态',exact:true}).filter({hasText:'本次未保存，草稿已保留'}).waitFor()
+  assert.equal(await secondContext.inputValue(),changedContext,'a rejected stale save must preserve the local draft')
+  assert.equal(await secondModelView.getByRole('checkbox',{name:`启用 ${savedTarget.name}`,exact:true}).isChecked(),true)
+  await secondModelView.getByRole('button',{name:'放弃修改',exact:true}).click()
+  assert.equal(await secondModelView.getByRole('checkbox',{name:`启用 ${savedTarget.name}`,exact:true}).isChecked(),false,'discard loads the other view’s confirmed edit')
+  await secondContext.selectOption(changedContext)
+  await secondModelView.getByRole('button',{name:'保存模型配置',exact:true}).click()
+  await secondModelView.getByRole('status',{name:'模型保存状态',exact:true}).filter({hasText:'配置已保存'}).waitFor()
+  const mergedState=await page.request.get(url+'/plugins/dsh-doubao-dock/state').then(response=>response.json())
+  assert.equal(mergedState.models.find(model=>model.id===savedTarget.id).enabled,false)
+  assert.equal(mergedState.models.find(model=>model.id===savedTarget.id).contextWindow,Number(changedContext))
+  checks.push('two real settings views reject a stale model save, preserve its draft, load the latest configuration on discard and save a fresh revision without overwriting the other view')
+ }finally{
+  const latest=await page.request.get(url+'/plugins/dsh-doubao-dock/state').then(response=>response.json())
+  const restored=await page.request.post(url+'/plugins/dsh-doubao-dock/models/save',{data:{models:savedModels.models,expectedRevision:latest.modelRevision}})
+  assert.equal(restored.status(),200,'the demo model configuration must be restored after the conflict scenario')
+  await firstModelView.close();await secondModelView.close()
+ }
  await page.reload();await page.getByRole('tab',{name:/^模型/}).click()
  assert.equal(await effort.inputValue(),'8');assert.equal(await contextLength.inputValue(),'81920');assert.equal(await images.isChecked(),true)
  await effort.selectOption('3');await page.getByRole('button',{name:'放弃修改',exact:true}).click()
@@ -527,7 +704,7 @@ try{
  const singleConfirmationsBefore=confirmations.length
  const testRequest=page.waitForRequest(request=>request.url().endsWith('/models/test'))
  await page.getByRole('button',{name:'测试模型 — 豆包 2.1 Lite',exact:true}).click()
- assert.deepEqual((await testRequest).postDataJSON(),{id:savedTarget.id})
+ assert.deepEqual((await testRequest).postDataJSON(),{id:savedTarget.id,accountId:savedModels.activeAccountId,accountSessionVersion:savedModels.accountVersions[savedModels.activeAccountId]})
  await page.getByRole('status',{name:'测试结果 — 豆包 2.1 Lite',exact:true}).filter({hasText:'测试通过'}).waitFor()
  assert.equal(confirmations.length,singleConfirmationsBefore,'single-model tests must begin without a confirmation dialog')
  checks.push('each saved model test starts directly without a dialog and targets its own id')
@@ -562,7 +739,7 @@ try{
  const disabledModel=savedModels.models.find(model=>!model.enabled)
  const disabledTestRequest=page.waitForRequest(request=>request.url().endsWith('/models/test'))
  await page.getByRole('button',{name:`测试模型 — ${disabledModel.name}`,exact:true}).click()
- assert.deepEqual((await disabledTestRequest).postDataJSON(),{id:disabledModel.id})
+ assert.deepEqual((await disabledTestRequest).postDataJSON(),{id:disabledModel.id,accountId:savedModels.activeAccountId,accountSessionVersion:savedModels.accountVersions[savedModels.activeAccountId]})
  await page.getByRole('status',{name:`测试结果 — ${disabledModel.name}`,exact:true}).filter({hasText:'测试通过'}).waitFor()
  assert.equal((await page.request.get(url+'/plugins/dsh-doubao-dock/state').then(response=>response.json())).models.find(model=>model.id===disabledModel.id).enabled,false,'an individual test must not enable a model')
  await page.getByRole('button',{name:`测试模型 — ${enabledModels[0].name}`,exact:true}).click()

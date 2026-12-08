@@ -22,6 +22,14 @@ interface GenerationSlot { waiting: GenerationWaiter[] }
 /** Process-local leases end only after the upstream generator finishes cleanup. */
 class AccountGenerationQueue {
   private readonly slots = new Map<string, GenerationSlot>()
+  private readonly idleListeners = new Map<string, Set<() => void>>()
+
+  onIdle(accountId: string, listener: () => void): void {
+    if (!this.slots.has(accountId)) { listener(); return }
+    let listeners = this.idleListeners.get(accountId)
+    if (!listeners) { listeners = new Set(); this.idleListeners.set(accountId, listeners) }
+    listeners.add(listener)
+  }
 
   acquire(accountId: string, signal?: AbortSignal): (() => void) | Promise<() => void> {
     signal?.throwIfAborted()
@@ -68,6 +76,9 @@ class AccountGenerationQueue {
         const next = slot.waiting.shift()
         if (!next) {
           if (this.slots.get(accountId) === slot) this.slots.delete(accountId)
+          const listeners = this.idleListeners.get(accountId)
+          this.idleListeners.delete(accountId)
+          for (const listener of listeners ?? []) listener()
           return
         }
         next.signal?.removeEventListener('abort', next.abort)
@@ -86,3 +97,6 @@ const accountGenerations = new AccountGenerationQueue()
 export function acquireAccountGeneration(accountId: string, signal?: AbortSignal): (() => void) | Promise<() => void> {
   return accountGenerations.acquire(accountId, signal)
 }
+
+/** Retain critical-state observers until an active generation has finished cleanup. */
+export function onAccountGenerationIdle(accountId: string, listener: () => void): void { accountGenerations.onIdle(accountId, listener) }

@@ -1,9 +1,9 @@
 /** Persist only the ownership and cursors needed to continue an upstream thread. */
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { configDirectory } from './store.js'
+import { AtomicReplaceCommittedError, atomicReplaceUtf8File, readBoundedUtf8File } from './file-io.js'
 import type { Account } from './types.js'
 
 export interface WorkConversation {
@@ -21,6 +21,12 @@ export interface ConversationStore {
   set(sessionId: string, account: Account, value: WorkConversation): void
   /** Remove a rejected cloud cursor while retaining unrelated account bindings. */
   forget(sessionId: string, account: Account): void
+  /** Reserve local cursor capacity before starting a billable cloud request. */
+  reserve?(sessionId: string, account: Account): () => void
+  /** Drop recomputable prefix hashes without discarding accepted cloud cursors. */
+  clearContextCache?(accountId?: string): void
+  /** Explicit account removal may retire all of that local account's bindings. */
+  forgetAccount?(accountId: string): void
 }
 
 interface Binding {
@@ -31,10 +37,16 @@ interface Binding {
 }
 
 const MAX_BINDINGS = 4096
+export const MAX_CONTEXT_MESSAGE_HASHES = 4096
 const MAX_FILE_BYTES = 4_000_000
+/** Prefix proofs are disposable and never own the durable cursor budget. */
+export const MAX_CONTEXT_CACHE_BYTES = 1_000_000
 const INVALID_BINDING = '豆包会话绑定参数无效。'
 const READ_FAILURE = '豆包会话绑定无法读取。为避免重复创建云端会话，已停止加载；请备份并检查 conversation-bindings.json 后重试。'
 const CAPACITY_FAILURE = '豆包会话绑定已达到本机保存上限，已有绑定已保留；请备份并整理 conversation-bindings.json 后重试。'
+export class ConversationCapacityError extends Error {
+  constructor() { super(CAPACITY_FAILURE) }
+}
 
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(INVALID_BINDING)
@@ -76,7 +88,7 @@ function conversation(value: unknown): WorkConversation {
       if (typeof value !== 'string' || !/^[a-f0-9]{64}$/u.test(value)) throw new Error(INVALID_BINDING)
       return value
     }
-    if (!Array.isArray(context.messageHashes) || context.messageHashes.length > 4096) throw new Error(INVALID_BINDING)
+    if (!Array.isArray(context.messageHashes) || context.messageHashes.length > MAX_CONTEXT_MESSAGE_HASHES) throw new Error(INVALID_BINDING)
     result.context = { systemHash: hash(context.systemHash), toolsHash: hash(context.toolsHash), messageHashes: context.messageHashes.map(hash) }
   }
   return result
@@ -98,40 +110,129 @@ const serializedBytes = (bindings: readonly unknown[]): number => Buffer.byteLen
 // The wrapper around a nonempty array has a fixed size; rows are separated by ",\n".
 const ENVELOPE_BYTES = serializedBytes([null]) - Buffer.byteLength('    null')
 
+interface BindingChange { key: string; binding?: Binding; bytes: number; cacheBytes: number }
+const withoutContext = (binding: Binding): Binding => {
+  const { context: _context, ...cursor } = binding.conversation
+  return { ...binding, conversation: cursor }
+}
+function bindingChange(entryKey: string, binding?: Binding): BindingChange {
+  if (!binding) return { key: entryKey, bytes: 0, cacheBytes: 0 }
+  const bytes = serializedBytes([binding])
+  return { key: entryKey, binding, bytes, cacheBytes: binding.conversation.context ? bytes - serializedBytes([withoutContext(binding)]) : 0 }
+}
+
 export class MemoryConversationStore implements ConversationStore {
   protected bindings = new Map<string, Binding>()
   protected readonly bindingBytes = new Map<string, number>()
+  protected readonly contextBytes = new Map<string, number>()
+  protected readonly cacheRecency = new Map<string, true>()
   protected bytes = serializedBytes([])
+  protected cacheBytes = 0
+  private readonly reservations = new Map<string, number>()
 
   get(sessionId: string, account: Account): WorkConversation | undefined {
-    const found = this.bindings.get(key(owner(sessionId, account)))
+    const entryKey = key(owner(sessionId, account)), found = this.bindings.get(entryKey)
+    if (found?.conversation.context) { this.cacheRecency.delete(entryKey); this.cacheRecency.set(entryKey, true) }
     return found ? structuredClone(found.conversation) : undefined
+  }
+
+  reserve(sessionId: string, account: Account): () => void {
+    const identity = owner(sessionId, account), entryKey = key(identity)
+    if (this.reservations.has(entryKey)) throw new Error('当前会话已有进行中的豆包请求，请等待该请求结束。')
+    // Reserve the largest valid cursor, independently of optional prefix hashes.
+    // Other accounts may finish their own requests while this one is in flight.
+    const cursor: WorkConversation = { conversationId: 'x'.repeat(256), sectionId: 'x'.repeat(256), localConversationId: 'x'.repeat(256), messageIndex: Number.MAX_SAFE_INTEGER, requestMode: 'chat' }
+    this.reservations.set(entryKey, serializedBytes([{ ...identity, conversation: cursor }]))
+    try { this.admit([]) } catch (error) { this.reservations.delete(entryKey); throw error }
+    let released = false
+    return () => { if (!released) { released = true; this.reservations.delete(entryKey) } }
+  }
+
+  private admit(initial: readonly BindingChange[]): void {
+    const changes = new Map<string, BindingChange>()
+    let bytes = this.bytes, cacheBytes = this.cacheBytes, count = this.bindings.size
+    const stage = (change: BindingChange): void => {
+      const prior = changes.get(change.key)
+      const previousBytes = prior ? prior.bytes : this.bindingBytes.get(change.key) ?? 0
+      const previousCache = prior ? prior.cacheBytes : this.contextBytes.get(change.key) ?? 0
+      if (previousBytes && change.bytes) bytes += change.bytes - previousBytes
+      else if (change.bytes) { bytes = count ? bytes + change.bytes - ENVELOPE_BYTES + 2 : change.bytes; count++ }
+      else if (previousBytes) { bytes = count === 1 ? serializedBytes([]) : bytes - previousBytes + ENVELOPE_BYTES - 2; count-- }
+      cacheBytes += change.cacheBytes - previousCache
+      changes.set(change.key, change)
+    }
+    const required = (): { bytes: number; count: number } => {
+      let reservedBytes = bytes, reservedCount = count
+      for (const [reservedKey, reservation] of this.reservations) {
+        const change = changes.get(reservedKey)
+        const current = change ? change.bytes : this.bindingBytes.get(reservedKey) ?? 0
+        if (current) reservedBytes += Math.max(0, reservation - current)
+        else { reservedBytes = reservedCount ? reservedBytes + reservation - ENVELOPE_BYTES + 2 : reservation; reservedCount++ }
+      }
+      return { bytes: reservedBytes, count: reservedCount }
+    }
+    for (const change of initial) stage(change)
+    let usage = required()
+    // Evicting hashes cannot create binding slots. Reject before changing any data.
+    if (usage.count > MAX_BINDINGS) throw new ConversationCapacityError()
+    if (cacheBytes > MAX_CONTEXT_CACHE_BYTES || usage.bytes > MAX_FILE_BYTES) {
+      // The incoming cache is newest. Existing cache hits update this order only
+      // in memory; reload starts from the deterministic persisted binding order.
+      const incoming = new Set(initial.filter(change => change.cacheBytes > 0).map(change => change.key))
+      const candidates = [...[...this.cacheRecency.keys()].filter(candidate => !incoming.has(candidate)), ...incoming]
+      for (const candidate of candidates) {
+        if (cacheBytes <= MAX_CONTEXT_CACHE_BYTES && usage.bytes <= MAX_FILE_BYTES) break
+        const change = changes.get(candidate)
+        const binding = change ? change.binding : this.bindings.get(candidate)
+        if (!binding?.conversation.context) continue
+        stage(bindingChange(candidate, withoutContext(binding)))
+        usage = required()
+      }
+    }
+    if (usage.bytes > MAX_FILE_BYTES) throw new ConversationCapacityError()
+    if (changes.size) this.commit([...changes.values()], bytes, cacheBytes)
   }
 
   set(sessionId: string, account: Account, value: WorkConversation): void {
     const identity = owner(sessionId, account)
     const entryKey = key(identity), binding = { ...identity, conversation: conversation(value) }
     const previous = this.bindings.get(entryKey)?.conversation
-    if (previous?.messageIndex === binding.conversation.messageIndex && isDeepStrictEqual(previous, binding.conversation)) return
-    const previousBytes = this.bindingBytes.get(entryKey), singleBytes = serializedBytes([binding])
-    const bytes = previousBytes !== undefined ? this.bytes + singleBytes - previousBytes
-      : this.bindings.size ? this.bytes + singleBytes - ENVELOPE_BYTES + 2 : singleBytes
+    if (previous?.messageIndex === binding.conversation.messageIndex && isDeepStrictEqual(previous, binding.conversation) && this.cacheBytes <= MAX_CONTEXT_CACHE_BYTES) {
+      if (previous?.context) { this.cacheRecency.delete(entryKey); this.cacheRecency.set(entryKey, true) }
+      return
+    }
     // Apply the same limits in memory so tests and installed adapters agree.
-    if ((previousBytes === undefined && this.bindings.size >= MAX_BINDINGS) || bytes > MAX_FILE_BYTES) throw new Error(CAPACITY_FAILURE)
-    this.commit(entryKey, binding, bytes, singleBytes)
+    this.admit([bindingChange(entryKey, binding)])
   }
 
   forget(sessionId: string, account: Account): void {
     const entryKey = key(owner(sessionId, account))
-    if (!this.bindings.delete(entryKey)) return
-    this.bindingBytes.delete(entryKey)
-    this.bytes = serializedBytes([...this.bindings.values()])
+    if (!this.bindings.has(entryKey)) return
+    this.admit([bindingChange(entryKey)])
   }
 
-  protected commit(entryKey: string, binding: Binding, bytes: number, singleBytes: number): void {
-    this.bindings.set(entryKey, binding)
-    this.bindingBytes.set(entryKey, singleBytes)
+  clearContextCache(accountId?: string): void {
+    const changes = [...this.bindings].flatMap(([entryKey, binding]) => binding.conversation.context && (accountId === undefined || binding.accountId === accountId) ? [bindingChange(entryKey, withoutContext(binding))] : [])
+    if (changes.length) this.admit(changes)
+  }
+
+  forgetAccount(accountId: string): void {
+    const changes = [...this.bindings].flatMap(([entryKey, binding]) => binding.accountId === accountId ? [bindingChange(entryKey)] : [])
+    if (changes.length) this.admit(changes)
+  }
+
+  protected commit(changes: readonly BindingChange[], bytes: number, cacheBytes: number): void {
+    for (const change of changes) {
+      this.cacheRecency.delete(change.key)
+      if (change.binding) {
+        this.bindings.set(change.key, change.binding)
+        this.bindingBytes.set(change.key, change.bytes)
+        if (change.cacheBytes) { this.contextBytes.set(change.key, change.cacheBytes); this.cacheRecency.set(change.key, true) }
+        else this.contextBytes.delete(change.key)
+      } else { this.bindings.delete(change.key); this.bindingBytes.delete(change.key); this.contextBytes.delete(change.key) }
+    }
     this.bytes = bytes
+    this.cacheBytes = cacheBytes
   }
 }
 
@@ -143,8 +244,7 @@ export class FileConversationStore extends MemoryConversationStore {
     this.file = join(directory, 'conversation-bindings.json')
     if (!existsSync(this.file)) return
     try {
-      if (statSync(this.file).size > MAX_FILE_BYTES) throw new Error(READ_FAILURE)
-      const raw = object(JSON.parse(readFileSync(this.file, 'utf8')))
+      const raw = object(JSON.parse(readBoundedUtf8File(this.file, MAX_FILE_BYTES)))
       exactKeys(raw, ['version', 'bindings'])
       if (raw.version !== 1 || !Array.isArray(raw.bindings) || raw.bindings.length > MAX_BINDINGS) throw new Error(READ_FAILURE)
       const restored = new Map<string, Binding>()
@@ -156,40 +256,35 @@ export class FileConversationStore extends MemoryConversationStore {
         const entryKey = key(binding)
         if (restored.has(entryKey)) throw new Error(READ_FAILURE)
         restored.set(entryKey, binding)
-        this.bindingBytes.set(entryKey, serializedBytes([binding]))
+        const change = bindingChange(entryKey, binding)
+        this.bindingBytes.set(entryKey, change.bytes)
+        if (change.cacheBytes) { this.contextBytes.set(entryKey, change.cacheBytes); this.cacheRecency.set(entryKey, true); this.cacheBytes += change.cacheBytes }
       }
       this.bindings = restored
       this.bytes = serializedBytes([...restored.values()])
     } catch { throw new Error(READ_FAILURE) }
   }
 
-  protected override commit(entryKey: string, binding: Binding, bytes: number, singleBytes: number): void {
+  protected override commit(changes: readonly BindingChange[], bytes: number, cacheBytes: number): void {
     const draft = new Map(this.bindings)
-    draft.set(entryKey, binding)
-    this.persist([...draft.values()])
-    super.commit(entryKey, binding, bytes, singleBytes)
-  }
-
-  override forget(sessionId: string, account: Account): void {
-    const entryKey = key(owner(sessionId, account))
-    if (!this.bindings.has(entryKey)) return
-    const draft = new Map(this.bindings)
-    draft.delete(entryKey)
-    this.persist([...draft.values()])
-    super.forget(sessionId, account)
+    for (const change of changes) {
+      if (change.binding) draft.set(change.key, change.binding)
+      else draft.delete(change.key)
+    }
+    try { this.persist([...draft.values()]) }
+    catch (error) {
+      // A directory flush can fail after rename. Keep memory aligned with the
+      // visible replacement while reporting that durability remains uncertain.
+      if (error instanceof AtomicReplaceCommittedError) super.commit(changes, bytes, cacheBytes)
+      throw error
+    }
+    super.commit(changes, bytes, cacheBytes)
   }
 
   private persist(bindings: readonly Binding[]): void {
     const serialized = serialize(bindings)
     mkdirSync(this.directory, { recursive: true, mode: 0o700 })
     chmodSync(this.directory, 0o700)
-    const temporary = join(this.directory, `.conversation-bindings-${randomUUID()}.tmp`)
-    try {
-      writeFileSync(temporary, serialized, { mode: 0o600, flag: 'wx' })
-      chmodSync(temporary, 0o600)
-      renameSync(temporary, this.file)
-    } finally {
-      try { rmSync(temporary, { force: true }) } catch { /* Preserve the committed replacement or original write error. */ }
-    }
+    atomicReplaceUtf8File(this.file, serialized)
   }
 }

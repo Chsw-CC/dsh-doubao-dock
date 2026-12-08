@@ -1,10 +1,12 @@
-import { existsSync,mkdirSync,renameSync,writeFileSync,chmodSync,rmSync,openSync,closeSync,readSync,fstatSync,fsyncSync } from 'node:fs'
+import { existsSync,mkdirSync,renameSync,writeFileSync,chmodSync,rmSync,openSync,closeSync,fsyncSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { createHash,randomUUID } from 'node:crypto'
-import type { DockState, Account, PublicAccount, DoubaoSessionSecret, SessionIdentity, Health, QuotaSummary, CheckinStatus, CheckinCheck, VerifiedAccountImport, Activity, ActivityMetadata, ActivityItem } from './types.js'
+import type { DockState, Account, PublicAccount, DoubaoSessionSecret, SessionIdentity, Health, QuotaSummary, CheckinStatus, CheckinCheck, VerifiedAccountImport, Activity, ActivityMetadata, ActivityItem, RequestBarrier, GenerationIntent } from './types.js'
 import { text,validateSession,validateModels,object,InputError } from './validation.js'
 import { sealSecret,unsealSecret } from './sealed-store.js'
+import { AtomicReplaceCommittedError, atomicReplaceUtf8File, readBoundedUtf8File } from './file-io.js'
 export function configDirectory(env:NodeJS.ProcessEnv=process.env):string{return env.DOUBAO_DOCK_HOME||join(env.APPDATA||env.XDG_CONFIG_HOME||join(homedir(),'.config'),'dsh-doubao-dock')}
 const ACTIVITY_LOG_MAX_BYTES=1024*1024
 const STATE_MAX_LOGICAL_BYTES=4_000_000
@@ -16,7 +18,13 @@ export interface CredentialRecoverySummary {
   backupFiles:string[]
   pendingBackup:boolean
 }
-function empty():DockState{return{version:2,accounts:[],activeAccountId:null,autoSwitch:false,accountPoolIds:[],models:[],activities:[],health:{},quota:{},autoCheckin:false,checkins:{},checkinChecks:{}}}
+function empty():DockState{return{version:2,accounts:[],activeAccountId:null,autoSwitch:false,accountPoolIds:[],models:[],modelRevision:0,requestBarriers:{},requestIntents:{},activities:[],health:{},quota:{},autoCheckin:false,checkins:{},checkinChecks:{}}}
+export function requestBarrierKey(account:Pick<Account,'id'|'identity'>):string{return createHash('sha256').update(JSON.stringify(account.identity?.userId?['user',account.identity.userId]:['account',account.id])).digest('hex')}
+export class RequestIntentPendingError extends Error {
+  readonly code='GENERATION_UNCONFIRMED'
+  readonly status=409
+  constructor(){super('上一笔生成的结果尚未确认，请先在官方客户端核对后重新验证登录。')}
+}
 export class DockStore {
   private data:DockState
   private recoveryAccounts:RecoveryAccount[]=[]
@@ -28,7 +36,7 @@ export class DockStore {
     let migrated=false,newRecovery=false
     if(existsSync(this.file)){
       try{
-        const source=readBoundedState(this.file),raw=object(JSON.parse(source))
+        const source=readBoundedUtf8File(this.file,STATE_MAX_ENCODED_BYTES),raw=object(JSON.parse(source))
         if(raw.version!==2||!Array.isArray(raw.accounts)||raw.accounts.length>50)throw Error()
         this.recoveryAccounts=readRecoveryAccounts(raw.credentialRecovery)
         const ids=new Set<string>(),accounts:Account[]=[]
@@ -48,6 +56,25 @@ export class DockStore {
           }else{accounts.push({...metadata,session:validateSession(a.session)});migrated=true}
         }
         this.data={...empty(),accounts,models:validateModels(raw.models),activeAccountId:accounts.some(a=>a.id===raw.activeAccountId)?raw.activeAccountId as string:accounts[0]?.id??null}
+        if(raw.modelRevision!==undefined){if(!Number.isSafeInteger(raw.modelRevision)||Number(raw.modelRevision)<0)throw Error();this.data.modelRevision=Number(raw.modelRevision)}
+        if(raw.requestBarriers!==undefined){
+          const barriers=object(raw.requestBarriers)
+          if(Object.keys(barriers).length>1000)throw Error()
+          for(const[key,value]of Object.entries(barriers)){
+            const row=object(value)
+            if(!/^[a-f0-9]{64}$/.test(key)||!['RISK_CHALLENGE','REQUEST_RESTRICTED','GENERATION_UNCONFIRMED'].includes(String(row.code))||typeof row.recordedAt!=='string'||!Number.isFinite(Date.parse(row.recordedAt)))throw Error()
+            this.data.requestBarriers[key]={code:row.code as RequestBarrier['code'],recordedAt:row.recordedAt}
+          }
+        }
+        if(raw.requestIntents!==undefined){
+          const intents=object(raw.requestIntents)
+          if(Object.keys(intents).length>1000)throw Error()
+          for(const[key,value]of Object.entries(intents)){
+            const row=object(value)
+            if(!/^[a-f0-9]{64}$/.test(key)||typeof row.operationId!=='string'||!/^[a-f0-9-]{36}$/.test(row.operationId)||typeof row.createdAt!=='string'||!Number.isFinite(Date.parse(row.createdAt)))throw Error()
+            this.data.requestIntents[key]={operationId:row.operationId,createdAt:row.createdAt}
+          }
+        }
         this.data.accountPoolIds=Array.isArray(raw.accountPoolIds)?[...new Set(raw.accountPoolIds.filter((id):id is string=>typeof id==='string'&&accounts.some(account=>account.id===id)))]:[]
         this.data.autoSwitch=raw.autoSwitch===true&&this.data.accountPoolIds.length>0
         this.data.autoCheckin=raw.autoCheckin===true
@@ -84,14 +111,13 @@ export class DockStore {
     this.recoverySource=undefined
   }
   private serialize(draft:DockState,recovery:RecoveryAccount[],createKey:boolean):string{
-    const persisted=structuredClone(draft)
-    for(const account of persisted.accounts){
+    const accounts=draft.accounts.map(account=>{
       const hash=sessionHash(account.session),cached=process.platform==='win32'?this.sealedSessions.get(account.id):undefined
       const sealed=cached?.hash===hash?cached.sealed:sealSecret(this.directory,JSON.stringify(account.session),{createKey})
       if(process.platform==='win32')this.sealedSessions.set(account.id,{hash,sealed})
-      ;(account as unknown as {session:unknown}).session={sealed}
-    }
-    return JSON.stringify({...persisted,...(recovery.length?{credentialRecovery:{version:1,accounts:recovery}}:{})},null,2)+'\n'
+      return{...account,session:{sealed}}
+    })
+    return JSON.stringify({...draft,accounts,...(recovery.length?{credentialRecovery:{version:1,accounts:recovery}}:{})},null,2)+'\n'
   }
   snapshot():DockState
   snapshot<K extends keyof DockState>(...keys:K[]):Pick<DockState,K>
@@ -105,23 +131,50 @@ export class DockStore {
   }
   private commit<T>(update:(draft:DockState)=>T,recoveredAccountIds:readonly string[],createKey:boolean):T{
     const draft=this.snapshot(),result=update(draft)
+    // Callers may retain the draft, a return value or an object assigned into it.
+    // Publish an isolated snapshot so later changes cannot bypass persistence.
+    const committed=structuredClone(draft)
+    if(!isDeepStrictEqual(committed.models,this.data.models)){
+      if(this.data.modelRevision>=Number.MAX_SAFE_INTEGER)throw new InputError('模型配置版本已达到上限，请备份配置并联系维护者')
+      committed.modelRevision=this.data.modelRevision+1
+    }else committed.modelRevision=this.data.modelRevision
     this.preserveRecoverySource()
     const recovery=this.recoveryAccounts.filter(account=>!recoveredAccountIds.includes(account.id))
-    if(logicalStateBytes(draft,recovery)>STATE_MAX_LOGICAL_BYTES)throw new InputError('本机账号配置超过 4 MB 上限，请减少账号或请求身份参数后重试')
-    const serialized=this.serialize(draft,recovery,createKey)
+    if(logicalStateBytes(committed,recovery)>STATE_MAX_LOGICAL_BYTES)throw new InputError('本机账号配置超过 4 MB 上限，请减少账号或请求身份参数后重试')
+    const serialized=this.serialize(committed,recovery,createKey)
     if(Buffer.byteLength(serialized,'utf8')>STATE_MAX_ENCODED_BYTES)throw new InputError('本机密封账号配置超过存储上限，请减少账号后重试')
     mkdirSync(this.directory,{recursive:true,mode:0o700});chmodSync(this.directory,0o700)
-    const tmp=join(this.directory,`.state-${randomUUID()}.tmp`)
-    try{writeFileSync(tmp,serialized,{mode:0o600,flag:'wx'});chmodSync(tmp,0o600);renameSync(tmp,this.file);this.data=draft;this.recoveryAccounts=recovery;return result}finally{try{rmSync(tmp,{force:true})}catch{/* A cleanup failure cannot turn a committed atomic replacement into a failed write. */}}
+    try{atomicReplaceUtf8File(this.file,serialized)}catch(error){if(error instanceof AtomicReplaceCommittedError){this.data=committed;this.recoveryAccounts=recovery}throw error}
+    this.data=committed;this.recoveryAccounts=recovery;return result
   }
   publicAccounts():PublicAccount[]{return structuredClone(this.data.accounts.map(({session:_session,...account})=>({...account,sessionHint:'已保存',health:this.data.health[account.id],quota:this.data.quota[account.id],checkin:this.data.checkins[account.id],checkinCheck:this.data.checkinChecks[account.id]})))}
   account(id?:string):Account|undefined{const account=this.data.accounts.find(a=>a.id===(id??this.data.activeAccountId));return account?structuredClone(account):undefined}
+  requestBarrier(account:Pick<Account,'id'|'identity'>):RequestBarrier|undefined{const barrier=this.data.requestBarriers[requestBarrierKey(account)];return barrier?{...barrier}:undefined}
+  saveRequestBarrier(account:Pick<Account,'id'|'identity'>,barrier:RequestBarrier|undefined):void{
+    const key=requestBarrierKey(account),previous=this.data.requestBarriers[key]
+    if(barrier&&barrier.code===previous?.code)return
+    if(!barrier&&!previous&&!this.data.requestIntents[key])return
+    this.mutate(d=>{if(barrier){if(!d.requestBarriers[key]&&Object.keys(d.requestBarriers).length>=1000)throw new InputError('账号验证屏障已达到本机保存上限，请联系维护者整理');d.requestBarriers[key]={...barrier}}else{delete d.requestBarriers[key];delete d.requestIntents[key]}})
+  }
+  requestIntent(account:Pick<Account,'id'|'identity'>):GenerationIntent|undefined{const intent=this.data.requestIntents[requestBarrierKey(account)];return intent?{...intent}:undefined}
+  beginRequestIntent(account:Pick<Account,'id'|'identity'>):string{
+    const key=requestBarrierKey(account)
+    if(this.data.requestIntents[key]||this.data.requestBarriers[key])throw new RequestIntentPendingError()
+    const operationId=randomUUID()
+    this.mutate(d=>{if(Object.keys(d.requestIntents).length>=1000)throw new InputError('生成派发记录已达到本机保存上限，请联系维护者整理');d.requestIntents[key]={operationId,createdAt:new Date().toISOString()}})
+    return operationId
+  }
+  settleRequestIntent(account:Pick<Account,'id'|'identity'>,operationId:string,outcome:'completed'|'rejected'|'cancelled'|'uncertain'):void{
+    const key=requestBarrierKey(account)
+    if(this.data.requestIntents[key]?.operationId!==operationId)return
+    this.mutate(d=>{if(outcome==='uncertain'){d.requestBarriers[key]??={code:'GENERATION_UNCONFIRMED',recordedAt:new Date().toISOString()}}else delete d.requestIntents[key]})
+  }
   saveSession(session:DoubaoSessionSecret,identity:SessionIdentity,label:string|undefined,source:Account['source']):{id:string;updated:boolean}{
     const secret=validateSession(session),safeIdentity=readIdentity(identity)
     const existing=safeIdentity?.userId?this.data.accounts.find(a=>a.identity?.userId===safeIdentity.userId):undefined
     const recovered=safeIdentity?.userId?this.recoveryAccounts.find(a=>a.identity?.userId===safeIdentity.userId):undefined
     const id=existing?.id??recovered?.id??randomUUID(),accountLabel=text(label||existing?.label||recovered?.label||safeIdentity?.nickname?.slice(0,80)||'豆包工作账号','账号名称',80)
-    this.commit(d=>{if(!existing&&d.accounts.length>=50)throw new InputError('最多保存 50 个账号');const a:Account={id,label:accountLabel,session:secret,identity:safeIdentity,source,createdAt:existing?.createdAt??recovered?.createdAt??new Date().toISOString()};if(existing)d.accounts[d.accounts.findIndex(x=>x.id===id)]=a;else d.accounts.push(a);if(!existing)d.activeAccountId=id;delete d.health[id];delete d.quota[id];delete d.checkinChecks[id];if(!['success','already'].includes(d.checkins[id]?.status))delete d.checkins[id]},recovered?[recovered.id]:[],true)
+    this.commit(d=>{if(!existing&&d.accounts.length>=50)throw new InputError('最多保存 50 个账号');const a:Account={id,label:accountLabel,session:secret,identity:safeIdentity,source,createdAt:existing?.createdAt??recovered?.createdAt??new Date().toISOString()};if(existing)d.accounts[d.accounts.findIndex(x=>x.id===id)]=a;else d.accounts.push(a);if(!existing)d.activeAccountId=id;delete d.health[id];delete d.quota[id];delete d.checkinChecks[id];clearUnsubmittedCredentialFailure(d,id)},recovered?[recovered.id]:[],true)
     return{id,updated:Boolean(existing||recovered)}
   }
   importAccounts(entries:readonly VerifiedAccountImport[]):{added:number;updated:number;changedSessionIds:string[]}{
@@ -145,7 +198,7 @@ export class DockStore {
         const account:Account={id,label:entry.label,session:entry.session,identity:entry.identity,source:'manual',createdAt:existing?.createdAt??recoveredAccount?.createdAt??new Date().toISOString()}
         if(existing)d.accounts[d.accounts.findIndex(row=>row.id===id)]=account;else d.accounts.push(account)
         delete d.health[id];delete d.quota[id];delete d.checkinChecks[id]
-        if(!['success','already'].includes(d.checkins[id]?.status))delete d.checkins[id]
+        clearUnsubmittedCredentialFailure(d,id)
       }
       d.activeAccountId=hadAccounts?active:d.accounts[0]?.id??null
       return{added,updated:unique.size-added,changedSessionIds}
@@ -158,19 +211,14 @@ export class DockStore {
     this.mutate(d=>{d.activities=boundedActivities([activity,...d.activities])})
   }
 }
+function clearUnsubmittedCredentialFailure(state:DockState,id:string):void{
+  const checkin=state.checkins[id]
+  // Renewed credentials clear pre-submit authentication failures. Claim outcomes
+  // and retry budgets belong to the stable user, independently of cookie changes.
+  if(checkin?.status==='error'&&['SESSION_EXPIRED','IDENTITY_INCOMPLETE','IDENTITY_UNCONFIRMED'].includes(checkin.code??''))delete state.checkins[id]
+}
 function sessionHash(session:DoubaoSessionSecret):string{return createHash('sha256').update(JSON.stringify(session)).digest('base64url')}
 function logicalStateBytes(state:DockState,recovery:RecoveryAccount[]):number{return Buffer.byteLength(JSON.stringify({...state,...(recovery.length?{credentialRecovery:{version:1,accounts:recovery}}:{})},null,2)+'\n','utf8')}
-function readBoundedState(path:string):string{
-  const fd=openSync(path,'r')
-  try{
-    if(fstatSync(fd).size>STATE_MAX_ENCODED_BYTES)throw Error('state too large')
-    const buffer=Buffer.allocUnsafe(STATE_MAX_ENCODED_BYTES+1)
-    let size=0,count=0
-    do{count=readSync(fd,buffer,size,buffer.length-size,null);size+=count}while(count&&size<buffer.length)
-    if(size>STATE_MAX_ENCODED_BYTES)throw Error('state too large')
-    return buffer.subarray(0,size).toString('utf8')
-  }finally{closeSync(fd)}
-}
 function readAccountMetadata(a:Record<string,unknown>):Omit<Account,'session'>{
   if(!['browser','manual','local'].includes(String(a.source)))throw Error()
   return{id:text(a.id,'账号ID'),label:text(a.label,'账号名称',80),source:a.source as Account['source'],createdAt:text(a.createdAt,'创建时间'),identity:readIdentity(a.identity)}

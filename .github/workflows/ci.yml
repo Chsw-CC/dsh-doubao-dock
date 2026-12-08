@@ -85,6 +85,8 @@ jobs:
         run: pnpm exec playwright install --with-deps chrome
       - name: Test demo interface
         run: pnpm test:ui
+      - name: Test credential binding through real offline Chrome and CDP
+        run: pnpm test:bridge
       - name: Upload failure screenshot
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
