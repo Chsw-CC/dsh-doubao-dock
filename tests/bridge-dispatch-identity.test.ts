@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { createContext, runInContext } from 'node:vm'
 import { afterEach, test, vi } from 'vitest'
 import { BridgeIdentityError, bridgeJson, bridgeStream, liveBridge } from '../src/doubao/bridge.js'
+import { DoubaoClient, type WorkStreamEvent } from '../src/doubao/client.js'
 import { PATHS } from '../src/doubao/protocol.js'
+import type { ModelConfig } from '../src/types.js'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -85,6 +87,38 @@ test.each(['json', 'stream'] as const)('%s accepts the chrome internal page and 
   const result = await request(kind)
   assert.deepEqual(result, kind === 'json' ? { status: 200, text: 'business-result' } : 'business-result')
   assert.equal(business, 1)
+})
+
+test.each([
+  { label: 'missing', fields: {} },
+  { label: 'empty', fields: { name: '' } },
+  { label: 'blank', fields: { name: ' \t ' } },
+])('the client checks identity, quota and chat through the chrome page with a $label display name', async ({ fields }) => {
+  const business: string[] = []
+  const f = fixture(async url => {
+    const path = new URL(String(url)).pathname
+    if (path === PATHS.identity) return Response.json({ code: 0, data: { user_id_str: expectedUserId, ...fields } })
+    business.push(path)
+    if (path === PATHS.quota) return Response.json({ code: 0, data: { window_limit_section: { window_limit_groups: [{ window_limits: [{ window_type: 4, total_amount: '100', used_amount: '3' }] }] } } })
+    assert.equal(path, PATHS.chat)
+    return new Response('event: STREAM_CHUNK\ndata: {"block_type":10000,"block_id":"answer","content":{"text_block":{"text":"OK"}}}\n\nevent: SSE_REPLY_END\ndata: {"end_type":3}\n\n')
+  }, 'chrome://doubao-chat/chat?source=work')
+  let direct = 0
+  const client = new DoubaoClient({
+    session: { cookie: 'sessionid=offline-fixture', userAgent: 'Offline fixture', query: { aid: 'fixture-app', device_id: 'fixture-device' }, capturedAt: '2026-12-07' },
+    identity: { userId: expectedUserId }, bridge: true, bridgeTransport: liveBridge,
+    fetch: async () => { direct++; throw new Error('unsigned account request must not be sent') },
+  })
+  const model: ModelConfig = { id: 'fixture-model', modelItemKey: 'fixture-model', name: 'Offline', mode: 'work', source: 'manual', enabled: true, contextWindow: 128000, maxTokens: 8192, images: false, reasoning: false, tools: false, thinking: 'disabled' }
+  assert.equal((await client.getIdentity()).userId, expectedUserId)
+  assert.equal((await client.getQuota()).available, 97)
+  const events: WorkStreamEvent[] = []
+  for await (const event of client.streamWorkChat('offline', { model, requestMode: 'chat' })) events.push(event)
+  assert.equal(events.map(event => event.text ?? '').join(''), 'OK')
+  assert.equal(events.at(-1)?.done, true)
+  assert.deepEqual(business, [PATHS.quota, PATHS.chat])
+  assert.equal(direct, 0)
+  assert.ok(f.sockets.every(socket => socket.closed))
 })
 
 test.each(['json', 'stream'] as const)('%s rejects a chrome lookalike page before the business fetch', async kind => {
@@ -193,7 +227,7 @@ test.each(identityRefusals.flatMap(value => (['json', 'stream'] as const).map(ki
 
 test.each(invalidIdentities.filter(value => [
   'different account on the selected target', 'invalid business code', 'missing identity', 'invalid JSON',
-  'unsafe numeric identity', 'invalid identity characters', 'empty identity', 'empty name', 'redirected identity', 'identity transport failure',
+  'unsafe numeric identity', 'invalid identity characters', 'empty identity', 'redirected identity', 'identity transport failure',
 ].includes(value.label)))('the identity GET still rejects $label instead of treating it as an upstream refusal', async ({ response, code }) => {
   fixture(async () => response())
   await assert.rejects(bridgeJson({ url: `https://www.doubao.com${PATHS.identity}`, expectedUserId }), error =>

@@ -106,6 +106,26 @@ test('strict signing rechecks the desktop account before every later operation',
   assert.equal(f.state.direct, 0)
 })
 
+test.each([
+  { label: 'a different account', userId: 'another-account', code: 'BRIDGE_ACCOUNT_MISMATCH' },
+  { label: 'a missing ID', userId: undefined, code: 'BRIDGE_IDENTITY_UNCONFIRMED' },
+  { label: 'an empty ID', userId: '', code: 'BRIDGE_IDENTITY_UNCONFIRMED' },
+  { label: 'an oversized ID', userId: 'x'.repeat(201), code: 'BRIDGE_IDENTITY_UNCONFIRMED' },
+  { label: 'control characters in the ID', userId: 'private\naccount', code: 'BRIDGE_IDENTITY_UNCONFIRMED' },
+  { label: 'an unsafe numeric ID', userId: Number.MAX_SAFE_INTEGER + 1, code: 'BRIDGE_IDENTITY_UNCONFIRMED' },
+])('a nameless identity with $label still blocks quota and chat', async ({ userId, code }) => {
+  const f = fixture(), original = f.transport.json
+  f.transport.json = async (...args) => new URL(args[0]).pathname === PATHS.identity
+    ? jsonResult({ code: 0, data: { user_id_str: userId } })
+    : original(...args)
+  for (const operation of ['quota', 'chat'] as const) {
+    await assert.rejects(operate(f.client(), operation), { code, local: true })
+  }
+  assert.equal(f.state.direct, 0)
+  assert.equal(f.state.streamed, 0)
+  assert.deepEqual(f.state.requests, [])
+})
+
 test('signed project status_code verification pauses every later entry for the same account', async () => {
   vi.useFakeTimers()
   const f = fixture(), accountId = randomUUID(), original = f.transport.json
