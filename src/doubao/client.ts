@@ -713,7 +713,7 @@ export class DoubaoClient {
       if (risk) throw risk
       if (result.status === 429) throw this.cooldown(new DoubaoError('豆包暂时限制了账号核验请求，请稍后重试。', 'RATE_LIMITED', 429))
       const codes = [payload?.code, payload?.error_code, payload?.status_code, data?.code, data?.error_code, data?.status_code]
-      const valid = result.status === 200 && codes.every(code => code === undefined || code === 0 || code === '0') && actual && actual.length <= 200 && !/[\u0000-\u001f\u007f]/.test(actual) && typeof data?.name === 'string' && data.name.trim()
+      const valid = result.status === 200 && codes.every(code => code === undefined || code === 0 || code === '0') && actual && actual.length <= 200 && !/[\u0000-\u001f\u007f]/.test(actual)
       if (valid && expected && expected === actual) {
         return new Response(result.text, { status: result.status, headers: { 'content-type': 'application/json' } })
       }
